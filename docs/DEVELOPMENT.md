@@ -178,7 +178,9 @@ on the feature branch ([HOOKS.md](HOOKS.md#reviewing-the-native-data-for-a-game-
 
 For the combined process, use `tpfre update`: it snapshots an installed
 update or reads an existing archive, collects all archived file changes,
-script changes, profiled hook/function changes and independent blockers, then checks/tests and builds only when its
+script changes, profiled hook/function changes and independent blockers.
+Inspect the private review.json for omitted target names and changed
+command or event counts. The tool checks, tests and builds only when its
 exact reviewed native bundle is selected. Batch the diagnosed changes before
 rerunning; use `--check-only` for the initial analysis. See the
 [one-run command and reports](../tools/tpfre/README.md#one-update-run).
@@ -249,7 +251,11 @@ in `TPF3MP_GAME_ARCHIVE_40464`. Keep the 40444 archive for v1.5.1. To run
 the binary checks locally, point `TPF3MP_TF3_BUILD40464_EXE` at the archived
 executable and run `cargo test -p tpf3mp-hookcore --test tf3_build40464_profile`.
 The [port notes](../investigation/UPDATE_40464_2026-12-20.md) describe the
-new layout and the real-game checks. Every release still requires the
+new layout and the real-game checks. The v1.6.0 profile also verifies
+the company viewers, line-list call, freed-ID tracing and the proposal
+renderer on this binary.
+Run the [active vehicle and rejoin checks](GAME_TESTING.md#next-desync-trial)
+when changing those paths. Every release still requires the
 private verification workflow on the selected commit.
 
 Set up the runner and repository variable in each repository before merging

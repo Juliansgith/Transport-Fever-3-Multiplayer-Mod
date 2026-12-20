@@ -210,6 +210,7 @@ fn without_the_hook_the_mod_loads_and_does_nothing() {
             "tpf3mp.guard",
             "tpf3mp.hudguard",
             "tpf3mp.junctions",
+            "tpf3mp.modbuild",
             "tpf3mp.modevents",
             "tpf3mp.previews",
             "tpf3mp.progression",
@@ -2336,6 +2337,45 @@ fn rolling_game() -> Lua {
     lua.load(FAKE_WORLD).exec().unwrap();
     lua.load(FAKE_SPATIAL).exec().unwrap();
     lua
+}
+
+#[test]
+fn rolling_tile_reuses_components_only_within_the_same_update() {
+    let lua = rolling_game();
+    lua.load(
+        r#"
+        local full = ROLL.read(api)
+        local box = api.engine.terrain.getBoundingBox()
+        local get, reads, clocks = api.engine.getComponent, {}, 0
+        local find = api.engine.system.octreeSystem.findIntersectingEntities
+        api.engine.system.octreeSystem.findIntersectingEntities = function(area, visit)
+            find(area, visit)
+            visit(101)
+            visit(201)
+        end
+        api.engine.getComponent = function(e, k)
+            if k == 1 or k == 2 then
+                local key = e .. ":" .. k
+                reads[key] = (reads[key] or 0) + 1
+                assert(reads[key] == 1, "repeated component " .. key)
+            end
+            return get(e, k)
+        end
+        os = { clock = function() clocks = clocks + 1 return 0 end }
+        local tile = ROLL.spatial(api, box)
+        assert(tile[0] == full[0] and tile[1] == full[1])
+        assert(clocks == 0, "inner tile diagnostics on rolling path")
+        reads = {}
+        WORLD[2][201].transf[13] = 70
+        local moved = ROLL.spatial(api, box)
+        assert(moved[0] == full[0] and moved[1] ~= full[1])
+        reads = {}
+        local split, _, pending = ROLL.spatial(api, box, 3)
+        assert(pending and split[0] == "split:2:3" and split[1] == "split:2")
+        "#,
+    )
+    .exec()
+    .unwrap();
 }
 
 #[test]
@@ -7805,6 +7845,56 @@ const SCRIPT_BUILD: &str = "{ constructionsToAdd = {}, constructionsToRemove = {
         roadTemplate = '::/street/country.street_template', roadStyle = '' } } }, \
     edgesToRemove = {}, nodesToRemove = {}, edgeObjectsToAdd = {}, edgeObjectsToRemove = {} } }";
 
+/// Each local GUI chooses a different frame to send these automatic events.
+/// Exercise the actual game-script GUI entry, including wrapper composition.
+#[test]
+fn local_balloon_clocks_cannot_allocate_room_entities() {
+    let (lua, _script) = engine();
+    lua.load(FAKE_NETWORK).exec().unwrap();
+    lua.load(
+        r##"
+        local cmd = api.cmd
+        local sent = {}
+        cmd.makeScriptingSendEventCmd = function(src, id, name, param)
+            return { id = id, name = name, param = param }
+        end
+        cmd.sendCommand = function(c, ...)
+            sent[#sent + 1] = c
+            return c, select("#", ...)
+        end
+        HOOK.room = true
+        HOOK.clicks = 0
+        SCRIPT.guiUpdate({}, nil, nil)
+        SCRIPT.guiUpdate({}, nil, nil)
+        local function event(id, name)
+            return cmd.makeScriptingSendEventCmd("", id, name, {})
+        end
+        for _, name in ipairs({ "spawnBalloon", "spawnHolidayBalloon" }) do
+            local c = event("FunElements", name)
+            cmd.sendCommand(c)
+            cmd.sendCommand(c)
+        end
+        assert(#sent == 0, "a local balloon spawn reached the simulation")
+        assert(#HOOK.commands == 0, "every replica must not order another balloon")
+        local other = event("Other", "spawnBalloon")
+        local ret, count = cmd.sendCommand(other, nil, false)
+        assert(ret == other and count == 2)
+        cmd.sendCommand(event("FunElements", "startMarketingCampaign"))
+        cmd.sendCommand({ build = true })
+        assert(#sent == 3)
+        HOOK.room = false
+        local solo = event("FunElements", "spawnBalloon")
+        ret, count = cmd.sendCommand(solo)
+        assert(ret == solo and count == 0 and #sent == 4)
+        HOOK.room = true
+        cmd.sendCommand(solo)
+        assert(#sent == 4, "room state must be checked at dispatch")
+        "##,
+    )
+    .exec()
+    .unwrap_or_else(|error| panic!("{error}\n{}", log(&lua)));
+}
+
 /// A script's build in the game scripts' GUI state (tpf3mp/modbuild.lua,
 /// proposed D27) goes to the room only as the follow-up of this player's
 /// own build, and is always marked playerInitiated, so the hook stops it
@@ -7895,6 +7985,110 @@ fn a_scripts_build_goes_to_the_room_only_as_its_players_follow_up() {
             == "scripts' builds from the game scripts' GUI state go to the room as their player's follow-ups"),
         "{logged:?}"
     );
+}
+
+#[test]
+fn the_save_page_never_suggests_a_transfer_name_for_a_manual_save() {
+    let (lua, _script) = engine();
+    lua.load(
+        r#"
+        local files = ug_require("tpf3mp_1::/scripts/tpf3mp/savefiles.lua")
+        local link = ug_require("tpf3mp_1::/scripts/tpf3mp/bridge.lua").attach(tpf3mp_native)
+        local name = "tpf3mp_room_73"
+        local game = { getDefaultSavegameId = function() return name end }
+        local app = { saveGame = function(...) return select('#', ...), ... end }
+        local list = { { saveName = name }, { saveName = "tpf3mp_75_83" },
+            { saveName = "tpf3mp_room_73.sav" }, { saveName = "North" } }
+        app.findAllSavegames = function(extra) assert(extra == 31); return list end
+        files.protectSaves(link, game, app)
+        files.protectSaves(link, game, app)
+        assert(game.getDefaultSavegameId() == name)
+        assert(app.findAllSavegames(31) == list)
+        assert(app.saveGame(name, nil, false, false) == 4)
+        HOOK.room = true
+        assert(game.getDefaultSavegameId() == "Multiplayer 73")
+        -- A state can receive its own game functions without the other
+        -- state's app or save picker. The API can also be rebound later.
+        local fresh = { getDefaultSavegameId = function() return name end }
+        files.protectSaves(link, fresh, nil)
+        assert(fresh.getDefaultSavegameId() == "Multiplayer 73")
+        local prior = game.getDefaultSavegameId
+        files.protectSaves(link, game, app)
+        assert(game.getDefaultSavegameId == prior)
+        game.getDefaultSavegameId = function() return "tpf3mp_82_104" end
+        files.protectSaves(link, game, nil)
+        assert(game.getDefaultSavegameId() == "Multiplayer 82")
+        game.getDefaultSavegameId = prior
+        local shown = app.findAllSavegames(31)
+        assert(#shown == 2 and shown[1] == list[3] and shown[2] == list[4])
+        assert(app.saveGame(name, nil, false, false) == nil)
+        assert(HOOK.notes["tpf3mp.notice"]:find("Choose another save name", 1, true))
+        assert(app.saveGame("tpf3mp_75_83", nil, false, true) == 4)
+        assert(app.saveGame("tpf3mp_75_83", nil, true, false) == 4)
+        name = " North.SAV "
+        assert(game.getDefaultSavegameId() == name)
+        local n, got = app.saveGame(name, nil, false, false)
+        assert(n == 4 and got == name)
+        name = "tpf3mp_room_073"
+        assert(game.getDefaultSavegameId() == name)
+        HOOK.room = false
+        name = "tpf3mp_room_73"
+        assert(game.getDefaultSavegameId() == name)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+/// Parallel Tracks retries each offset when the native click cancellation
+/// is mistaken for failure. Only the player's eventual room result counts.
+#[test]
+fn a_script_build_callback_waits_for_the_ordered_result_and_runs_once() {
+    let (lua, _script) = engine();
+    lua.load(FAKE_NETWORK).exec().unwrap();
+    lua.load(
+        r#"
+        HOOK.room = true HOOK.clicks = 0 HOOK.status = { me_id = 'me' }
+        local mb = ug_require("tpf3mp_1::/scripts/tpf3mp/modbuild.lua")
+        local link = { note = function(_, ...) return tpf3mp_native.note(...) end }
+        local function tick() SCRIPT.guiUpdate({}, nil, nil) end
+        tick()
+        HOOK.notes[mb.NOTE] = "1 mine"
+        tick()
+        local outcomes = {}
+        local function build(i)
+            local cmd = api.cmd.makeWorldBuildProposalCmd(PROPOSAL, {}, false, true)
+            FAILS = true -- the hook cancels local execution, even on success
+            api.cmd.sendCommand(cmd, function(_, ok)
+                outcomes[#outcomes + 1] = tostring(i) .. ":" .. tostring(ok)
+            end)
+            FAILS = false
+            HOOK.clicks = HOOK.clicks + 1
+            tick()
+        end
+        build(1)
+        build(2)
+        assert(#outcomes == 0, "native cancellation reached the mod")
+        assert(#HOOK.commands == 2, "one ordered proposal per click")
+        mb.forward(link, { { ticket = 20, ok = false }, { ticket = 1, ok = true } })
+        mb.forward(link, { { ticket = 2, ok = false } })
+        tick()
+        mb.forward(link, { { ticket = 1, ok = true } })
+        tick()
+        assert(table.concat(outcomes, ",") == "1:true,2:false", table.concat(outcomes, ","))
+        tpf3mp_native.command = function() return false, 'room left' end
+        build(3)
+        tick()
+        assert(outcomes[3] == "3:false")
+        HOOK.room = false
+        local c = api.cmd.makeWorldBuildProposalCmd(PROPOSAL, {}, false, false)
+        api.cmd.sendCommand(c, function(_, ok) outcomes[4] = ok end)
+        assert(outcomes[4] == true and not c.playerInitiated)
+        "#
+        .replace("PROPOSAL", SCRIPT_BUILD),
+    )
+    .exec()
+    .unwrap_or_else(|error| panic!("{error}\n{}", log(&lua)));
 }
 
 /// The street tool's build as the room orders it (metres): from node 7 onto
@@ -13811,7 +14005,7 @@ fn what_a_player_does_is_booked_to_their_company() {
         A, B = string.rep("a", 64), string.rep("b", 64)
         HOOK.batch = { { CompanyOp = { Create = { name = 'Rival' } } } } HOOK.origins = { A }
         UPDATE({}, STATE, 0.2)
-        -- A's loan, for Rival: 1200 over 12 months at 12 % a year; and B's,
+        -- A's loan, for Rival: 1200 over 12 months at 12 % total; and B's,
         -- who plays for the first company, through the game's loan script.
         OFFER = { type = 'Small', amount = 1200, duration = 12000, percentage = 0.12 }
         STATE.value.companies.loanOffers = { { company = 1, availableLoans = { OFFER } } }
@@ -13849,15 +14043,99 @@ fn what_a_player_does_is_booked_to_their_company() {
         .eval()
         .unwrap();
     assert_eq!(
-        sent, "Rival,LOAN1200@901,Obtain,INTEREST-12@901,LOAN-95@901",
+        sent, "Rival,LOAN1200@901,Obtain,LOAN-100@901,INTEREST-12@901",
         "the company; Rival's loan booked to it, B's through the loan script; \
-         a month later Rival's instalment of 107: 12 interest, 95 paid down"
+         a month later Rival's instalment of 112: 100 paid down, 12 interest"
     );
     let loan: String = lua
         .load("local l = STATE.value.companies.loans[1] return l.remaining .. ' ' .. l.paid .. '/' .. l.months")
         .eval()
         .unwrap();
-    assert_eq!(loan, "1105 1/12");
+    assert_eq!(loan, "1100 1/12");
+}
+
+/// Use the 40464 finance window's $61M offer, including its rounding
+/// residuals. Every loan has its own clock even after a debt-free period.
+#[test]
+fn founded_company_loans_match_the_game_over_the_whole_term() {
+    let (lua, _script) = engine();
+    lua.load(
+        r#"
+        local c = ug_require("tpf3mp_1::/scripts/tpf3mp/companies.lua")
+        local now = 20999
+        local r = { list = { { id = 1, entity = 901, name = "Yarm" } }, month = 1,
+                    loanOffers = { { company = 1 } } }
+        api.type.ComponentType.GAME_TIME = 99
+        api.engine.util.getWorld = function() return 1 end
+        api.engine.getComponent = function(e, kind) if kind == 99 then return { gameTime = now } end end
+        api.util = { getDefaultMonthDuration = function() return 1000 end }
+        api.type.JournalEntry = { new = function() return { category = {} } end,
+                                  Type = { LOAN = 'LOAN', INTEREST = 'INTEREST' } }
+        api.cmd.makeJournalBookAssetCmd = function(e, entry) assert(e == 901) return entry end
+        local entries = {}
+        local function send(entry)
+            entries[#entries + 1] = {entry.category.type, entry.amount}
+        end
+        local function borrow(amount, months, percentage)
+            local offer = { type = 'Large', amount = amount, duration = months * 1000, percentage = percentage }
+            r.loanOffers[1].availableLoans = {offer}
+            assert(c.borrow(r, 1, offer, offer, send, api))
+        end
+        local function at(t)
+            now = t
+            if c.due(r, now) then c.chargeMonths(r, now, send, api) end
+        end
+        borrow(61000000, 216, 0.1)
+        assert(r.loans[1].payment == 310648, "the native offer charges $310,648/month")
+        at(21000)
+        assert(#entries == 1)
+        at(21500)
+        borrow(1000, 3, 0)
+        at(21998)
+        assert(#entries == 2)
+        at(21999)
+        at(21999)
+        assert(#entries == 4 and entries[3][1] == "LOAN" and entries[3][2] == -282407)
+        assert(entries[4][1] == "INTEREST" and entries[4][2] == -28241)
+        at(22500)
+        assert(#entries == 6 and entries[5][2] == -333 and entries[6][2] == 0)
+        assert(not c.repay(r, 1, { id = 2, amount = 667 }, send, api))
+        assert(c.repay(r, 1, { id = 2, amount = 1000 }, send, api))
+        assert(entries[7][2] == -667)
+        local principal, interest = 282407, 28241
+        for i = 2, 216 do
+            at(20999 + i * 1000)
+            principal = principal - entries[#entries-1][2]
+            interest = interest - entries[#entries][2]
+        end
+        assert(principal == 61000000 and interest == 6100000 and #r.loans == 0)
+        assert(#entries == 437 and not c.due(r, now))
+
+        -- Two legacy instalments paid $205 in principal and $39 in interest.
+        -- Keep the journal intact, spread only the outstanding balance
+        -- and retain the id for early repayment. No second migration on load.
+        r.month = 240
+        r.loans = { { id = 7, company = 1, amount = 2000, remaining = 1795,
+            months = 24, paid = 2, rate = 0.01, payment = 122 } }
+        at(240500)
+        local l = r.loans[1]
+        assert(#entries == 437 and l.remaining == 1795 and l.months == 22 and l.paid == 0)
+        local view = c.loanTable(r, 1, nil, 1000).obtainedLoans[1]
+        assert(view.amount == 1795 and math.floor(view.amount * view.percentage + 0.5) == 201)
+        at(241000)
+        assert(l.remaining == 1713 and l.paid == 1 and entries[#entries][2] == -9)
+        assert(c.repay(r, 1, { id = 7, amount = 2000 }, send, api) and entries[#entries][2] == -1713)
+        r.month = 250
+        r.loans = { { id = 8, company = 1, amount = 10000, remaining = 8000,
+            months = 120, paid = 50, rate = 0.01, payment = 144 } }
+        at(250500)
+        assert(r.loans[1].percentage == 0)
+        at(251000)
+        assert(entries[#entries][2] == 0 and r.loans[1].remaining == 7886)
+        "#,
+    )
+    .exec()
+    .unwrap();
 }
 
 /// The GUI's "my company" is the player's: api.engine.util.getPlayer answers
@@ -15559,6 +15837,13 @@ fn in_the_huds_state_the_guard_carries_or_refuses_every_command() {
         Some(false)
     );
 
+    lua.load(r#"
+        assert(HOOK.notes["tpf3mp.notice"]:find("Not in multiplayer yet", 1, true))
+        local g = ug_require("tpf3mp_1::/scripts/tpf3mp/guard.lua")
+        local message = g.notice("makeWorldBuildProposalCmd", "junction tools await the two-player acceptance test (strict_junctions)")
+        assert(message:find("double-slip", 1, true) and not message:find("strict_junctions", 1, true))
+    "#).exec().unwrap();
+
     // A vehicle sold goes to the room by its id; its ticket is noted, and
     // its callback hears once the plugin's state passed the answer on.
     lua.load(
@@ -15932,7 +16217,7 @@ fn only_the_company_that_borrowed_pays_its_loan() {
         HOOK.batch = { { CompanyOp = { Create = { name = 'Ann' } } }, { CompanyOp = { Create = { name = 'Bob' } } } }
         HOOK.origins = { A, B }
         UPDATE({}, STATE, 0.2)
-        -- Ann (901) borrows 1200 over 12 months at 12 % a year.
+        -- Ann (901) borrows 1200 over 12 months at 12 % total.
         OFFER = { type = 'Small', amount = 1200, duration = 12000, percentage = 0.12 }
         STATE.value.companies.loanOffers = { { company = 1, availableLoans = { OFFER } } }
         HOOK.batch = { { Loan = { Take = { next = OFFER, offer = OFFER } } } } HOOK.origins = { A }
@@ -15962,7 +16247,7 @@ fn only_the_company_that_borrowed_pays_its_loan() {
     let booked: String = lua.load("return BOOKED()").eval().unwrap();
     assert_eq!(
         booked,
-        "INTEREST-12@901,LOAN-95@901,INTEREST-11@901,LOAN-96@901,INTEREST-10@901,LOAN-97@901"
+        "LOAN-100@901,INTEREST-12@901,LOAN-100@901,INTEREST-12@901,LOAN-100@901,INTEREST-12@901"
     );
     // The finance window's Repay of the first company's loan 1 (another
     // amount) is refused; Ann's own, from the Multiplayer window, goes.
@@ -15991,7 +16276,7 @@ fn only_the_company_that_borrowed_pays_its_loan() {
         ]
     );
     let booked: String = lua.load("return BOOKED()").eval().unwrap();
-    assert_eq!(booked, "LOAN-912@901");
+    assert_eq!(booked, "LOAN-900@901");
     // Four loans at once, as the game's loan script allows: a fifth is
     // refused.
     let why: String = lua

@@ -264,7 +264,7 @@ end
 -- init events: a personal mod's event under one of them is never its own.
 guard.RESERVED_IDS = {
 	[""] = true, ArrivalTracker = true, CloudCoverage = true, Companies = true,
-	Company = true, Emissions = true, GameTime = true, Industries = true, Loan = true,
+	Company = true, Emissions = true, FunElements = true, GameTime = true, Industries = true, Loan = true,
 	MissionEndWindow = true, MissionWindow = true, Notifications = true,
 	SimCargoSystem = true, SimEntityAtBuildingSystem = true,
 	SimEntityAtTerminalSystem = true, SimPersonAtVehicleSystem = true,
@@ -273,6 +273,38 @@ guard.RESERVED_IDS = {
 	fireworks = true, ["guide-system"] = true, ["mission-dialogue"] = true,
 	tpf3mp = true,
 }
+
+-- The game scripts' GUI has a separate api.cmd from the HUD. Both the
+-- Deluxe and the holiday balloon use that GUI's own clock to post a spawn
+-- event. Even on the same PC, a catching-up player posts it at a different
+-- update, consuming different entity IDs. Leave saved balloons, simulation
+-- callbacks and other events alone. Check membership at dispatch, even if
+-- a script kept the command across the transition into the room.
+local clockGuards = setmetatable({}, { __mode = "k" })
+function guard.localClocks(cmd, link)
+	if clockGuards[cmd] then return true end
+	local event, send = cmd.makeScriptingSendEventCmd, cmd.sendCommand
+	if event == nil or send == nil then return nil end
+	local spawns = setmetatable({}, { __mode = "k" })
+	local noted = {}
+	cmd.makeScriptingSendEventCmd = function(src, id, name, ...)
+		local c = event(src, id, name, ...)
+		if id == "FunElements" and (name == "spawnHolidayBalloon" or name == "spawnBalloon") then
+			if c ~= nil then spawns[c] = name end
+		end
+		return c
+	end
+	cmd.sendCommand = function(c, ...)
+		local name = spawns[c]
+		if not name or not link:room() then return send(c, ...) end
+		if not noted[name] then
+			noted[name] = true
+			link:log("stopped the local GUI timer for FunElements." .. name .. " in multiplayer")
+		end
+	end
+	clockGuards[cmd] = true
+	return true
+end
 
 -- Name prefixes some of the game's scripts listen to whatever the id
 -- (company.script.tl: "company.lockPermits", "builder.proposalApply").
@@ -320,7 +352,10 @@ function guard.ownEvent(mod, id, name, shared)
 end
 
 -- What the player is told when a command of `kind` is refused.
-function guard.notice(kind)
+function guard.notice(kind, reason)
+	if kind == "makeWorldBuildProposalCmd" and tostring(reason):find("strict_junctions", 1, true) then
+		return "Only double-slip switches can be edited."
+	end
 	return "Not in multiplayer yet: " .. (guard.WHAT[kind] or "this action")
 end
 

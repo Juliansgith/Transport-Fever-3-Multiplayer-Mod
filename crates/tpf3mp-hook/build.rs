@@ -17,9 +17,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tpf3mp_native_savefast)");
     let native_source = std::fs::read_to_string(selected.directory.join("native.rs"))
         .expect("read selected native module");
+    println!("cargo:rustc-check-cfg=cfg(tpf3mp_inline_renderers)");
     println!("cargo:rustc-check-cfg=cfg(tpf3mp_inline_compressor)");
     if native_source.contains("pub const GAME_BUILD: u32 = 40464;") {
         println!("cargo:rustc-cfg=tpf3mp_inline_compressor");
+        println!("cargo:rustc-cfg=tpf3mp_inline_renderers");
     }
     if native_source
         .lines()

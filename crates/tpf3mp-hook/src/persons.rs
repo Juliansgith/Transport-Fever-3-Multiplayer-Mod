@@ -937,6 +937,8 @@ pub mod freed_ids {
 
         /// `0` (or `off`, `false`, `no`) turns the trace off.
         pub const TOGGLE_ENV: &str = "TPF3MP_HOOK_FREED_ID_TRACE";
+        const CHECKPOINT_ENV: &str = "TPF3MP_HOOK_FREED_ID_CHECKPOINT";
+        static REQUESTED: AtomicU64 = AtomicU64::new(0);
         /// The most ids of the queue the trace reads; a longer queue is
         /// not hashed.
         pub const MAX_QUEUE: u64 = 1 << 22;
@@ -1174,6 +1176,14 @@ pub mod freed_ids {
             }
 
             fn incident_at(&mut self, diverged: u64, now: Instant) -> Vec<String> {
+                self.detail_at(diverged, now, false)
+            }
+
+            // The first allocation difference may precede the vehicle
+            // symptom by more than the detail budget covers. For a known
+            // interval request just that checkpoint on every game, even
+            // the ones that agree. Share the incident's byte and rate cap.
+            fn detail_at(&mut self, diverged: u64, now: Instant, requested: bool) -> Vec<String> {
                 if self.last_flushed == Some(diverged) {
                     return Vec::new();
                 }
@@ -1210,7 +1220,7 @@ pub mod freed_ids {
                     .history
                     .iter()
                     .rev()
-                    .filter(|w| w.step <= diverged)
+                    .filter(|w| w.step == diverged || (!requested && w.step < diverged))
                     .take(INCIDENT_CHECKPOINTS)
                     .collect::<Vec<_>>();
                 // Spend the byte budget nearest the failure, not on the
@@ -1258,13 +1268,14 @@ pub mod freed_ids {
                 // Expiry before the selected window is historical context,
                 // not a missing record in these 64 checkpoints. A delayed
                 // notice with fewer than 64 retained windows is incomplete.
+                let reason = if requested { "requested" } else { "diverged" };
                 lines.insert(0, format!(
-                    "free operations: diverged={diverged} retained_checkpoints={} expired_checkpoints={} oldest={} newest={} recorded={printed}/{retained} omitted={omitted} unchanged={unchanged} unfit={unfit} unread={unread} suppressed={suppressed} suppressed_through={} byte_limit={MAX_FLUSH_BYTES} complete={}",
+                    "free operations: {reason}={diverged} retained_checkpoints={} expired_checkpoints={} oldest={} newest={} recorded={printed}/{retained} omitted={omitted} unchanged={unchanged} unfit={unfit} unread={unread} suppressed={suppressed} suppressed_through={} byte_limit={MAX_FLUSH_BYTES} complete={}",
                     relevant.len(), self.expired, first.map_or_else(|| "-".into(), |n| n.to_string()),
                     last.map_or_else(|| "-".into(), |n| n.to_string()),
                     suppressed_through.map_or_else(|| "-".into(), |n| n.to_string()),
                     !relevant.is_empty() && !cut && omitted == 0 && unfit == 0 && unread == 0
-                        && (self.expired == 0 || relevant.len() == INCIDENT_CHECKPOINTS)
+                        && (requested || self.expired == 0 || relevant.len() == INCIDENT_CHECKPOINTS)
                 ));
                 debug_assert!(
                     lines[0].len() + LOG_LINE_OVERHEAD <= INCIDENT_HEADER_RESERVE,
@@ -1706,6 +1717,13 @@ pub mod freed_ids {
             }
         }
 
+        pub fn requested_lines(step: u64) -> Vec<String> {
+            if step == 0 || REQUESTED.load(Ordering::Relaxed) != step || !on() {
+                return Vec::new();
+            }
+            trace().detail_at(step, Instant::now(), true)
+        }
+
         /// Flushes retained simulation-engine modifications after a divergent
         /// checkpoint. The same request may reach us as both a notice and a
         /// room-chat lane-dump ask; only the first writes the detail.
@@ -1765,9 +1783,14 @@ pub mod freed_ids {
             let update = resolved.get(crate::seeds::UPDATE_TARGET).map(|t| t.address);
             match check(site.address, step, update, read) {
                 Ok(()) => {
+                    let requested = std::env::var(CHECKPOINT_ENV)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or_default();
+                    REQUESTED.store(requested, Ordering::Relaxed);
                     arm(base);
                     format!(
-                        "freed-id trace: on (a fingerprint of the free-id queue at every checkpoint, which two games must log alike, and each modification of the simulation's engine that takes or frees ids outside the room's updates; {TOGGLE_ENV}=0 turns it off)"
+                        "freed-id trace: on (a fingerprint of the free-id queue at every checkpoint, which two games must log alike, and each modification of the simulation's engine that takes or frees ids outside the room's updates; {TOGGLE_ENV}=0 turns it off, detail checkpoint={requested})"
                     )
                 }
                 Err(why) => format!("freed-id trace: off ({why})"),
@@ -1783,6 +1806,32 @@ pub mod freed_ids {
                     front: None,
                     hash: 0,
                 })
+            }
+
+            #[test]
+            fn a_requested_window_uses_the_same_limits_as_an_incident() {
+                let mut trace = Trace::new();
+                for step in (50..=2000).step_by(50) {
+                    trace.count(
+                        Seen {
+                            table: 1,
+                            queued: 0,
+                            freed: 0,
+                        },
+                        &[],
+                        Place::Update,
+                        Some(step),
+                        Some(1),
+                    );
+                    trace.checkpoint(step, queue());
+                }
+                let now = Instant::now();
+                let lines = trace.detail_at(2000, now, true);
+                assert!(lines[0].contains("requested=2000 retained_checkpoints=1"));
+                assert!(lines[0].contains("complete=true"));
+                assert!(trace.incident_at(2050, now)[0].contains("rate-limited"));
+                let mut missing = Trace::new();
+                assert!(missing.detail_at(2000, now, true)[0].contains("complete=false"));
             }
 
             #[test]
@@ -2770,16 +2819,25 @@ mod trace_tests {
 
     #[test]
     fn the_frame_puts_the_return_address_where_the_trace_reads_it() {
+        let head: &[u8] = &layout::HEAD;
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(
+                &head[..12],
+                &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53
+                ]
+            );
+            assert_eq!(&head[12..19], &[0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00]);
+            assert_eq!(layout::RETURN_FROM_SITE, 8 * 8 + 0xc8);
+            return;
+        }
         // Three stores into the caller's home slots, then five pushes and
         // `sub rsp, 0x100`: the site's rsp is 0x128 below the return address.
         assert_eq!(
-            &layout::HEAD[15..24],
+            &head[15..24],
             &[0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]
         );
-        assert_eq!(
-            &layout::HEAD[29..36],
-            &[0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00]
-        );
+        assert_eq!(&head[29..36], &[0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00]);
         assert_eq!(layout::RETURN_FROM_SITE, 5 * 8 + 0x100);
     }
 

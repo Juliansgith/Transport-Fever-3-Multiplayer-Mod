@@ -5,15 +5,20 @@ supported game platform; Linux and macOS packages remain for development.
 
 ## Matching the December update
 
-Use the v1.5.2 candidate with the Windows Steam game reporting build 40464.
-Use v1.5.1 on 40444. Everyone in the room should use the same release.
-The launcher, hook and bundled mod belong together. See the
-[candidate notes](RELEASE_NOTES_1.5.2.md) for what has been tested.
-On build 40464, look for a turquoise outline when a teammate plans a
-road or track and a circle for a stop or building. They show approximate
-locations. Long routes show up to 24 samples. Only the builder sees the
-3D models and the game's collision warnings. A shared company is recommended
-while the native filters for company-specific views are unavailable.
+The [v1.6.0 candidate](RELEASE_NOTES_1.6.0.md) and v1.5.2 target build
+40464 on Windows Steam. Use v1.5.1 on 40444. Everyone in the room should
+use the same release. The launcher, hook and bundled mod belong together.
+With v1.6.0 you can see a teammate's road, rail, stop or building in
+3D as they plan it. Both players can use their tools at once. Cancelling
+withdraws the preview. Only the builder sees the price and warnings.
+If the renderer is unavailable, or on v1.5.2, look for a turquoise
+outline or a circle at the approximate location.
+On v1.6.0 the line manager
+uses your company's depot when buying vehicles. Check the depot name
+before confirming a purchase, especially when companies share a town.
+In v1.6.0, new holiday and Deluxe balloons are disabled in multiplayer.
+Their timers could create them at a different time for each player and
+put traffic out of sync. Balloons already in the save are unaffected.
 Leave Big Maps disabled on 40464.
 
 ## What you need
@@ -308,6 +313,10 @@ window too.
      **Mods** tab and its settings on **Gameplay Settings**, as you would
      to load it, and press **Use for the room**: the room starts from that
      save, with exactly those mods and settings in every player's game.
+     The launcher looks up the file again when you choose it. If the file
+     cannot be found, save a local copy with a unique name under your active
+     Steam account, then open the card and choose it again. Keep spaces in
+     the name when distinguishing similar saves.
      An active tutorial is quit automatically on the first simulation update
      in a multiplayer room (unpause if needed), using the game's normal Quit Tutorial cleanup on
      every replica. This releases the tutorial's construction and finance
@@ -502,6 +511,11 @@ protected folder such as Program Files.
   and your game reloads it. A notice says so.
 - **Saving.** The room saves everyone's game together from time to time,
   which you notice as a short pause, like an autosave.
+- **Keeping a personal copy.** Use **Save Game** in the pause menu.
+  On v1.6.0 the suggested name after a room transfer is
+  `Multiplayer <number>`. Accept it or give the save your own name.
+  If you type a temporary name reserved for transfers, the game bar
+  asks you to choose another. Reopen Save Game to do that.
 - **Room saves in your save folder.** To load the room's world, your game
   copies it into Transport Fever 3's save folder
   (`<Steam>/userdata/<account>/3493540/local/save`) as
@@ -514,8 +528,12 @@ protected folder such as Program Files.
 - **Loans.** Take and pay back loans in the finance window as usual: every
   player's game books them together. Each company has its own offers and
   loans, up to four loans at once. An offer you take goes on a four-to-eight
-  month cooldown before that slot gets a new offer; the interest and
-  repayments are your company's alone.
+  month cooldown before that slot gets a new offer. The percentage covers
+  the whole term. Each loan starts a month after you take it. Repaying
+  early clears the remaining principal. In older multiplayer saves, founded
+  companies keep their existing balances and any payments already booked.
+  The window shows just the remaining term and unpaid charges for those
+  loans. There is no retroactive refund.
 - **Renaming and recolouring.** Rename a station, a vehicle, a town or a
   depot from its window or the line manager, and recolour a vehicle from
   its window, as usual: every player's game applies it.
@@ -617,7 +635,7 @@ protected folder such as Program Files.
   lines in the line manager, and send vehicles out, stop them or sell
   them, as usual: every player's game does it together, and your window
   hears it a moment after your click. With the matching Steam game and mod
-  (40464 with v1.5.2 or 40444 with v1.5.1), station clicks made while a
+  (40464 with v1.5.2 or v1.6.0, or 40444 with v1.5.1), station clicks made while a
   new line waits for the room are kept in order. On other builds, wait
   for the line to appear first.
 - **Companies.** Everyone starts in the save's own company, together. In
@@ -682,9 +700,10 @@ protected folder such as Program Files.
   phases and reset) remains behind `strict_junctions`, off by default. With
   it off, only the junction window's double-slip toggle is accepted; at a
   track-only node, its observed Auto-to-No preference side effect is kept.
-  Other junction edits and crossing-tool tram-lane edits still show "Not in
-  multiplayer yet" and build nothing. So does a tool that would move a stop
-  or signal onto another stretch of road. A track started
+  On v1.6.0 the game bar explains that only double-slip switches can
+  be edited here. The other junction edits, crossing-tool tram-lane
+  edits and tools that would move a stop or signal onto another stretch
+  of road still build nothing. A track started
   or ended between a track's signals now keeps each signal on the piece of
   the cut track the tool chose (`splitSignals`; accepted in a two-game room
   on build 40420). Mods' signals go too. A waypoint on the cut track still

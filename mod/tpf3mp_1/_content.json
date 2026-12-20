@@ -63,6 +63,7 @@
         "scripts/tpf3mp/progression.lua",
         "scripts/tpf3mp/registry.lua",
         "scripts/tpf3mp/roads.lua",
+        "scripts/tpf3mp/savefiles.lua",
         "scripts/tpf3mp/subsidies.lua",
         "scripts/tpf3mp/toolchain.lua",
         "scripts/tpf3mp/worldload.lua",

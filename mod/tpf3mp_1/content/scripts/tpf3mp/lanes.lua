@@ -120,17 +120,17 @@ lanes.cost = { lanes = {}, sort = 0, hash = 0, bytes = 0 }
 
 -- A sorted list's count and hash.
 local function summary(rows)
-	local t0 = clock()
+	local t0 = lanes.cost.measuring and clock()
 	table.sort(rows)
 	local text = table.concat(rows, "\30")
-	local t1 = clock()
+	local t1 = t0 and clock()
 	local hash = fastHash(text)
-	local t2 = clock()
+	local t2 = t1 and clock()
 	if t0 and t1 and t2 then
 		lanes.cost.sort = lanes.cost.sort + (t1 - t0)
 		lanes.cost.hash = lanes.cost.hash + (t2 - t1)
 	end
-	lanes.cost.bytes = lanes.cost.bytes + #text
+	if lanes.cost.measuring then lanes.cost.bytes = lanes.cost.bytes + #text end
 	return #rows .. ":" .. hash
 end
 
@@ -245,12 +245,12 @@ end
 -- it was made from. Without `emit` it builds no fields.
 local readers = {}
 
-readers[lanes.NETWORK] = function(api, emit, ids, selected)
-	local rows, seen, baseEdges = {}, {}, selected and selected.baseEdges or {}
+local function fullNetwork(api, emit)
+	local rows, seen, baseEdges = {}, {}, {}
 	local net = { map = 0, get = 0, lanes = 0, junctions = 0, edges = 0, laneConfigs = 0 }
 	lanes.cost.net = net
 	local t0 = clock()
-	local map = selected and { selected.edges } or api.engine.system.streetSystem.getNode2SegmentMap()
+	local map = api.engine.system.streetSystem.getNode2SegmentMap()
 	local t1 = clock()
 	if t0 and t1 then net.map = t1 - t0 end
 	for _, segments in pairs(map) do
@@ -277,9 +277,24 @@ readers[lanes.NETWORK] = function(api, emit, ids, selected)
 			end
 		end
 	end
-	local j0 = clock()
+	return rows, baseEdges, net
+end
+
+readers[lanes.NETWORK] = function(api, emit, ids, selected)
+	local rows, baseEdges, net
+	if selected then
+		-- The octree pass already de-duplicated the edges. Keep per-edge
+		-- timing and the second seen table out of the per-step scan.
+		rows, baseEdges = {}, selected.baseEdges
+		for i, e in ipairs(selected.edges) do
+			rows[i] = lanes.edgeRow(baseEdges[e], nil, api)
+		end
+	else
+		rows, baseEdges, net = fullNetwork(api, emit)
+	end
+	local j0 = net and clock()
 	local junctionRows = junctions.rows(api, baseEdges, selected and selected.nodes)
-	local j1 = clock()
+	local j1 = j0 and clock()
 	if j0 and j1 then net.junctions = j1 - j0 end
 	for _, row in ipairs(junctionRows) do
 		rows[#rows+1] = "junction:" .. row
@@ -297,7 +312,7 @@ end
 readers[lanes.CONSTRUCTIONS] = function(api, emit, ids, selected)
 	local rows = {}
 	for _, e in ipairs(selected and selected.constructions or entities(api, "CONSTRUCTION")) do
-		local c = component(api, e, "CONSTRUCTION")
+		local c = selected and selected.constructionData[e] or component(api, e, "CONSTRUCTION")
 		if c then
 			local t = c.transf
 			local x, y = 0, 0
@@ -317,11 +332,11 @@ readers[lanes.LINES] = function(api, emit, ids)
 	local rows = {}
 	for _, e in pairs(api.engine.system.lineSystem.getLines()) do
 		local line = component(api, e, "LINE")
-		local row = tostring(line and line.stops and #line.stops or "?")
+		local stops = line and line.stops
+		local row = tostring(stops and #stops or "?")
 		rows[#rows + 1] = row
 		if emit then
 			local fields = { "stops=" .. row }
-			local stops = get(line, "stops")
 			local n = tonumber(row) or 0
 			for i = 1, n do
 				local stop = get(stops, i)
@@ -375,14 +390,14 @@ readers[lanes.VEHICLES] = function(api, emit, ids)
 		local v = component(api, e, "TRANSPORT_VEHICLE")
 		local path = component(api, e, "MOVE_PATH")
 		local d = path and path.dyn
+		local pos = d and d.pathPos
 		local where = "-"
-		if d and d.pathPos then
-			where = string.format("%d@%.2f v%.2f", d.pathPos.edgeIndex, d.pathPos.pos, d.speed)
+		if pos then
+			where = string.format("%d@%.2f v%.2f", pos.edgeIndex, pos.pos, d.speed)
 		end
 		local row = tostring(v and v.state) .. ":" .. tostring(v and v.stopIndex) .. ":" .. where
 		rows[#rows + 1] = row
 		if emit then
-			local pos = d and d.pathPos
 			local arrival = get(v, "arrivalStationTerminal")
 			local route = get(path, "path")
 			local detail = ""
@@ -649,7 +664,7 @@ end
 -- with why, from the `api` of the state the game script runs in.
 function lanes.read(api)
 	local out, failed = {}, {}
-	lanes.cost = { lanes = {}, sort = 0, hash = 0, bytes = 0 }
+	lanes.cost = { lanes = {}, sort = 0, hash = 0, bytes = 0, measuring = true }
 	for lane = lanes.NETWORK, lanes.PEOPLE do
 		local t0 = clock()
 		local ok, text = pcall(readers[lane], api)
@@ -662,6 +677,7 @@ function lanes.read(api)
 			failed[#failed + 1] = lane .. ": " .. tostring(text)
 		end
 	end
+	lanes.cost.measuring = nil
 	return out, failed
 end
 lanes.clock = clock
@@ -684,7 +700,10 @@ function lanes.spatial(api, box, limit)
 			selected.baseEdges[e] = edge
 			selected.nodes[edge.node0], selected.nodes[edge.node1] = true, true
 		end
-		if component(api, e, "CONSTRUCTION") then
+		local construction = component(api, e, "CONSTRUCTION")
+		if construction then
+			selected.constructionData = selected.constructionData or {}
+			selected.constructionData[e] = construction
 			selected.constructions[#selected.constructions + 1] = e
 		end
 	end

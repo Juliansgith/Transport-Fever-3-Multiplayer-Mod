@@ -115,7 +115,20 @@ libraries), `audit.json` (every baseline target/function and changed scripts),
 `signatures.json` when an exact candidate exists, `native-bundle.json` when
 the selected bundle matches, and `summary.json` with all independent blocking
 checks. A missing candidate does not hide the separate native-bundle failure.
-No game or profile is modified; new snapshots, reports and caches stay private.
+Open the private `review.json` before accepting a port. It lists baseline
+target names absent from the selected bundle, and new names, including
+optional sites. Without a selected match it compares the union of exact
+candidate profiles. Without either match those lists are null. A renamed
+site appears as a removal and an addition.
+
+For changed, added and removed Lua/Teal files the report also shows
+[old, new] occurrence counts of command factory calls and literal
+`subscribeToEvent` names whose counts changed. These text searches can
+match comments and miss dynamic names or changes with equal counts.
+Inspect the scripts and test actual behaviour. No finding enables a hook
+or approves a command.
+
+No game or profile is modified. Snapshots, reports and caches stay private.
 Existing run directories and output/cache locations inside inputs/Git are
 refused before creating anything there.
 

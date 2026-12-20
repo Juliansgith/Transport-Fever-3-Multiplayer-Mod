@@ -323,8 +323,20 @@ pub fn list_saves() -> Vec<String> {
 /// account playing, if known. Each name, with `.sav` added, is what
 /// [`find_save_in`] takes to find the same file.
 pub fn list_saves_in(roots: &[PathBuf], active: Option<u32>) -> Vec<String> {
-    // (account, name, modified)
-    let mut found: Vec<(Option<u32>, String, std::time::SystemTime)> = Vec::new();
+    save_files_in(roots, active)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Only actual files from the same directory scan as the displayed names.
+/// The command line also accepts arbitrary paths. The room picker never does.
+pub(crate) fn save_files() -> Vec<(String, PathBuf)> {
+    save_files_in(&steam_roots(), active_account())
+}
+
+fn save_files_in(roots: &[PathBuf], active: Option<u32>) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
     for root in roots {
         let Ok(accounts) = fs::read_dir(root.join("userdata")) else {
             continue;
@@ -360,39 +372,38 @@ pub fn list_saves_in(roots: &[PathBuf], active: Option<u32>) -> Vec<String> {
                     continue;
                 }
                 let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                found.push((id, stem.to_owned(), modified));
+                found.push((id, stem.to_owned(), modified, file.path()));
             }
         }
     }
     let playing = active.filter(|active| found.iter().any(|(id, ..)| *id == Some(*active)));
-    let mut saves: Vec<(String, std::time::SystemTime)> = match playing {
-        Some(active) => found
-            .into_iter()
-            .filter(|(id, ..)| *id == Some(active))
-            .map(|(_, name, modified)| (name, modified))
-            .collect(),
-        // Without an account playing, a name several accounts have is not
-        // found by name: it is not offered.
-        None => found
-            .iter()
-            .filter(|(id, name, _)| {
-                !found
-                    .iter()
-                    .any(|(other, again, _)| other != id && again.eq_ignore_ascii_case(name))
-            })
-            .map(|(_, name, modified)| (name.clone(), *modified))
-            .collect(),
-    };
-    // Keep automatic recovery saves available, after the player's named saves.
-    let automatic = |name: &str| name.to_ascii_lowercase().starts_with("autosave_");
+    // A name present on two accounts or in two installations is ambiguous.
+    // Count once per stem instead of scanning the folder again for each save.
+    let mut occurrences = BTreeMap::new();
+    found.retain(|(id, ..)| playing.is_none() || *id == playing);
+    for (_, name, ..) in &found {
+        *occurrences
+            .entry(name.to_ascii_lowercase())
+            .or_insert(0usize) += 1;
+    }
+    let mut saves: Vec<_> = found
+        .into_iter()
+        .filter_map(|(_, name, modified, path)| {
+            let folded = name.to_ascii_lowercase();
+            (occurrences[&folded] == 1)
+                .then(|| (folded.starts_with("autosave_"), modified, name, path))
+        })
+        .collect();
+    // Keep recovery saves available, after named saves.
     saves.sort_by(|a, b| {
-        automatic(&a.0)
-            .cmp(&automatic(&b.0))
+        a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.2.cmp(&b.2))
     });
-    saves.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-    saves.into_iter().map(|(name, _)| name).collect()
+    saves
+        .into_iter()
+        .map(|(_, _, name, path)| (name, path))
+        .collect()
 }
 
 /// Exclude only exact internal copy names. User saves such as
@@ -901,6 +912,21 @@ mod tests {
             listed[3..]
                 .iter()
                 .all(|s| s.to_ascii_lowercase().starts_with("autosave_"))
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_new_save_uses_the_directory_entry_even_with_a_repeated_extension() {
+        let root = temp("save-files");
+        let roots = [root.clone()];
+        assert!(save_files_in(&roots, Some(111)).is_empty());
+        let exact = put_save(&root, "111", " Étoile.sav.SAV");
+        put_save(&root, "111", "tpf3mp_room_1515.sav");
+        put_save(&root, "222", "not mine.sav");
+        assert_eq!(
+            save_files_in(&roots, Some(111)),
+            [(" Étoile.sav".to_owned(), exact)]
         );
         fs::remove_dir_all(&root).unwrap();
     }

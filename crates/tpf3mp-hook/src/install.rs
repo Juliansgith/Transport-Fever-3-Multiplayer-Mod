@@ -549,26 +549,32 @@ fn finish_perf(started: Option<Instant>) {
     }
 }
 
-/// After a batch of the room's steps `first..first + updates`: at a
-/// checkpoint, and at the first batch after a world was loaded, the game's
-/// two counters go to the log with the room's step, for two games' logs to
-/// be compared ([`crate::ticks::checkpoint_line`]).
-fn log_counters(first: u64, updates: u32, checkpoint: bool) {
+/// The two game clocks can be read after the first batch. Only a
+/// shared checkpoint can close an interval. During catch-up the first
+/// batch may contain 16 updates where a live player ran just one.
+fn log_counters(first: u64, updates: u32, checkpoint: bool) -> Option<u64> {
     let last = first.saturating_add(u64::from(updates)).saturating_sub(1);
     let before = LAST_STEP_RUN.swap(last, Ordering::AcqRel);
     if checkpoint || before.saturating_add(1) != first {
         let counters = crate::ticks::read_counters(GAME_TIME.load(Ordering::Acquire));
         log_line(&crate::ticks::checkpoint_line(last, counters));
-        // The free-id queue's fingerprint (docs/HOOKS.md, "The free-id
-        // trace").
-        if let Some(line) = crate::persons::freed_ids::trace::checkpoint_line(last) {
-            log_line(&line);
+    }
+    checkpoint.then_some(last)
+}
+
+fn log_interval(last: u64) {
+    // The free-id queue's fingerprint (docs/HOOKS.md, "The free-id
+    // trace").
+    if let Some(line) = crate::persons::freed_ids::trace::checkpoint_line(last) {
+        log_line(&line);
+        for detail in crate::persons::freed_ids::trace::requested_lines(last) {
+            log_line(&detail);
         }
-        // The road entry trace's digest of the in-step appends since the
-        // last checkpoint (docs/HOOKS.md, "The road entry trace").
-        if let Some(line) = crate::roadtrace::take_checkpoint(last) {
-            log_line(&line);
-        }
+    }
+    // The road entry trace's digest of the in-step appends since the
+    // last checkpoint (docs/HOOKS.md, "The road entry trace").
+    if let Some(line) = crate::roadtrace::take_checkpoint(last) {
+        log_line(&line);
     }
 }
 
@@ -636,8 +642,10 @@ unsafe extern "C" fn step_detour(this: usize, a: usize, b: usize, c: usize) {
                     {
                         Err(reason.to_owned())
                     } else {
-                        if let Some(first) = batch.first_step {
-                            log_counters(first, updates, batch.lanes);
+                        if let Some(first) = batch.first_step
+                            && let Some(last) = log_counters(first, updates, batch.lanes)
+                        {
+                            log_interval(last);
                         }
                         result
                     }
@@ -1476,6 +1484,20 @@ mod tests {
         SPEED_ORIGINAL.store(0, Ordering::Release);
         // SAFETY: nothing runs fake_speed now.
         unsafe { detour.detach() }.unwrap();
+    }
+
+    #[test]
+    fn different_first_batches_close_the_same_traffic_and_allocator_interval() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = LAST_STEP_RUN.load(Ordering::Acquire);
+        for size in [1, 16] {
+            LAST_STEP_RUN.store(u64::MAX, Ordering::Release);
+            assert_eq!(log_counters(1, size, false), None);
+            assert_eq!(log_counters(51 - u64::from(size), size, true), Some(50));
+        }
+        // A load just before the checkpoint may close it on the first batch.
+        assert_eq!(log_counters(1990, 11, true), Some(2000));
+        LAST_STEP_RUN.store(previous, Ordering::Release);
     }
 
     #[test]

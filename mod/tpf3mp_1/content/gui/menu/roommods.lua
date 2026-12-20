@@ -40,6 +40,12 @@ end
 -- The pick under way: { finish = function, picked = table or nil }.
 local picking = nil
 
+-- The game can return a literal stem that itself ends in .sav.
+-- Only the launcher has the directory entries to resolve the name.
+local function pickedSave(id)
+	return tostring(id and id.saveGameName or "")
+end
+
 -- What the page held for the save when Use for the room was pressed: the
 -- save's name, its map and year as the page read them, the mods in their
 -- activation order (id, name, source, Mod Hub number) and every setting
@@ -47,7 +53,7 @@ local picking = nil
 -- loaded straight from its list, as a double click does) gives the save
 -- alone: the room then runs the save's own mods.
 function roommods.choice(id, info, describe)
-	local choice = { save = tostring(id and id.saveGameName or ""):gsub("%.sav$", "") }
+	local choice = { save = pickedSave(id) }
 	if not info then return choice end
 	choice.map, choice.year = describe.mapYear(info)
 	choice.mods, choice.params = {}, {}
@@ -126,6 +132,7 @@ function roommods.begin(setPage, picked)
 	if picking then return false end
 	local menuUtil = ug_require "/gui/menu/menu_icon_react_util.tl"
 	local saveUtil = ug_require "/gui/menu/savegame_react_util.tl"
+	local savefiles = ug_require "tpf3mp_1::/scripts/tpf3mp/savefiles.lua"
 	local tileUtil = ug_require "/gui/main/tile_list_react_util.tl"
 	local builtin = ug_require "::/gui/main/builtin.lua"
 	local was = {
@@ -136,6 +143,7 @@ function roommods.begin(setPage, picked)
 		button = menuUtil.makePrimaryButton,
 		page = menuUtil.makePage,
 		card = saveUtil.SavegameCard,
+		group = saveUtil.groupSaves,
 	}
 	-- Each of them is something the page calls: a Lua function, or the
 	-- game's own (bound functions and recipes are tables or userdata,
@@ -144,7 +152,7 @@ function roommods.begin(setPage, picked)
 		return type(v) == "function" or type(v) == "table" or type(v) == "userdata"
 	end
 	if not (callable(was.load) and callable(was.button) and callable(was.page) and callable(was.card)
-		and callable(was.tiles) and callable(was.tile)) then
+		and callable(was.tiles) and callable(was.tile) and callable(was.group)) then
 		say("the game's Load Game page is not as this mod knows it (" .. table.concat({ type(was.load),
 			type(was.button), type(was.page), type(was.card) }, ", ") .. "): not picking there")
 		return false
@@ -155,6 +163,7 @@ function roommods.begin(setPage, picked)
 		menuUtil.makePrimaryButton = was.button
 		menuUtil.makePage = was.page
 		saveUtil.SavegameCard = was.card
+		saveUtil.groupSaves = was.group
 		tileUtil.TileList = was.tiles
 	end
 	-- What a pick ends with: the choice, then the main menu again.
@@ -213,6 +222,13 @@ function roommods.begin(setPage, picked)
 			if text == title then text = _("The room's save and mods") end
 			return was.page(commonParams, text, ...)
 		end
+		-- The page groups the initial list and later asynchronous updates
+		-- through the same function. Filter before grouping so a temporary
+		-- copy cannot hide a real save under the same group title.
+		saveUtil.groupSaves = function(saves, filter, marker, ...)
+			if marker ~= "!" then return was.group(saves, filter, marker, ...) end
+			return was.group(savefiles.visible(saves), filter, marker, ...)
+		end
 		saveUtil.SavegameCard = function(first, second)
 			local params = second or first
 			if type(params) == "table" then
@@ -237,7 +253,7 @@ function roommods.begin(setPage, picked)
 			local got, choice = pcall(roommods.choice, id, info, roommods.describe)
 			if not got then
 				say("what the page held could not be read: " .. tostring(choice))
-				choice = { save = tostring(id and id.saveGameName or "") }
+				choice = { save = pickedSave(id) }
 			end
 			say("picked " .. tostring(choice.save) .. " with " .. tostring(choice.mods and #choice.mods or "its own")
 				.. " mods")

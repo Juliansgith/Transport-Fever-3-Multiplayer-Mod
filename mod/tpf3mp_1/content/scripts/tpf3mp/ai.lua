@@ -242,7 +242,8 @@ function ai.company(seat, roster, registry)
 					local months, paid = loan.months or 0, loan.paid or 0
 					out.owed[#out.owed + 1] = {
 						terms = { type = loan.type or "Custom", amount = whole(loan.amount),
-							duration = whole(months * monthLength), percentage = (loan.rate or 0) * 12,
+							duration = whole(loan.duration or months * monthLength),
+							percentage = loan.percentage or (loan.rate or 0) * 12,
 							id = loan.id, timesPaid = paid },
 						remaining = whole(loan.remaining), payment = whole(loan.payment or 0),
 						months_left = math.max(0, whole(months - paid)),

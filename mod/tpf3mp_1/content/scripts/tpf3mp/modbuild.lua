@@ -58,6 +58,93 @@ modbuild.BUILDS = {
 	PlaceStop = true, EditJunctions = true, PlaceSignals = true,
 }
 
+-- A native click is always cancelled. Its failure says nothing about
+-- the ordered build. Parallel Tracks retries every offset on that false
+-- signal. Wait for the room's real answer, using two private notes as the
+-- HUD does. Only the plugin drains results(), only this state runs callbacks.
+local TICKETS, ANSWERS = "tpf3mp.build.tickets", "tpf3mp.build.answers"
+-- 24 entries of 16 decimal digits, a status and a delimiter fit in 512 bytes.
+local MAX_PENDING = 24
+
+local function outcomes(text)
+	local answers = {}
+	for id, bit in (text or ""):gmatch("(%d+)([+-])") do answers[id] = bit == "+" end
+	return answers
+end
+
+-- Keep answers until their tickets disappear. Two results may reach
+-- the plugin in different frames before the script gets another turn.
+function modbuild.forward(link, results)
+	if not results or #results == 0 then return end
+	local wanted = link:note(TICKETS)
+	if not wanted or wanted == "0" then return end
+	local answers = outcomes(link:note(ANSWERS))
+	for _, r in ipairs(results) do
+		if type(r.ticket) == "number" then
+			answers[string.format("%.0f", r.ticket)] = r.ok == true
+		end
+	end
+	local lines = {}
+	for id in wanted:gmatch("%d+") do
+		if answers[id] ~= nil then lines[#lines + 1] = id .. (answers[id] and "+" or "-") end
+	end
+	if #lines > 0 then link:note(ANSWERS, table.concat(lines)) end
+end
+
+local function answer(link, callback, ok)
+	-- The cancelled local command has no usable result or entity IDs.
+	local done, why = pcall(callback, {}, ok, {})
+	if not done then link:log("a script's build callback failed: " .. tostring(why)) end
+end
+
+function modbuild.callbacks(link)
+	local pending, reserved = {}, false
+	local function publish()
+		local ids = {}
+		for i, entry in ipairs(pending) do ids[i] = entry.id end
+		link:note(TICKETS, #ids > 0 and table.concat(ids, ",") or "0")
+	end
+	local function reserve()
+		if reserved then return true end
+		for _, key in ipairs({ TICKETS, ANSWERS }) do
+			link:note(key, "0")
+			if link:note(key) ~= "0" then return false end
+		end
+		reserved = true
+		return true
+	end
+	local function submit(action, callback)
+		if not callback then return link:command(action) end
+		if #pending >= MAX_PENDING or not reserve() then
+			answer(link, callback, false)
+			return nil, "no space for a script's build answer"
+		end
+		local ok, ticket = link:command(action)
+		if ok and type(ticket) == "number" then
+			pending[#pending + 1] = { id = string.format("%.0f", ticket), callback = callback }
+			publish()
+		else
+			answer(link, callback, false)
+		end
+		return ok, ticket
+	end
+	local function tick()
+		if #pending == 0 then return end
+		local answers = outcomes(link:note(ANSWERS))
+		if next(answers) == nil then return end
+		local waiting, done = {}, {}
+		for _, entry in ipairs(pending) do
+			local list = answers[entry.id] ~= nil and done or waiting
+			list[#list + 1] = entry
+		end
+		if #done == 0 then return end
+		pending = waiting
+		publish()
+		for _, entry in ipairs(done) do answer(link, entry.callback, answers[entry.id]) end
+	end
+	return { submit = submit, tick = tick }
+end
+
 -- The api.cmd tables already wrapped.
 local wrappedCmds = setmetatable({}, { __mode = "k" })
 
@@ -223,6 +310,22 @@ function modbuild.install(cmd, env)
 	local factory = cmd.makeWorldBuildProposalCmd
 	if factory == nil then return nil, "api.cmd has no makeWorldBuildProposalCmd" end
 	local told = {}
+	local send = cmd.sendCommand
+	local made = setmetatable({}, { __mode = "k" })
+	if send ~= nil then
+		cmd.sendCommand = function(command, ...)
+			local build, callback = made[command], ...
+			if build then made[command] = nil end
+			if not build or type(callback) ~= "function" or not env.inRoom()
+				or env.applying() or env.clicks() ~= build.count then
+				return send(command, ...)
+			end
+			-- Still submit the native click to the hook. Its cancellation
+			-- must never trigger the requesting script's retry handler.
+			build.seen.callback = callback
+			return send(command, function() end, select(2, ...))
+		end
+	end
 	cmd.makeWorldBuildProposalCmd = function(proposal, context, ignoreErrors, _playerInitiated, ...)
 		if not env.inRoom() or env.applying() then
 			return factory(proposal, context, ignoreErrors, _playerInitiated, ...)
@@ -242,7 +345,9 @@ function modbuild.install(cmd, env)
 			env.log((seen.action and "a script's follow-up build goes to the room" or ("a script's build is stopped: " .. seen.why))
 				.. (mods[1] and (", from the mod " .. mods[1]) or ""))
 		end
-		return factory(proposal, context, ignoreErrors, true, ...)
+		local command = factory(proposal, context, ignoreErrors, true, ...)
+		if seen.action and command ~= nil then made[command] = { count = count, seen = seen } end
+		return command
 	end
 	wrappedCmds[cmd] = true
 	return true

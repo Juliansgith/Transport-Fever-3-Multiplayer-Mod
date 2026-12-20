@@ -815,13 +815,13 @@ end
 -- the game offers (the loan script's availableLoans), booked to that
 -- company as the game books a loan (a LOAN journal entry, which raises the
 -- account's balance and its loan alike, seen on build 40408), and paid back
--- month by month as an annuity, the interest booked as INTEREST and the
--- rest as LOAN, until nothing is owed; or all at once.
+-- in equal monthly instalments. The percentage is for the full term.
+-- The final instalment includes each rounding residual. Early repayment
+-- clears the principal only, just as in the game's finance script.
 --
 --   roster.loans = { { id =, company =, amount =, remaining =, months =,
---                      paid =, rate = (a month), payment = }, ... }
+--                      paid =, duration =, percentage =, payment =, nextDue = }, ... }
 --   roster.nextLoan = n
---   roster.month = the last month whose payments were booked
 --   roster.loanOffers = { { company = id, availableLoans = { Loan, ... } }, ... }
 
 companies.LOAN_SCRIPT = "::/game_mechanics/finance/loan.gs"
@@ -936,9 +936,7 @@ local function gameTimeNow(api)
 	return ok and type(gameTime) == "number" and gameTime or nil
 end
 
-function companies.loanOffersDue(roster, api)
-	local now = gameTimeNow(api)
-	if now == nil then return false end
+local function loanOffersDue(roster, now)
 	for _, group in ipairs(type(roster) == "table" and roster.loanOffers or {}) do
 		for _, offer in ipairs(type(group) == "table" and group.availableLoans or {}) do
 			if type(offer) == "table" and type(offer.cooldownUntil) == "number" and offer.cooldownUntil < now then
@@ -967,17 +965,11 @@ function companies.refreshLoanOffers(roster, api)
 	return changed
 end
 
--- The month of the game's calendar now, counted from the game's start; nil
--- where the game does not say.
-function companies.monthNow(api)
-	local ok, month = pcall(function()
-		local gt = api.engine.getComponent(api.engine.util.getWorld(), api.type.ComponentType.GAME_TIME)
-		local length = api.util.getDefaultMonthDuration()
-		if type(length) ~= "number" or length <= 0 or type(gt.gameTime) ~= "number" then return nil end
-		return math.floor(gt.gameTime / length), length
-	end)
-	if ok then return month end
-	return nil
+-- Read the clock once, only for a roster that has loans or offers.
+function companies.loanWork(roster, api)
+	if type(roster) ~= "table" or (not roster.loans and not roster.loanOffers) then return end
+	local now = gameTimeNow(api)
+	if now then return companies.due(roster, now) and now or nil, loanOffersDue(roster, now) end
 end
 
 local function monthLength(api)
@@ -996,10 +988,18 @@ local function book(api, send, entity, amount, kind)
 	send(api.cmd.makeJournalBookAssetCmd(entity, entry))
 end
 
--- The monthly payment that pays `amount` back in `months` at `rate` a month.
-local function annuity(amount, rate, months)
-	if rate <= 0 then return math.ceil(amount / months) end
-	return math.ceil(amount * rate / (1 - (1 + rate) ^ -months))
+-- Build 40464's loan_util rounds two independent shares of the original
+-- amount. Rounding the principal before multiplying would change interest.
+local function shares(loan)
+	local exact = loan.amount / loan.months
+	return math.floor(exact + 0.5), math.floor(exact * loan.percentage + 0.5)
+end
+
+local function schedule(loan, duration, percentage, start)
+	loan.duration, loan.percentage = duration, percentage
+	loan.nextDue = start + duration / loan.months
+	local principal, interest = shares(loan)
+	loan.payment = principal + interest
 end
 
 -- The loans of company `id`.
@@ -1032,7 +1032,7 @@ function companies.loanTable(roster, id, real, monthLength, fresh)
 	local obtained = {}
 	for _, loan in ipairs(type(roster) == "table" and companies.loansOf(roster, id) or {}) do
 		obtained[#obtained + 1] = { type = loan.type or "Custom", amount = loan.amount,
-			duration = loan.months * monthLength, percentage = loan.rate * 12,
+			duration = loan.duration or loan.months * monthLength, percentage = loan.percentage or loan.rate * 12,
 			timesPaid = loan.paid, id = loan.id }
 	end
 	return { availableLoans = offers, obtainedLoans = obtained, freeId = type(roster) == "table" and roster.nextLoan or 1 }
@@ -1072,7 +1072,6 @@ function companies.borrow(roster, id, terms, nextTerms, send, api)
 	local amount, duration, percentage = terms.amount, terms.duration, terms.percentage
 	if amount <= 0 or duration <= 0 or percentage < 0 then return false, "the offered loan terms are invalid" end
 	local months = math.max(1, math.floor(duration / length + 0.5))
-	local rate = percentage / 12
 	local now = gameTimeNow(api)
 	if now == nil then return false, "this game does not say what time it is" end
 	local minCooldown, maxCooldown = length * 4, length * 8
@@ -1085,11 +1084,11 @@ function companies.borrow(roster, id, terms, nextTerms, send, api)
 	book(api, send, c.entity, amount, "LOAN")
 	state.availableLoans[slot] = { type = terms.type, cooldownUntil = math.floor(now / length) * length + cooldown }
 	roster.loans = roster.loans or {}
-	roster.nextLoan = (roster.nextLoan or 1)
-	roster.loans[#roster.loans + 1] = { id = roster.nextLoan, company = id, amount = amount, remaining = amount,
-		months = months, paid = 0, rate = rate, payment = annuity(amount, rate, months), type = terms.type }
-	roster.nextLoan = roster.nextLoan + 1
-	roster.month = roster.month or companies.monthNow(api)
+	local loan = { id = roster.nextLoan or 1, company = id, amount = amount, remaining = amount,
+		months = months, paid = 0, type = terms.type }
+	schedule(loan, duration, percentage, now)
+	roster.loans[#roster.loans + 1] = loan
+	roster.nextLoan = loan.id + 1
 	return true
 end
 
@@ -1103,7 +1102,7 @@ function companies.repay(roster, id, terms, send, api)
 	local amount = type(terms) == "table" and tonumber(terms.amount) or nil
 	for i, loan in ipairs(roster.loans or {}) do
 		if loan.id == loanId and loan.company == id then
-			if amount ~= loan.amount then
+			if not amount or (amount ~= loan.amount and amount ~= loan.originalAmount) then
 				return false, "that loan is not this company's: its own are in the Multiplayer window"
 			end
 			local c = companies.find(roster, id)
@@ -1115,39 +1114,56 @@ function companies.repay(roster, id, terms, send, api)
 	return false, "the company has no such loan"
 end
 
--- Books every month since the last one booked: each loan's payment, its
--- interest and the part that pays the loan down. Returns how many months.
-function companies.chargeMonths(roster, month, send, api)
-	if type(month) ~= "number" then return 0 end
-	if roster.month == nil then roster.month = month return 0 end
-	local months = 0
-	while roster.month < month do
-		roster.month = roster.month + 1
-		months = months + 1
-		local keep = {}
-		for _, loan in ipairs(roster.loans or {}) do
-			local c = companies.find(roster, loan.company)
-			local interest = math.floor(loan.remaining * loan.rate + 0.5)
-			local principal = math.min(loan.remaining, math.max(0, loan.payment - interest))
-			if loan.paid + 1 >= loan.months then principal = loan.remaining end
-			if c then
-				if interest > 0 then book(api, send, c.entity, -interest, "INTEREST") end
-				if principal > 0 then book(api, send, c.entity, -principal, "LOAN") end
-			end
-			loan.remaining = loan.remaining - principal
-			loan.paid = loan.paid + 1
-			if loan.remaining > 0 then keep[#keep + 1] = loan end
-		end
-		roster.loans = keep
-	end
-	return months
+-- Before 1.6 loans used a monthly annuity. Keep booked principal and
+-- interest intact. Spread just the outstanding amounts over the remaining
+-- term so that the finance window also calculates the correct payoff.
+-- A pending Repay may still name the original amount.
+local function migrateLoan(loan, previous, now, length)
+	assert(length and loan.rate and loan.paid >= 0 and loan.paid < loan.months
+		and loan.remaining > 0 and loan.remaining <= loan.amount, "invalid saved loan")
+	local paidInterest = loan.paid * loan.payment - (loan.amount - loan.remaining)
+	local interest = math.floor(loan.amount * (loan.rate * 12) + 0.5)
+	local percentage = math.max(0, interest - paidInterest) / loan.remaining
+	local start = math.floor(now / length) * length
+	if previous then start = math.min(start, previous * length) end
+	loan.originalAmount, loan.amount = loan.amount, loan.remaining
+	loan.months, loan.paid, loan.rate = loan.months - loan.paid, 0, nil
+	schedule(loan, loan.months * length, percentage, start)
 end
 
--- Whether a month's payments are due: a company owes something and a month
--- has begun since the last booked.
-function companies.due(roster, month)
-	return type(roster) == "table" and type(month) == "number" and roster.month ~= nil
-		and month > roster.month and #(roster.loans or {}) > 0
+-- One instalment per loan when a full month has elapsed since its last
+-- payment, as in loan.script.tl. A new loan never inherits another clock.
+function companies.chargeMonths(roster, now, send, api, link)
+	local keep = {}
+	for _, loan in ipairs(roster.loans or {}) do
+		if not loan.nextDue then migrateLoan(loan, roster.month, now, monthLength(api)) end
+		if now >= loan.nextDue then
+			local c = assert(companies.find(roster, loan.company), "missing borrower")
+			local principal, interest = shares(loan)
+			if loan.paid + 1 == loan.months then
+				principal = loan.remaining
+				interest = math.floor(loan.amount * loan.percentage + 0.5) - loan.paid * interest
+			end
+			book(api, send, c.entity, -principal, "LOAN")
+			book(api, send, c.entity, -interest, "INTEREST")
+			loan.remaining = loan.remaining - principal
+			loan.paid = loan.paid + 1
+			loan.nextDue = now + loan.duration / loan.months
+			if link and (loan.paid == 1 or loan.paid == loan.months) then
+				link:log("company " .. loan.company .. " loan " .. loan.id .. " payment " .. loan.paid
+					.. "/" .. loan.months .. " principal=" .. principal .. " interest=" .. interest)
+			end
+		end
+		if loan.paid < loan.months then keep[#keep + 1] = loan end
+	end
+	roster.loans, roster.month = keep, nil
+end
+
+function companies.due(roster, now)
+	for _, loan in ipairs(roster.loans or {}) do
+		if not loan.nextDue or now >= loan.nextDue then return true end
+	end
+	return false
 end
 
 -- ------------------------------------------------------------- subsidies

@@ -297,6 +297,14 @@ function Link:note(key, value)
 	return nil
 end
 
+-- Both GUI states can post to the same game bar. Advance the last
+-- sequence number so repeated refusals are visible across windows.
+function Link:notify(text)
+	local key = "tpf3mp.notice"
+	local n = tonumber((self:note(key) or ""):match("^(%d+)")) or 0
+	self:note(key, tostring(n + 1) .. "\t" .. text)
+end
+
 -- What the hook asks of the game, once: { save = name }, { load = name },
 -- or nil.
 function Link:poll()

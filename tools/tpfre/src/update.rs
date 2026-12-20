@@ -2,6 +2,8 @@
 //! An exact, deliberately selected native bundle is still a reviewed input,
 //! never inferred from matching signatures or from normalized function equality.
 
+mod review;
+
 use crate::{archive, audit, build_gate};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -265,16 +267,23 @@ fn pipeline(
     // Capture the candidate report before the selected-bundle gate. A candidate
     // matching 143/143 is useful evidence, but cannot select/enable its native data.
     stage(summary, "signatures", out)?;
-    match audit::verify(&new, &profiles) {
+    let candidate = match audit::verify(&new, &profiles) {
         Ok(signatures) => {
             summary.candidate_targets = Some(signatures.targets.len());
             save(&output.join("signatures.json"), &signatures)?;
             if signatures.review_required {
-                summary.problems.push(Problem { stage: "signatures", reason: "candidate signatures failed; inspect signatures.json".into() });
+                summary.problems.push(Problem {
+                    stage: "signatures",
+                    reason: "candidate signatures failed; inspect signatures.json".into(),
+                });
             }
+            Some(signatures)
         }
-        Err(error) => summary.problems.push(Problem { stage: "signatures", reason: format!("no valid exact-build candidate: {error:#}; inspect audit.json and prepare its profile") }),
-    }
+        Err(error) => {
+            summary.problems.push(Problem { stage: "signatures", reason: format!("no valid exact-build candidate: {error:#}; inspect audit.json and prepare its profile") });
+            None
+        }
+    };
     stage(summary, "native-bundle", out)?;
     let verified = match build_gate::verify(&new, repository) {
         Ok(verified) => {
@@ -293,6 +302,23 @@ fn pipeline(
             None
         }
     };
+    let review = review::collect(
+        &comparison,
+        old,
+        &new,
+        verified.as_ref().map(|v| &v.report),
+        candidate.as_ref(),
+    )?;
+    save(&output.join("review.json"), &review)?;
+    let missing = review
+        .missing_targets
+        .as_ref()
+        .map_or_else(|| "unknown".into(), |targets| targets.len().to_string());
+    writeln!(
+        out,
+        "review.json: {missing} baseline target names omitted, {} scripts with changed command/event counts",
+        review.script_changes.len()
+    )?;
     if comparison
         .old
         .as_ref()

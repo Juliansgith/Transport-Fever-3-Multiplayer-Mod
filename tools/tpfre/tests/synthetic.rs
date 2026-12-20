@@ -1222,16 +1222,28 @@ fn one_update_run_snapshots_the_install_then_checks_tests_and_builds_in_order() 
     assert_eq!(summary["candidate_targets"], 1);
     assert!(output.join("audit.json").is_file());
     assert!(output.join("native-bundle.json").is_file());
+    let review: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("review.json")).expect("review"))
+            .expect("review JSON");
+    assert_eq!(review["compared_with"], "selected");
+    assert_eq!(review["missing_targets"], serde_json::json!({}));
+    assert_eq!(review["script_changes"], serde_json::json!({}));
 }
 
 #[test]
 fn a_matching_candidate_keeps_an_unreviewed_update_out_of_cargo() {
-    let f = update_build(MIDDLE_TARGET);
+    let f = update_build(
+        &MIDDLE_TARGET.replace("name = 'middle'", "name = 'middle'\nrequired = false"),
+    );
     let game = f._root.path().join("game");
     let mut bytes = std::fs::read(game.join("game.exe")).expect("game");
     // Identity changes while .text (and its old signature) remains unchanged.
     bytes[0x88..0x8c].copy_from_slice(&12345u32.to_le_bytes());
     std::fs::write(game.join("game.exe"), &bytes).expect("updated game");
+    std::fs::write(
+        game.join("clocks.tl"),
+        b"state:subscribeToEvent(\n 'spawnHolidayBalloon')\napi.cmd.makeScriptingSendEventCmd('', id, name,{})"
+    ).expect("changed script");
     let snapshot = f._root.path().join("updated archive");
     tpfre::archive::create(&tpfre::archive::Options {
         game: &game,
@@ -1247,6 +1259,7 @@ fn a_matching_candidate_keeps_an_unreviewed_update_out_of_cargo() {
     let new_id = tpf3mp_hookcore::profile::BuildIdentity::of_bytes(&bytes);
     let candidate = std::fs::read_to_string(f.bundle.join("hooks.toml"))
         .expect("old profile")
+        .replace("name = 'middle'", "name = 'replacement'")
         .replace(&old_id.sha256, &new_id.sha256)
         .replace(
             &format!("pe_timestamp = {}", old_id.pe_timestamp.expect("timestamp")),
@@ -1269,6 +1282,21 @@ fn a_matching_candidate_keeps_an_unreviewed_update_out_of_cargo() {
     assert_eq!(summary["candidate_targets"], 1);
     assert!(output.join("audit.json").is_file());
     assert!(output.join("signatures.json").is_file());
+    let review: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(output.join("review.json")).expect("review before the bundle gate"),
+    )
+    .expect("review JSON");
+    assert_eq!(review["compared_with"], "candidate");
+    assert_eq!(review["missing_targets"]["middle"], "optional");
+    assert_eq!(review["added_targets"]["replacement"], "optional");
+    assert_eq!(
+        review["script_changes"]["files/clocks.tl"]["subscribe:spawnHolidayBalloon"],
+        serde_json::json!([0, 1])
+    );
+    assert_eq!(
+        review["script_changes"]["files/clocks.tl"]["makeScriptingSendEventCmd"],
+        serde_json::json!([0, 1])
+    );
     assert_eq!(
         std::fs::read_to_string(f.repository.join("profiles/native-build.txt")).expect("selection"),
         "fixture-build\n"
