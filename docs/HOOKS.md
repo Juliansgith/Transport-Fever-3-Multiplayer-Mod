@@ -96,6 +96,13 @@ An *optional* target that is simply absent is recorded and does not fail the
 profile. Everything else fails closed. The hook logs the precise reason and
 leaves the game untouched.
 
+The scanner searches for the longest uninterrupted run of fixed bytes,
+then checks the whole candidate for wildcard patterns. It counts overlapping
+matches and reports the exact ambiguity count without retaining a list of
+hits. On Windows the search for nearby trampoline space skips each occupied
+reservation down to its allocation base. Walking it a page at a time could
+exceed the launch timeout on a large game image.
+
 ### Where the resolver scans (production vs. this repo's test)
 
 `resolve` takes a byte slice plus the address its first byte corresponds to, so

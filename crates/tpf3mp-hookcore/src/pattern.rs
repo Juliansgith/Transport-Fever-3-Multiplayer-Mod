@@ -21,10 +21,10 @@ enum Nibblet {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pattern {
     bytes: Vec<Nibblet>,
-    /// Index of the first fixed byte, used to anchor the scan. `None` only for
-    /// an all-wildcard pattern, which [`Pattern::parse`] rejects.
+    /// Longest contiguous literal and its offset. One-byte anchors such
+    /// as a register prefix occur millions of times in the game's code.
     anchor: usize,
-    anchor_byte: u8,
+    literal: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -69,18 +69,30 @@ impl Pattern {
         if bytes.is_empty() {
             return Err(PatternError::Empty);
         }
-        let anchor = bytes
+        let mut start = 0;
+        let mut longest = 0..0;
+        for (i, byte) in bytes.iter().enumerate() {
+            if *byte == Nibblet::Any {
+                start = i + 1;
+            } else if i + 1 - start > longest.len() {
+                longest = start..i + 1;
+            }
+        }
+        if longest.is_empty() {
+            return Err(PatternError::AllWildcards);
+        }
+        let anchor = longest.start;
+        let literal = bytes[longest]
             .iter()
-            .position(|n| matches!(n, Nibblet::Fixed(_)))
-            .ok_or(PatternError::AllWildcards)?;
-        let anchor_byte = match bytes[anchor] {
-            Nibblet::Fixed(value) => value,
-            Nibblet::Any => unreachable!("anchor points at a fixed byte"),
-        };
+            .map(|byte| match byte {
+                Nibblet::Fixed(b) => *b,
+                Nibblet::Any => unreachable!("a contiguous literal has no wildcards"),
+            })
+            .collect();
         Ok(Self {
             bytes,
             anchor,
-            anchor_byte,
+            literal,
         })
     }
 
@@ -95,7 +107,7 @@ impl Pattern {
 
     /// Whether the pattern matches `haystack` starting exactly at `pos`.
     pub fn matches_at(&self, haystack: &[u8], pos: usize) -> bool {
-        let Some(window) = haystack.get(pos..pos + self.bytes.len()) else {
+        let Some(window) = haystack.get(pos..).and_then(|tail| tail.get(..self.len())) else {
             return false;
         };
         self.bytes
@@ -107,47 +119,43 @@ impl Pattern {
             })
     }
 
-    /// Every start offset in `haystack` where the pattern matches.
-    ///
-    /// The scan seeks the pattern's first fixed byte and only then checks the
-    /// whole window, so an all-wildcard prefix costs nothing.
+    /// Visit every possible match, including overlapping ones. The fixed
+    /// run narrows the search. Check every other byte as in matches_at.
+    fn visit(&self, haystack: &[u8], mut hit: impl FnMut(usize)) {
+        let Some(last) = haystack.len().checked_sub(self.len()) else {
+            return;
+        };
+        let finder = memchr::memmem::Finder::new(&self.literal);
+        let search = &haystack[self.anchor..self.anchor + last + self.literal.len()];
+        let mut next = 0;
+        while let Some(relative) = finder.find(&search[next..]) {
+            let start = next + relative;
+            if self.literal.len() == self.len() || self.matches_at(haystack, start) {
+                hit(start);
+            }
+            next = start + 1;
+        }
+    }
+
+    /// Every start offset in the haystack where the pattern matches.
     pub fn find_all(&self, haystack: &[u8]) -> Vec<usize> {
         let mut hits = Vec::new();
-        let width = self.bytes.len();
-        if width > haystack.len() {
-            return hits;
-        }
-        // Anchor positions: the first fixed byte must sit at `start + anchor`,
-        // so the earliest start is 0 and the latest is haystack.len() - width.
-        let last_start = haystack.len() - width;
-        let mut probe = self.anchor;
-        let last_probe = last_start + self.anchor;
-        while probe <= last_probe {
-            match memchr(self.anchor_byte, &haystack[probe..=last_probe]) {
-                Some(rel) => {
-                    let found = probe + rel;
-                    let start = found - self.anchor;
-                    if self.matches_at(haystack, start) {
-                        hits.push(start);
-                    }
-                    probe = found + 1;
-                }
-                None => break,
-            }
-        }
+        self.visit(haystack, |start| hits.push(start));
         hits
     }
 
-    /// The single offset where the pattern matches, or a [`ScanError`] when it
-    /// matches zero or several times. Uniqueness is the whole point of a
-    /// signature: a scanner that silently took the first of several matches
-    /// could hook the wrong function on a patched build.
+    /// Require exactly one match. Even a very broad signature needs only
+    /// constant extra space to report the exact ambiguity count.
     pub fn find_unique(&self, haystack: &[u8]) -> Result<usize, ScanError> {
-        let hits = self.find_all(haystack);
-        match hits.as_slice() {
-            [] => Err(ScanError::NotFound),
-            [only] => Ok(*only),
-            many => Err(ScanError::Ambiguous { count: many.len() }),
+        let (mut index, mut count) = (0, 0);
+        self.visit(haystack, |start| {
+            index = start;
+            count += 1;
+        });
+        match count {
+            0 => Err(ScanError::NotFound),
+            1 => Ok(index),
+            count => Err(ScanError::Ambiguous { count }),
         }
     }
 }
@@ -166,15 +174,6 @@ impl fmt::Debug for Pattern {
         }
         f.write_str("\")")
     }
-}
-
-/// Index of the first `needle` byte in `haystack`.
-///
-/// A local, dependency-free equivalent of `memchr`: the scan runs over module
-/// sections tens of megabytes wide, so anchoring on one byte before checking a
-/// full window matters, but it is not worth a crate.
-fn memchr(needle: u8, haystack: &[u8]) -> Option<usize> {
-    haystack.iter().position(|&byte| byte == needle)
 }
 
 #[cfg(test)]
@@ -248,5 +247,35 @@ mod tests {
     fn pattern_longer_than_haystack_never_matches() {
         let pattern = Pattern::parse("48 8B C0 90").unwrap();
         assert!(pattern.find_all(&[0x48, 0x8B]).is_empty());
+    }
+
+    #[test]
+    fn overlapping_literals_and_wildcards_agree_with_every_window() {
+        for text in [
+            "00",
+            "00 00",
+            "?? 00 00 ??",
+            "01 ?? 00 00",
+            "00 01 ?? 00 01",
+            "?? 01 ??",
+        ] {
+            let p = Pattern::parse(text).unwrap();
+            assert!(!p.matches_at(&[0], usize::MAX));
+            for len in 0..=9 {
+                for bits in 0..(1 << len) {
+                    let bytes: Vec<u8> = (0..len).map(|i| ((bits >> i) & 1) as u8).collect();
+                    let expected: Vec<_> = (0..len).filter(|&i| p.matches_at(&bytes, i)).collect();
+                    assert_eq!(p.find_all(&bytes), expected, "{text}: {bytes:?}");
+                    assert_eq!(
+                        p.find_unique(&bytes),
+                        match expected.as_slice() {
+                            [] => Err(ScanError::NotFound),
+                            [at] => Ok(*at),
+                            many => Err(ScanError::Ambiguous { count: many.len() }),
+                        }
+                    );
+                }
+            }
+        }
     }
 }

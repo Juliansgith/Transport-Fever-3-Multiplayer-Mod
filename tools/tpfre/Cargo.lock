@@ -760,6 +760,7 @@ version = "1.5.1"
 dependencies = [
  "iced-x86",
  "libc",
+ "memchr",
  "serde",
  "sha2",
  "thiserror",
