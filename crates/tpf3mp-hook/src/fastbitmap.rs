@@ -129,15 +129,19 @@ fn word_mask(from: u64, len: u64) -> u32 {
 /// Called by the game in place of the original, with its arguments: `this`
 /// a `BitmapRasterizable`, whose bitmap holds the span's bits.
 pub unsafe extern "system" fn fill(this: usize, x: i32, y: i32, count: i32) -> u8 {
+    // The updated loop checks the count before dereferencing the bitmap.
+    if crate::build_data::native::GAME_BUILD == 40464 && count <= 0 {
+        return 0;
+    }
     // SAFETY: the object the game called with: its width at +0x10.
     let width = unsafe { std::ptr::read_unaligned((this + 0x10) as *const i32) };
     let start = y.wrapping_mul(width).wrapping_add(x);
     let end = start.wrapping_add(count);
-    if start >= end {
-        // The original's own early answer: no bit set.
+    if start >= end && crate::build_data::native::GAME_BUILD != 40464 {
+        // Before 40464 the original compared the end before the first write.
         return 0;
     }
-    if start < 0 {
+    if start < 0 || start >= end {
         // A span below bit 0, or one whose end wrapped round: the game's
         // own loop decides what it does.
         HANDED.fetch_add(1, Ordering::Relaxed);
@@ -195,7 +199,18 @@ pub fn install(resolved: &ResolvedProfile) -> String {
             &format!("the profile has no {TARGET:?}; the game's own span fill"),
         );
     };
-    install_at(target.address as usize)
+    install_at(span_entry(target.address as usize))
+}
+
+// 40464 starts with test r9d,r9d / jle ret. Preserve that early return.
+// The four arguments are untouched at +5 and the rest of the prologue
+// is straight-line code that the trampoline can relocate.
+fn span_entry(target: usize) -> usize {
+    if crate::build_data::native::GAME_BUILD == 40464 {
+        target + 5
+    } else {
+        target
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -340,11 +355,50 @@ mod original_tests {
 
     #[test]
     fn every_span_leaves_the_bitmap_as_the_games_loop_does() {
+        compare_spans(&ORIGINAL_BYTES);
+    }
+
+    #[test]
+    fn spans_match_the_40464_bitmap_loop() {
+        // This build uses SHLX. Only execute on a compatible machine.
+        if !std::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let profile = tpf3mp_hookcore::profile::Profile::from_toml(include_str!(
+            "../../../profiles/tf3_build40464_steam_windows/hooks.toml"
+        ))
+        .unwrap();
+        let target = profile.targets.iter().find(|t| t.name == TARGET).unwrap();
+        assert_eq!(target.prologue.len(), 66);
+        assert!(target.pattern().matches_at(&target.prologue, 0));
+        compare_spans(&target.prologue);
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(target.prologue[..5], [0x45, 0x85, 0xc9, 0x7e, 0x3a]);
+            let mut page = Page::new();
+            let entry = page.code(&target.prologue);
+            // SAFETY: this test owns the executable page for the duration
+            // of both calls. No other thread can reach this copy.
+            unsafe {
+                let detour = tpf3mp_hookcore::detour::InlineDetour::install(
+                    span_entry(entry) as *mut u8,
+                    fill as *const u8,
+                )
+                .unwrap();
+                let installed = std::mem::transmute::<usize, Fill>(entry);
+                assert_eq!(installed(0, 0, 0, 0), 0);
+                let mut bits = [0; 3];
+                assert_eq!(run(installed, &mut bits, 48, 30, 0, 36), 0);
+                assert_eq!(bits, [0xc0000000, u32::MAX, 3]);
+                detour.detach().unwrap();
+            }
+        }
+    }
+
+    fn compare_spans(code: &[u8]) {
         let mut page = Page::new();
         // SAFETY: the game's function, position independent, in an
         // executable page that outlives every call below.
-        let original: Fill =
-            unsafe { std::mem::transmute::<usize, Fill>(page.code(&ORIGINAL_BYTES)) };
+        let original: Fill = unsafe { std::mem::transmute::<usize, Fill>(page.code(code)) };
         // Every span here starts at or past bit 0: `fill` hands none on.
         let mut seed = 0xD1B5_4A32_D192_ED03u64;
         let mut next = || {

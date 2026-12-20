@@ -914,6 +914,7 @@ pub unsafe fn register(api: &LuaApi, l: State) {
                 (b"edgewatched", native_edgewatched),
                 (b"preview", native_preview),
                 (b"previews", native_previews),
+                (b"canDraw", native_can_draw),
                 (b"draw", native_draw),
                 (b"drawn", native_drawn),
                 (b"drawcost", native_drawcost),
@@ -1602,6 +1603,17 @@ unsafe fn push_outcome(api: &LuaApi, l: State, outcome: Result<(), String>) -> c
             }
         }
     }
+}
+
+/// Whether the optional 3D renderer is available on this build. A busy
+/// renderer is still available and the GUI will retry it as usual.
+unsafe extern "C-unwind" fn native_can_draw(l: State) -> c_int {
+    let Some(api) = API.get() else {
+        return 0;
+    };
+    // SAFETY: Lua gave this function its state with a free result slot.
+    unsafe { (api.pushboolean)(l, c_int::from(crate::drawing::installed())) };
+    1
 }
 
 /// `draw(from)`: arms this thread to draw member `from`'s preview with the
@@ -4991,6 +5003,10 @@ my_timetables";
         let lua = Lua::new();
         lua.register();
         let member = "ab".repeat(32);
+        assert_eq!(
+            lua.run("return tostring(tpf3mp_native.canDraw())"),
+            Ok("false".into())
+        );
         assert_eq!(
             lua.run(&format!("return tpf3mp_native.draw('{member}')")),
             Ok("false|this build cannot draw the others' previews".into())

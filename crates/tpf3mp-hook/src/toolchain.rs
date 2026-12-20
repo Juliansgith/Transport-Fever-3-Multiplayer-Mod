@@ -896,6 +896,80 @@ type ExistsFn = unsafe extern "C-unwind" fn(usize, i32) -> u8;
 /// `StartAt(tool, snap, 1, start, direction)`.
 type StartAtFn = unsafe extern "C-unwind" fn(usize, *const u8, u8, *const f32, *const u8) -> usize;
 
+/// 40464 inlined StartAt in the click callback. The profile covers the
+/// stores from the snap through the two state flags, and both engine calls.
+/// Only touch the fields written on this path. Padding and other controls
+/// in this range belong to the game.
+fn inline_start_fields(
+    snap: &[u8; SNAP_SIZE],
+    direction: &[u8; DIRECTION_SIZE],
+    revision: &[u32; 3],
+    start: &[f32; 3],
+    mut write: impl FnMut(usize, &[u8]),
+) {
+    write(0x880, &snap[..14]);
+    write(0x890, &[0; 16]);
+    write(0x8ac, &[0]);
+    write(0x8b0, &[0]);
+    for (i, word) in revision.iter().enumerate() {
+        write(0x8e8 + 4 * i, &word.to_le_bytes());
+    }
+    if direction[0x10] == 1 {
+        write(0xc4, &direction[..14]);
+        write(0xd4, &[1]);
+    }
+    write(0x900, &direction[..12]);
+    for offset in [0x910, 0x91c] {
+        for (i, value) in start.iter().enumerate() {
+            write(offset + 4 * i, &value.to_le_bytes());
+        }
+    }
+    write(0x844, &1u32.to_le_bytes());
+    write(0xc0, &[1]);
+}
+
+type ReadRevision = unsafe extern "C-unwind" fn(usize, *mut [u32; 3], i32) -> *mut [u32; 3];
+
+/// The game owns a live, idle StreetBuilder on its UI thread. The edge has
+/// already passed EntityExists on the same engine, as in the callback.
+unsafe fn inline_start(
+    tool: usize,
+    engine: usize,
+    read: usize,
+    found: &Found,
+    start: &[f32; 3],
+    direction: &[u8; DIRECTION_SIZE],
+) -> bool {
+    if !crate::interval::writable(tool, 0x928) {
+        return false;
+    }
+    let mut revision = [0; 3];
+    // SAFETY: check() verified the direct revision call in the callback.
+    // 40464 returns the caller's three-word storage in RAX.
+    let reader = unsafe { std::mem::transmute::<usize, ReadRevision>(read) };
+    let output = &raw mut revision;
+    if unsafe { reader(engine, output, found.edge) } != output {
+        return false;
+    }
+    inline_start_fields(
+        &snap_bytes(found),
+        direction,
+        &revision,
+        start,
+        |offset, bytes| {
+            // SAFETY: only the verified fields in the writable object above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (tool + offset) as *mut u8,
+                    bytes.len(),
+                )
+            }
+        },
+    );
+    true
+}
+
 /// The street builder `this` begins its frame (main thread): starts the
 /// next segment from the room's edge when everything says so.
 pub fn on_step(this: usize) {
@@ -954,25 +1028,34 @@ pub fn on_step(this: usize) {
             return;
         }
     }
-    let snap = snap_bytes(&found);
     let direction_bytes = direction_bytes(direction, kind);
-    // SAFETY: StartAt as the profile resolved it (its whole body is the
-    // signature, and the callback's own call of it checked), called as the
-    // game's callback calls it: the tool, which runs its frame on this
-    // thread now, a start point and a direction laid out as the callback
-    // lays them out, for an edge that exists in the tool's engine, and the
-    // start point the click's callback captured. It copies what it is
-    // handed before it returns.
-    let start_at: StartAtFn = unsafe { std::mem::transmute::<usize, StartAtFn>(start_at) };
-    unsafe {
-        start_at(
-            tool,
-            snap.as_ptr(),
-            1,
-            start.as_ptr(),
-            direction_bytes.as_ptr(),
-        )
-    };
+    if crate::build_data::native::GAME_BUILD == 40464 {
+        // SAFETY: on the tool thread after its identity, idle state,
+        // settings, engine and the room's edge were all checked above.
+        if !unsafe { inline_start(tool, engine, start_at, &found, &start, &direction_bytes) } {
+            dropped(Some("the street tool cannot accept a start here"));
+            return;
+        }
+    } else {
+        let snap = snap_bytes(&found);
+        // SAFETY: StartAt as the profile resolved it (its whole body is the
+        // signature, and the callback's own call of it checked), called as the
+        // game's callback calls it: the tool, which runs its frame on this
+        // thread now, a start point and a direction laid out as the callback
+        // lays them out, for an edge that exists in the tool's engine, and the
+        // start point the click's callback captured. It copies what it is
+        // handed before it returns.
+        let start_at: StartAtFn = unsafe { std::mem::transmute::<usize, StartAtFn>(start_at) };
+        unsafe {
+            start_at(
+                tool,
+                snap.as_ptr(),
+                1,
+                start.as_ptr(),
+                direction_bytes.as_ptr(),
+            )
+        };
+    }
     log_once(format!(
         "street tool: continues from the room's segment, {} direction",
         if direction.is_some() {
@@ -1028,8 +1111,13 @@ pub fn check(
     if call_target(code, snap + SNAP_CALL) != Some(start_at) {
         return Err(format!("the callback does not call {START_AT}"));
     }
-    let revision = call_target(code, start_at + START_AT_REVISION_CALL)
-        .ok_or_else(|| format!("{START_AT} does not read the edge's revision"))?;
+    let revision = if crate::build_data::native::GAME_BUILD == 40464 {
+        // Both checks live in the callback itself after inlining.
+        snap
+    } else {
+        call_target(code, start_at + START_AT_REVISION_CALL)
+            .ok_or_else(|| format!("{START_AT} does not read the edge's revision"))?
+    };
     if call_target(code, revision + REVISION_EXISTS_CALL) != Some(exists) {
         return Err(format!(
             "{START_AT}'s revision read does not call {ENTITY_EXISTS}"
@@ -1846,6 +1934,36 @@ mod tests {
     }
 
     #[test]
+    fn inlined_start_keeps_padding_and_unrelated_tool_state_intact() {
+        for direction in [None, Some([1.0, 0.0, 0.0])] {
+            let mut tool = [0x55; 0x930];
+            let mut snap = [0; SNAP_SIZE];
+            snap[..4].copy_from_slice(&12i32.to_le_bytes());
+            inline_start_fields(
+                &snap,
+                &direction_bytes(direction, 1),
+                &[21, 22, 23],
+                &[1., 2., 3.],
+                |offset, bytes| tool[offset..offset + bytes.len()].copy_from_slice(bytes),
+            );
+            assert_eq!(tool[0x880..0x884], 12i32.to_le_bytes());
+            assert_eq!(tool[0x8f0..0x8f4], 23u32.to_le_bytes());
+            assert_eq!(
+                tool[0x900..0x904],
+                direction.map_or(0f32, |d| d[0]).to_le_bytes()
+            );
+            assert_eq!(tool[0xd4], if direction.is_some() { 1 } else { 0x55 });
+            assert_eq!(tool[0x910..0x91c], tool[0x91c..0x928]);
+            assert_eq!(tool[0x924..0x928], 3f32.to_le_bytes());
+            assert_eq!(tool[0x844..0x848], 1u32.to_le_bytes());
+            assert_eq!(tool[0xc0], 1);
+            for k in [0xc1, 0xd5, 0x848, 0x88e, 0x8a0, 0x8f4, 0x90c, 0x928] {
+                assert_eq!(tool[k], 0x55);
+            }
+        }
+    }
+
+    #[test]
     fn the_targets_check_each_other() {
         let add = 0x1_409d_4040usize;
         let mut names: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1855,7 +1973,11 @@ mod tests {
         names.insert(SNAP, 0x1_4056_d949 + SCAN_TO_SNAP);
         names.insert(START_AT, 0x1_4057_0a30);
         names.insert(ENTITY_EXISTS, 0x1_404f_7170);
-        let revision = 0x1_42bb_af00usize;
+        let revision = if crate::build_data::native::GAME_BUILD == 40464 {
+            names[SNAP]
+        } else {
+            0x1_42bb_af00usize
+        };
         let calls: BTreeMap<usize, usize> = [
             (names[ADD_CALL], add),
             (names[SNAP] + SNAP_CALL, names[START_AT]),

@@ -38,6 +38,8 @@ name: release
 # - TPF3MP_GAME_ARCHIVE_40444: the private archive of build 40444 (Steam
 #   build ID 26643808), checked when that bundle is selected; the 40425
 #   archive stays available for the commits released on 40425.
+# - TPF3MP_GAME_ARCHIVE_40464: the private archive of build 40464 (Steam
+#   build ID 27439096). Keep the 40444 archive for previous releases.
 # - TPF3MP_CANDIDATE_GAME_ARCHIVE: optional private archive for static candidate
 #   signature checks on update feature branches; never selects a native bundle.
 #
@@ -110,6 +112,7 @@ jobs:
       TPF3MP_UPDATED_GAME_ARCHIVE: ${{ vars.TPF3MP_UPDATED_GAME_ARCHIVE }}
       TPF3MP_GAME_ARCHIVE_40423: ${{ vars.TPF3MP_GAME_ARCHIVE_40423 }}
       TPF3MP_GAME_ARCHIVE_40425: ${{ vars.TPF3MP_GAME_ARCHIVE_40425 }}
+      TPF3MP_GAME_ARCHIVE_40464: ${{ vars.TPF3MP_GAME_ARCHIVE_40464 }}
       TPF3MP_GAME_ARCHIVE_40444: ${{ vars.TPF3MP_GAME_ARCHIVE_40444 }}
       TPF3MP_CANDIDATE_GAME_ARCHIVE: ${{ vars.TPF3MP_CANDIDATE_GAME_ARCHIVE }}
     steps:
@@ -125,7 +128,7 @@ jobs:
           $archive = & ./tools/github/select-game-archive.ps1 -SelectedBuild $selectedBuild `
             -ReleaseArchive $env:TPF3MP_GAME_ARCHIVE -UpdatedArchive $env:TPF3MP_UPDATED_GAME_ARCHIVE `
             -Archive40423 $env:TPF3MP_GAME_ARCHIVE_40423 -Archive40425 $env:TPF3MP_GAME_ARCHIVE_40425 `
-            -Archive40444 $env:TPF3MP_GAME_ARCHIVE_40444
+            -Archive40444 $env:TPF3MP_GAME_ARCHIVE_40444 -Archive40464 $env:TPF3MP_GAME_ARCHIVE_40464
           $quietCargo = Join-Path $env:USERPROFILE '.claude/tools/quiet-cargo/quiet-cargo.cmd'
           if (-not (Test-Path -LiteralPath $quietCargo -PathType Leaf)) {
             throw 'Install quiet-cargo on the private runner before enabling game verification'

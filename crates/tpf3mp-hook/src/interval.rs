@@ -113,6 +113,14 @@ pub const LAYOUT_40408: Layout = Layout {
 /// `RunGameSimLoop` 0x11e640, each 40408's in size, instruction count and
 /// the place of every call and reference, with the same fields).
 pub fn layout_for(profile: &str) -> Option<Layout> {
+    // 40464: CGame::Step 0x116890, RunGameSimLoop 0x11b310. The
+    // owner grew by eight bytes, the simulation slots did not move.
+    if profile == "Transport Fever 3 Build 40464 (Steam, Windows x64)" {
+        return Some(Layout {
+            m_data: 0x1f8,
+            ..LAYOUT_40408
+        });
+    }
     [
         "Build 40408",
         "Build 40420",

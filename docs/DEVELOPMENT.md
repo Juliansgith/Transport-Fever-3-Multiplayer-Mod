@@ -244,6 +244,14 @@ Build 40444 (Steam build ID 26643808, the update of 2026-11-20) has
 `tf3_build40444_steam_windows`; the 40425 variable stays for the commits
 released on 40425. Without it a 40444-selected commit fails verification.
 
+Build 40464 (Steam build ID 27439096) selects the complete private archive
+in `TPF3MP_GAME_ARCHIVE_40464`. Keep the 40444 archive for v1.5.1. To run
+the binary checks locally, point `TPF3MP_TF3_BUILD40464_EXE` at the archived
+executable and run `cargo test -p tpf3mp-hookcore --test tf3_build40464_profile`.
+The [port notes](../investigation/UPDATE_40464_2026-12-20.md) describe the
+new layout and the real-game checks. Every release still requires the
+private verification workflow on the selected commit.
+
 Set up the runner and repository variable in each repository before merging
 these release-workflow changes there. A runner registered to a fork and the
 fork's variables do not configure upstream. Without the variable the workflow
@@ -466,11 +474,11 @@ tpf3mp-launcher --server 127.0.0.1:29470 --name bob --auto-join --invite-file in
 tpf3mp-launcher --server 127.0.0.1:29470 --name cat --auto-join --invite-file invite.txt --auto-play
 ```
 
-With Transport Fever 3 itself (build 40444), two games run on one PC like
+With Transport Fever 3 itself (build 40464), two games run on one PC like
 this:
 
 ```sh
-tpf3mp-rig --players 2 --stagger 75 --wait-for-games --no-snapshots --server local     --game "<Steam>/steamapps/common/Transport Fever 3/TransportFever3.exe" --game-build 40444
+tpf3mp-rig --players 2 --stagger 75 --wait-for-games --no-snapshots --server local     --game "<Steam>/steamapps/common/Transport Fever 3/TransportFever3.exe" --game-build 40464
 ```
 
 - `--stagger 75` starts each game 75 s after the one before: two started at

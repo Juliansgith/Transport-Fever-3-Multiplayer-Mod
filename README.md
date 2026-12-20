@@ -9,6 +9,11 @@ with your friends in one world, each with your own company or sharing one.
 > [release notes](https://github.com/Juliansgith/Transport-Fever-3-Multiplayer-Mod/releases)
 > for supported actions and remaining playtest checks.
 
+This branch targets **Transport Fever 3 build 40464** on Steam for
+Windows (Steam build 27439096). The [v1.5.2 candidate notes](docs/RELEASE_NOTES_1.5.2.md)
+list the tested actions and remaining checks. Players still on build 40444
+should use v1.5.1.
+
 ## What you get
 
 - **Rooms with a six-character invite.** Create a room, send your friends

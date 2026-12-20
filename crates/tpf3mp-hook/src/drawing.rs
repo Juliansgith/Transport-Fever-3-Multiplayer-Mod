@@ -858,8 +858,7 @@ pub unsafe fn install(
     at: &dyn Fn(&str) -> Result<usize, String>,
     detour: unsafe fn(*mut u8, *const u8) -> Result<usize, String>,
 ) -> String {
-    let why =
-        |error: String| format!("the others' build previews are not drawn (fail closed): {error}");
+    let why = |error: String| format!("3D build previews unavailable, using map outlines: {error}");
     let code = |name: &str| -> Option<Vec<u8>> {
         let address = at(name).ok()?;
         // SAFETY: an instruction the profile resolved and checked in this

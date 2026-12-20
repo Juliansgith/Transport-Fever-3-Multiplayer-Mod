@@ -513,7 +513,11 @@ pub mod candidates {
         toggle_env: TOGGLE_ENV,
         target: SITE,
         expected: &EXPECTED,
-        steal: 8,
+        steal: if crate::build_data::native::GAME_BUILD == 40464 {
+            7
+        } else {
+            8
+        },
         context: CONTEXT,
         does: "the PersonCapacity candidates are put in entity order before their capacities are summed for the destination draw",
         alive_every: 1 << 14,
@@ -527,13 +531,18 @@ pub mod candidates {
     pub fn vectors_at(rsp: u64, rbx: u64) -> Result<Vectors, &'static str> {
         let vector = rsp.wrapping_add(VECTOR_AT_RSP);
         if rbx != vector {
-            return Err("rbx is not the candidate vector");
+            return Err("the candidate vector does not match the frame");
         }
         Ok(Vectors::one(vector))
     }
 
     fn vectors(regs: &SavedRegs, _probe: &mut Probe) -> Result<Vectors, &'static str> {
-        vectors_at(SavedRegs::rsp(regs), regs.rbx)
+        let vector = if crate::build_data::native::GAME_BUILD == 40464 {
+            regs.rbp.wrapping_add(0x90)
+        } else {
+            regs.rbx
+        };
+        vectors_at(SavedRegs::rsp(regs), vector)
     }
 
     unsafe extern "system" fn hook(regs: *mut SavedRegs) {
@@ -706,6 +715,28 @@ pub mod needs_path {
     pub use crate::build_data::native::persons::needs_path::USES;
 
     type Getter = unsafe extern "system" fn(shared: u64) -> u64;
+    static RELEASE_AT: AtomicU64 = AtomicU64::new(0);
+    const RELEASE: &str = "SimEntityNeedsPath/release shared data";
+
+    /// The new writer constructs a new shared pointer into a local pair,
+    /// replaces the system's pair and decrements the old reference. Use
+    /// the game's own constructor and release so the allocator, reference
+    /// counts and any final destruction stay in the engine.
+    unsafe fn unshare(system: u64, old: u64, getter: u64, release: u64) {
+        type CopyData = unsafe extern "system" fn(*mut [u64; 2], u64) -> *mut [u64; 2];
+        type Release = unsafe extern "system" fn(u64);
+        // SAFETY: both functions resolved from the 40464 profile. Only
+        // the owning simulation thread may replace this system's pair.
+        unsafe {
+            let copy = std::mem::transmute::<usize, CopyData>(getter as usize);
+            let drop_old = std::mem::transmute::<usize, Release>(release as usize);
+            let pair = (system + DATA) as *mut [u64; 2];
+            let mut private = [0; 2];
+            copy(&mut private, (*pair)[0]);
+            pair.write(private);
+            drop_old(old);
+        }
+    }
     static GETTER_AT: AtomicU64 = AtomicU64::new(0);
     static UNSHARED: AtomicU64 = AtomicU64::new(0);
     static STATE: State = State::new();
@@ -741,6 +772,12 @@ pub mod needs_path {
                 "the data getter at {getter:#x} is not the measured copy-on-write getter"
             ));
         }
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            let release = resolved
+                .get(RELEASE)
+                .ok_or_else(|| format!("no {RELEASE}"))?;
+            RELEASE_AT.store(release.address, Ordering::Release);
+        }
         GETTER_AT.store(getter, Ordering::Release);
         Ok(())
     }
@@ -756,7 +793,11 @@ pub mod needs_path {
     }
 
     fn vectors(regs: &SavedRegs, probe: &mut Probe) -> Result<Vectors, &'static str> {
-        let system = regs.r13;
+        let system = if crate::build_data::native::GAME_BUILD == 40464 {
+            regs.rsi
+        } else {
+            regs.r13
+        };
         let control: u64 = probe
             .read(system.wrapping_add(CONTROL))
             .ok_or("the system's data is unreadable")?;
@@ -772,8 +813,18 @@ pub mod needs_path {
             // SAFETY: the engine's own copy-on-write getter (head checked at
             // install), called as its writers call it, on the thread that
             // runs the system's update, with the system's shared pointer.
-            let fun: Getter = unsafe { std::mem::transmute::<usize, Getter>(getter as usize) };
-            unsafe { fun(system.wrapping_add(DATA)) };
+            if crate::build_data::native::GAME_BUILD == 40464 {
+                let release = RELEASE_AT.load(Ordering::Acquire);
+                if release == 0 {
+                    return Err("missing data release");
+                }
+                // SAFETY: the live system owns this shared pair. Its
+                // control block and positive use count were checked above.
+                unsafe { unshare(system, control, getter, release) };
+            } else {
+                let fun: Getter = unsafe { std::mem::transmute::<usize, Getter>(getter as usize) };
+                unsafe { fun(system.wrapping_add(DATA)) };
+            }
             let n = UNSHARED.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 {
                 log::line(&format!(
@@ -829,8 +880,15 @@ pub mod freed_ids {
     };
 
     fn vectors(regs: &SavedRegs, probe: &mut Probe) -> Result<Vectors, &'static str> {
+        let slot = if crate::build_data::native::GAME_BUILD == 40464 {
+            regs.r13
+                .checked_add(crate::build_data::native::persons::freed_ids::BETWEEN_CHANGES)
+                .ok_or("the engine pointer overflows")?
+        } else {
+            regs.r12
+        };
         let vector: u64 = probe
-            .read(regs.r12)
+            .read(slot)
             .ok_or("the removed-ids slot is unreadable")?;
         if vector == 0 {
             return Err("the modification has no removed ids");
@@ -1539,13 +1597,17 @@ pub mod freed_ids {
                 let engine = SIM_ENGINE.load(Ordering::Acquire);
                 if engine == 0
                     || saved.r13 != engine
-                    || Some(saved.r12) != engine.checked_add(layout::BETWEEN_CHANGES)
+                    || (crate::build_data::native::GAME_BUILD != 40464
+                        && Some(saved.r12) != engine.checked_add(layout::BETWEEN_CHANGES))
                 {
                     return;
                 }
                 let _timer = perf::time(Piece::PersonOrder);
                 let mut probe = Probe::new();
-                let Some(vector) = probe.read::<u64>(saved.r12) else {
+                let Some(vector) = engine
+                    .checked_add(layout::BETWEEN_CHANGES)
+                    .and_then(|at| probe.read::<u64>(at))
+                else {
                     note_unread();
                     return;
                 };
@@ -2149,6 +2211,16 @@ mod tests {
 
     #[test]
     fn each_site_finds_its_vectors_where_the_engine_keeps_them() {
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(departures::vectors_at(0x1000).as_slice(), &[0x1010, 0x1028]);
+            assert_eq!(arrivals::vectors_at(0x1000).as_slice(), &[0x1008]);
+            assert_eq!(
+                candidates::vectors_at(0x2000, 0x2110).map(|v| v.as_slice().to_vec()),
+                Ok(vec![0x2110])
+            );
+            assert!(candidates::vectors_at(0x2000, 0x2070).is_err());
+            return;
+        }
         // departures: [rbp+7] and [rbp+0x1f]; arrivals: [rbp-0x78].
         assert_eq!(departures::vectors_at(0x1000).as_slice(), &[0x1007, 0x101f]);
         assert_eq!(arrivals::vectors_at(0x1000).as_slice(), &[0xf88]);
@@ -2169,11 +2241,13 @@ mod tests {
         let slot = Box::new(vector.at());
         let mut regs = regs();
         regs.r12 = &*slot as *const u64 as u64;
+        regs.r13 = regs.r12 - 0x1f0;
         run(&freed_ids::BATCH, &mut regs);
         assert_eq!(vector.ids(), vec![12, 30, 44]);
         // An empty slot is a refusal, nothing written.
         let none = Box::new(0u64);
         regs.r12 = &*none as *const u64 as u64;
+        regs.r13 = regs.r12 - 0x1f0;
         run(&freed_ids::BATCH, &mut regs);
         assert!(freed_ids::BATCH.state.refused.load(Ordering::Relaxed) >= 1);
     }
@@ -2188,7 +2262,7 @@ mod tests {
         // A frame whose [rbp+7] and [rbp+0x1f] hold the two headers.
         let mut frame = vec![0u8; 0x80];
         let rbp = frame.as_mut_ptr() as u64 + 0x20;
-        for (offset, vector) in [(7i64, &persons), (0x1f, &cargo)] {
+        for (offset, vector) in [(departures::FIRST, &persons), (departures::SECOND, &cargo)] {
             let at = (rbp.wrapping_add_signed(offset) - frame.as_ptr() as u64) as usize;
             for (i, word) in vector.header.iter().enumerate() {
                 frame[at + 8 * i..at + 8 * i + 8].copy_from_slice(&word.to_le_bytes());
@@ -2225,6 +2299,7 @@ mod tests {
         system[3] = control.as_ptr() as u64;
         let mut regs = regs();
         regs.r13 = system.as_mut_ptr() as u64;
+        regs.rsi = regs.r13;
         run(&needs_path::BATCH, &mut regs);
         assert_eq!(list.ids(), vec![100, 300, 600]);
     }
@@ -2357,7 +2432,8 @@ mod splice_tests {
         let header = Box::new([begin, begin + 16, begin + 16]);
         let slot = Box::new(header.as_ptr() as u64);
         // engine+0xf8 is read by the site: a fake engine big enough.
-        let engine = vec![0u8; 0x200];
+        let mut engine = vec![0u8; 0x200];
+        engine[0x1f0..0x1f8].copy_from_slice(&slot.to_le_bytes());
 
         let mut code = vec![0x41, 0x54, 0x41, 0x55, 0x55]; // push r12; push r13; push rbp
         code.extend_from_slice(&[0x49, 0xBC]); // mov r12, imm64
@@ -2367,7 +2443,17 @@ mod splice_tests {
         code.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
         code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 0x80
         let site_at = code.len();
+        let current = crate::build_data::native::GAME_BUILD == 40464;
+        if current {
+            // Preserve RDI and RBX around the real vector bounds loads.
+            code.insert(site_at, 0x57);
+            code.insert(site_at + 1, 0x53);
+        }
+        let site_at = code.len();
         code.extend_from_slice(&freed_ids::EXPECTED);
+        if current {
+            code.extend_from_slice(&[0x5b, 0x5f, 0xe8]);
+        }
         // The call's rel32: to a `ret` placed after the epilogue below.
         let rel_at = code.len();
         code.extend_from_slice(&[0, 0, 0, 0]);

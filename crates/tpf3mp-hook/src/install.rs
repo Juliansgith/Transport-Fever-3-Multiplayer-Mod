@@ -457,6 +457,32 @@ unsafe extern "C" fn step_speed(this: usize, a: usize, b: usize, c: usize) -> u6
     }
 }
 
+pub const INLINE_SPEED_TARGET: &str = "GameSim::Step/inline speed";
+pub const INLINE_SPEED_BYTES: [u8; 7] = [0x44, 0x39, 0xf8, 0x44, 0x0f, 0x4f, 0xf8];
+
+/// 40464 inlines GetSpeed. Select the same count in both inputs to
+/// max(GameSpeed, queued steps) so a local key cannot advance a paused room.
+/// Leave the game's values alone outside a room.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn select_speed(regs: &mut tpf3mp_hookcore::detour::SavedRegs, updates: u64) {
+    if updates != OWN_SPEED {
+        regs.rax = updates;
+        regs.r15 = updates;
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn inline_step_speed(regs: *mut tpf3mp_hookcore::detour::SavedRegs) {
+    // SAFETY: the splice provides a live block. RSI holds GameSim at this
+    // site. The game has just loaded the same CGameTime through these two
+    // fields with the simulation buffers held for the duration of this call.
+    let regs = unsafe { &mut *regs };
+    let data = unsafe { (regs.rsi as *const usize).add(1).read() };
+    let time = unsafe { ((data + 0x28) as *const usize).read() };
+    GAME_TIME.store(time, Ordering::Release);
+    select_speed(regs, UPDATES.load(Ordering::Acquire));
+}
+
 /// The step's signature: a member function, `this` and its arguments in
 /// the first registers. All four are passed on unchanged, so the detour is
 /// transparent whatever the game's step takes in them.
@@ -821,14 +847,27 @@ fn install_inner(profile: &Profile, link_name: &str) -> Result<u64, String> {
         .address;
     // Without the speed held, one call of the step could run several
     // updates: no room's game without it (fail closed).
-    let speed_rva = resolved
-        .get(SPEED_TARGET)
-        .ok_or_else(|| format!("the profile has no {SPEED_TARGET}"))?
-        .address;
-    let call_rva = resolved
-        .get(SPEED_CALL_TARGET)
-        .ok_or_else(|| format!("the profile has no {SPEED_CALL_TARGET}"))?
-        .address;
+    let inline_speed = crate::build_data::native::GAME_BUILD == 40464;
+    let speed_targets = if inline_speed {
+        let site = resolved
+            .get(INLINE_SPEED_TARGET)
+            .ok_or("missing 40464 speed selection")?
+            .address;
+        if site.checked_sub(step_rva) != Some(0x3a5) {
+            return Err("40464 speed selection is outside its expected step site".into());
+        }
+        (site, None)
+    } else {
+        let speed_rva = resolved
+            .get(SPEED_TARGET)
+            .ok_or_else(|| format!("the profile has no {SPEED_TARGET}"))?
+            .address;
+        let call_rva = resolved
+            .get(SPEED_CALL_TARGET)
+            .ok_or_else(|| format!("the profile has no {SPEED_CALL_TARGET}"))?
+            .address;
+        (speed_rva, Some(call_rva))
+    };
     // Without the link to the mod, the room's actions could not be applied
     // and the player's not handed over: no room's game without it.
     let at = |name: &str| -> Result<usize, String> {
@@ -997,26 +1036,42 @@ fn install_inner(profile: &Profile, link_name: &str) -> Result<u64, String> {
     // detour has its target's ABI (four register arguments passed through).
     // The getter and the step's call of it go first, so the step never runs
     // with the room's pace but the game's speed.
-    let speed = unsafe {
-        detour_forever(
-            (base + speed_rva as usize) as *mut u8,
-            speed_detour as *const u8,
-        )
+    if let (speed_rva, Some(call_rva)) = speed_targets {
+        let speed = unsafe {
+            detour_forever(
+                (base + speed_rva as usize) as *mut u8,
+                speed_detour as *const u8,
+            )
+        }
+        .map_err(|error| format!("detouring {SPEED_TARGET}: {error}"))?;
+        SPEED_ORIGINAL.store(speed, Ordering::Release);
+        // SAFETY: the call site the profile resolved inside the step, which no
+        // thread runs yet; install checks it is a call of the getter, and
+        // step_speed has the getter's ABI.
+        let redirect = unsafe {
+            tpf3mp_hookcore::detour::CallRedirect::install(
+                (base + call_rva as usize) as *mut u8,
+                base + speed_rva as usize,
+                step_speed as *const u8,
+            )
+        }
+        .map_err(|error| format!("redirecting {SPEED_CALL_TARGET}: {error:?}"))?;
+        std::mem::forget(redirect);
+    } else {
+        // SAFETY: one path enters this compare, immediately after the speed load.
+        // Both whole instructions are position independent. The splice checks them
+        // before patching, while the launcher still owns the suspended game.
+        let installed = unsafe {
+            tpf3mp_hookcore::detour::Splice::install(
+                (base + speed_targets.0 as usize) as *mut u8,
+                &INLINE_SPEED_BYTES,
+                7,
+                inline_step_speed,
+            )
+        }
+        .map_err(|error| format!("intercepting {INLINE_SPEED_TARGET}: {error}"))?;
+        std::mem::forget(installed);
     }
-    .map_err(|error| format!("detouring {SPEED_TARGET}: {error}"))?;
-    SPEED_ORIGINAL.store(speed, Ordering::Release);
-    // SAFETY: the call site the profile resolved inside the step, which no
-    // thread runs yet; install checks it is a call of the getter, and
-    // step_speed has the getter's ABI.
-    let redirect = unsafe {
-        tpf3mp_hookcore::detour::CallRedirect::install(
-            (base + call_rva as usize) as *mut u8,
-            base + speed_rva as usize,
-            step_speed as *const u8,
-        )
-    }
-    .map_err(|error| format!("redirecting {SPEED_CALL_TARGET}: {error:?}"))?;
-    std::mem::forget(redirect);
     // SAFETY: Lua's print, which the profile resolved; no Lua state runs
     // before the game's loading screen, long after the hook installs;
     // print_detour has the ABI of a Lua C function.
@@ -1262,6 +1317,10 @@ unsafe fn lua_api(at: &dyn Fn(&str) -> Result<usize, String>) -> Result<lua::Lua
             unsafe { std::mem::transmute::<usize, _>(address) }
         }};
     }
+    if crate::build_data::native::GAME_BUILD == 40464 {
+        // SAFETY: verify_identity and the live profile check precede this call.
+        return unsafe { crate::lua40464::resolve(at) };
+    }
     Ok(lua::LuaApi {
         gettop: function!("lua_gettop"),
         settop: function!("lua_settop"),
@@ -1309,6 +1368,30 @@ mod tests {
             tests::{FakeControl, Script, begin, command_event},
         },
     };
+
+    #[test]
+    fn inline_speed_overrides_both_the_local_speed_and_queued_steps_only_in_rooms() {
+        use tpf3mp_hookcore::detour::SavedRegs;
+        // SAFETY: SavedRegs is exclusively integer fields.
+        let mut initial: SavedRegs = unsafe { std::mem::zeroed() };
+        initial.rax = 1;
+        initial.r15 = 4;
+        initial.rsi = 42;
+        let mut regs = initial;
+        select_speed(&mut regs, OWN_SPEED);
+        assert_eq!(regs, initial);
+        for updates in [0, 1, 3, 8] {
+            select_speed(&mut regs, updates);
+            assert_eq!(
+                regs,
+                SavedRegs {
+                    rax: updates,
+                    r15: updates,
+                    ..initial
+                }
+            );
+        }
+    }
 
     /// A Lua state the fake step's "game script" runs in, while one is set.
     static SCRIPT_STATE: AtomicUsize = AtomicUsize::new(0);

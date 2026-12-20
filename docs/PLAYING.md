@@ -3,6 +3,19 @@
 How to play Transport Fever 3 together with TPF3-MP. Windows is the first
 supported game platform; Linux and macOS packages remain for development.
 
+## Matching the December update
+
+Use the v1.5.2 candidate with the Windows Steam game reporting build 40464.
+Use v1.5.1 on 40444. Everyone in the room should use the same release.
+The launcher, hook and bundled mod belong together. See the
+[candidate notes](RELEASE_NOTES_1.5.2.md) for what has been tested.
+On build 40464, look for a turquoise outline when a teammate plans a
+road or track and a circle for a stop or building. They show approximate
+locations. Long routes show up to 24 samples. Only the builder sees the
+3D models and the game's collision warnings. A shared company is recommended
+while the native filters for company-specific views are unavailable.
+Leave Big Maps disabled on 40464.
+
 ## What you need
 
 - Transport Fever 3, the same build and mods as everyone in your room, in
@@ -603,11 +616,10 @@ protected folder such as Program Files.
 - **Vehicles and lines.** Buy vehicles in a depot's store, make and change
   lines in the line manager, and send vehicles out, stop them or sell
   them, as usual: every player's game does it together, and your window
-  hears it a moment after your click. On Steam build 40444, station clicks
-  made while a new line waits for the room are kept in order. On other
-  supported builds, wait for the new line to appear before adding its next
-  station; the copied line window is made from build 40444's (40444
-  changed the game's window).
+  hears it a moment after your click. With the matching Steam game and mod
+  (40464 with v1.5.2 or 40444 with v1.5.1), station clicks made while a
+  new line waits for the room are kept in order. On other builds, wait
+  for the line to appear first.
 - **Companies.** Everyone starts in the save's own company, together. In
   the Multiplayer window you can found a company of your own, join
   another, rename or recolour yours, and dissolve it once you are its last

@@ -7,7 +7,8 @@ param(
   [string]$UpdatedArchive,
   [string]$Archive40423,
   [string]$Archive40425,
-  [string]$Archive40444
+  [string]$Archive40444,
+  [string]$Archive40464
 )
 $ErrorActionPreference = 'Stop'
 
@@ -17,6 +18,7 @@ switch ($SelectedBuild.Trim()) {
   'tf3_build40423_steam_windows' { $archive = $Archive40423; break }
   'tf3_build40425_steam_windows' { $archive = $Archive40425; break }
   'tf3_build40444_steam_windows' { $archive = $Archive40444; break }
+  'tf3_build40464_steam_windows' { $archive = $Archive40464; break }
   default { throw "No private archive mapping for selected native bundle '$SelectedBuild'" }
 }
 if ([string]::IsNullOrWhiteSpace($archive)) {

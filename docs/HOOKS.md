@@ -1,5 +1,7 @@
 # The native hook
 
+For the current Windows Steam build, see the [40464 port notes](../investigation/UPDATE_40464_2026-12-20.md). Earlier build numbers and disassembly below describe the builds on which each technique was first checked.
+
 Acceptance status: line waypoints passed ordinary two-player game
 acceptance on 2026-10-16 and are enabled. Entity rename/recolour
 ([investigation/TPF3_RENAME_2026-10-07.md](../investigation/TPF3_RENAME_2026-10-07.md))
@@ -95,6 +97,13 @@ on the way to a refusal:
 An *optional* target that is simply absent is recorded and does not fail the
 profile. Everything else fails closed. The hook logs the precise reason and
 leaves the game untouched.
+
+The scanner searches for the longest uninterrupted run of fixed bytes,
+then checks the whole candidate for wildcard patterns. It counts overlapping
+matches and reports the exact ambiguity count without retaining a list of
+hits. On Windows the search for nearby trampoline space skips each occupied
+reservation down to its allocation base. Walking it a page at a time could
+exceed the launch timeout on a large game image.
 
 ### Where the resolver scans (production vs. this repo's test)
 
@@ -4061,6 +4070,21 @@ Verdict 12 (mean ..., slowest ...; its proposal ... ms [...], the game's
 verdict ... ms), ...`.
 
 ### Build previews
+
+On Steam 40464 the 3D drawing hooks have no verified targets. The
+optional Lua `canDraw()` query tells the GUI whether those hooks are
+installed. An older hook with no query still uses the original drawing
+path. A temporarily busy renderer retains its normal retries.
+
+With no native renderer, the receiving GUI draws non-blocking terrain
+overlays through `api.gui.mission.setZone` and `setZoneCircle`. The bounds
+are 24 straight strips per road or track and one circle per construction
+or stop. Each member has separate keys. A replacement, cancellation or
+room exit removes the old keys. The GUI skips building a local proposal,
+scanning the street network and evaluating collisions for these outlines.
+They have no effect on the ordered action or on its validation.
+
+The following describes the 3D path on builds with a verified renderer.
 
 What a player's build tool shows before the click, the road, track,
 station or building it would build, the other members see in their own
