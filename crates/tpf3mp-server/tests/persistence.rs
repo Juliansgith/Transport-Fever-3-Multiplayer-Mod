@@ -45,6 +45,32 @@ fn compacting(
     }
 }
 
+/// Reaching a given turn does not imply the blocking log rewrite has
+/// finished. Restart only after the room installed a compacted log.
+async fn wait_for_compaction(server: &RunningServer) {
+    tokio::time::timeout(common::WAIT, async {
+        loop {
+            let metrics = server.stats.render_metrics();
+            let installed = metrics
+                .lines()
+                .find_map(|line| line.strip_prefix("tpf3mp_logs_compacted_total "))
+                .and_then(|value| value.parse::<u64>().ok())
+                .expect("the server reports its compaction counter");
+            if installed > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no log was compacted before restart:\n{}",
+            server.stats.render_metrics()
+        )
+    });
+}
+
 fn commands(player: &Player) -> usize {
     player
         .applied
@@ -131,11 +157,7 @@ async fn survive_a_restart(name: &str, secret: [u8; 32], compact_log_at: Option<
         .unwrap();
     let players = play_all(players, |p| commands(p) == 1 && p.executed >= 20).await;
     if compact_log_at.is_some() {
-        let metrics = first.stats.render_metrics();
-        assert!(
-            !metrics.contains("tpf3mp_logs_compacted_total 0\n"),
-            "the log was compacted:\n{metrics}"
-        );
+        wait_for_compaction(&first).await;
     }
     first.shut_down().await;
 
@@ -273,12 +295,7 @@ async fn experimental_scan_plan_survives_restart_and_compaction() {
         let mut player = Player::new(owner);
         player.play_until(|p| p.executed >= 20).await;
         if compact_log_at.is_some() {
-            assert!(
-                !first
-                    .stats
-                    .render_metrics()
-                    .contains("tpf3mp_logs_compacted_total 0\n")
-            );
+            wait_for_compaction(&first).await;
         }
         first.shut_down().await;
         let second = RunningServer::start(compacting(&dir, secret, compact_log_at)).await;
