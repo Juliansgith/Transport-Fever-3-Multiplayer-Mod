@@ -13,6 +13,7 @@ GAME_MAIN_PAGE = (
     'local table_util = ug_require "/scripts/table_util.tl" as TableUtil\n'
     'local deluxe = ug_require "configs/deluxe_content.lua"\n'
     'local notes = ug_require "releasenotes_window.tl"\n'
+    'local startWithReleaseNotes = mainPageParams.params and mainPageParams.params.startWithReleaseNotes or false\n'
     'local GameEditionTextMainPage = react.RegisterRecipe(\n'
     '\tif titleIconOnlyState:old() then\n'
     '\t\treact.setStyleClasses("title-icon-only")\n'
@@ -63,6 +64,17 @@ class MainPageBuilderTests(unittest.TestCase):
         self.assertIn('localKey = "tpf3mp-lobby"', built)
         self.assertIn('localKey = "tpf3mp-no-logo"', built)
         self.assertIn('localKey = "edition-logo"', built)
+
+    def test_release_notes_still_require_the_game_request_and_a_free_menu(self):
+        built = make_main_page.build(GAME_MAIN_PAGE)
+        self.assertIn(
+            "local startWithReleaseNotes = mainPageParams.params and "
+            "mainPageParams.params.startWithReleaseNotes and not lobby.deferReleaseNotes() or false",
+            built,
+        )
+        self.assertEqual(built.count("lobby.deferReleaseNotes()"), 1)
+        with self.assertRaisesRegex(SystemExit, "anchor found 0x"):
+            make_main_page.build(GAME_MAIN_PAGE.replace("local startWithReleaseNotes", "local renamed"))
 
     def test_rebuild_adds_multiplayer_entry_without_reactivating_native_news_icon(self):
         built = make_main_page.build(GAME_MAIN_PAGE)
