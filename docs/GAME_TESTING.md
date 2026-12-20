@@ -110,6 +110,13 @@ second player with it disabled on the first. It also requires one value per
 player and affects only those child games. Use equal batch periods/caps for
 this comparison so the floor is the only policy difference.
 
+On build 40464, `room.ps1` uses the 40464 native bundle by default.
+If a modal window prevents the normal quit buttons from working, close
+the developer console first. For an owned test process only,
+`quit.ps1 -DesktopFromConsole -GamePids <pid>` invokes the desktop exit
+callback used by the game. It discards unsaved work. Check for a save in
+progress before using it.
+
 For an ordinary main-menu start, use `room.ps1 -ManualRoom -Run <name>`.
 It installs the mod and starts the local server, agents and games with the
 same isolation checks, then prints their PIDs. It does **not** connect players,

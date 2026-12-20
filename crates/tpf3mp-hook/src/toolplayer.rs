@@ -100,7 +100,7 @@ pub struct FilterLayout {
 }
 
 pub fn filter_layout(code: &[u8], site: usize) -> Option<FilterLayout> {
-    let code = code.get(..48)?;
+    let code = code.get(..FILTER_BYTES.len())?;
     let same = code
         .iter()
         .zip(FILTER_BYTES.iter())
@@ -609,9 +609,9 @@ fn read_layout(resolved: &ResolvedProfile, tool: Tool, shape: u64) -> bool {
         return true;
     }
     let player = code(shape, BULLDOZER_STORE_BYTES.len()).and_then(bulldozer_player_offset);
-    let filter = resolved
-        .get(BULLDOZER_FILTER)
-        .and_then(|f| code(f.address, 48).and_then(|c| filter_layout(c, f.address as usize)));
+    let filter = resolved.get(BULLDOZER_FILTER).and_then(|f| {
+        code(f.address, FILTER_BYTES.len()).and_then(|c| filter_layout(c, f.address as usize))
+    });
     let list = resolved.get(BULLDOZER_LIST).and_then(|l| {
         code(l.address, BULLDOZER_LIST_BYTES.len())
             .and_then(|c| store_offset(c, &BULLDOZER_LIST_BYTES, BULLDOZER_LIST_DISP_AT))
@@ -740,13 +740,21 @@ fn install_tools(_resolved: &ResolvedProfile) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    fn layout(older: usize, current: usize) -> usize {
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            current
+        } else {
+            older
+        }
+    }
+
     use super::*;
 
     #[test]
     fn the_stores_give_their_fields() {
         assert_eq!(
             store_offset(&STREET_STORE_BYTES, &STREET_STORE_BYTES, STREET_DISP_AT),
-            Some(0xc0)
+            Some(layout(0xc0, 0x100))
         );
         assert_eq!(
             store_offset(
@@ -754,10 +762,10 @@ mod tests {
                 &MODIFIER_STORE_BYTES,
                 MODIFIER_DISP_AT
             ),
-            Some(0xa0)
+            Some(layout(0xa0, 0xe0))
         );
         let mut other = STREET_STORE_BYTES;
-        other[30] = 0x30;
+        other[30] ^= 0x10;
         assert_eq!(
             store_offset(&other, &STREET_STORE_BYTES, STREET_DISP_AT),
             None,
@@ -776,9 +784,17 @@ mod tests {
     #[test]
     fn the_station_tools_stores_give_their_fields() {
         for (bytes, at, want) in [
-            (&CONSTRUCTION_STORE_BYTES[..], CONSTRUCTION_DISP_AT, 0xa0),
-            (&TERMINAL_STORE_BYTES[..], TERMINAL_DISP_AT, 0xa0),
-            (&MODULE_STORE_BYTES[..], MODULE_DISP_AT, 0xa8),
+            (
+                &CONSTRUCTION_STORE_BYTES[..],
+                CONSTRUCTION_DISP_AT,
+                layout(0xa0, 0xe0),
+            ),
+            (
+                &TERMINAL_STORE_BYTES[..],
+                TERMINAL_DISP_AT,
+                layout(0xa0, 0xe0),
+            ),
+            (&MODULE_STORE_BYTES[..], MODULE_DISP_AT, layout(0xa8, 0xe8)),
         ] {
             assert_eq!(store_offset(bytes, bytes, at), Some(want));
             let mut other = bytes.to_vec();
@@ -798,12 +814,12 @@ mod tests {
         // [r14+0x28],ebx.
         let mut bytes = BULLDOZER_STORE_BYTES;
         bytes[3..7].copy_from_slice(&0x031e_a3f0_i32.to_le_bytes());
-        assert_eq!(bulldozer_player_offset(&bytes), Some(0x28));
-        bytes[15] = 0x88;
+        assert_eq!(bulldozer_player_offset(&bytes), Some(layout(0x28, 0x30)));
+        bytes[BULLDOZER_DISP_AT - 1] ^= 0x10;
         assert_eq!(
             bulldozer_player_offset(&bytes),
             None,
-            "not a store of ebx: refused"
+            "a store from another register: refused"
         );
         assert_eq!(bulldozer_player_offset(&BULLDOZER_STORE_BYTES[..10]), None);
     }
@@ -816,7 +832,7 @@ mod tests {
                 &BULLDOZER_LIST_BYTES,
                 BULLDOZER_LIST_DISP_AT
             ),
-            Some(0xa8)
+            Some(layout(0xa8, 0xb0))
         );
         assert_eq!(
             store_offset(
@@ -824,11 +840,11 @@ mod tests {
                 &BULLDOZER_SETTER_BYTES,
                 BULLDOZER_SETTER_DISP_AT
             ),
-            Some(0xa8),
+            Some(layout(0xa8, 0xb0)),
             "the setter writes the list the constructor made"
         );
         let mut other = BULLDOZER_SETTER_BYTES;
-        other[12] = 0x9A;
+        other[BULLDOZER_SETTER_DISP_AT - 1] ^= 0x10;
         assert_eq!(
             store_offset(&other, &BULLDOZER_SETTER_BYTES, BULLDOZER_SETTER_DISP_AT),
             None,
@@ -845,10 +861,10 @@ mod tests {
             filter_layout(&bytes, 0x1_404c_4c32),
             Some(FilterLayout {
                 vtable: 0x1_436a_ef70,
-                filter: 0xc0
+                filter: layout(0xc0, 0xc8)
             })
         );
-        bytes[17] = 0x18;
+        bytes[17] ^= 0x10;
         assert_eq!(
             filter_layout(&bytes, 0x1_404c_4c32),
             None,

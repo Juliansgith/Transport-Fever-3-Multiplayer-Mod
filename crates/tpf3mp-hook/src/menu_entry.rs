@@ -63,12 +63,12 @@ use crate::lobby;
 /// through to the original, where the detour answers them.
 ///
 /// The executables whose game `manager_window.tl` the copy was made from:
-/// 40444 (the game's file SHA-256 `d94adf0d…`, 2026-11-21). The copy made
+/// 40464 (the game's file SHA-256 92ad74bc…, 2026-12-20). The copy made
 /// from 40420's file (`9608c068…`, also 40423's and 40425's) was replaced
 /// when 40444 changed the game's window (its line problem and capacity
 /// filters), so those builds no longer get it.
 const MANAGER_WINDOW_BUILD_SHA256: [&str; 1] =
-    ["51a7cafa6b57bee804f1f513a9c58aa7a01a1d4ba3048c46e1fb4daa3d039c49"];
+    ["9fd42e583faa20aab22bc4b3ebb2235604a56f23bff6091f9a27912c340d79c4"];
 
 pub fn manager_window_supported(profile: &Profile) -> bool {
     MANAGER_WINDOW_BUILD_SHA256.contains(&profile.build.sha256.as_str())
@@ -188,7 +188,7 @@ type LuaTolstring = unsafe extern "C" fn(*mut c_void, c_int, *mut usize) -> *con
 
 /// The profile targets the entry uses, none of which another part of the
 /// hook detours.
-pub const TARGETS: [&str; 7] = [
+const LEGACY_TARGETS: [&str; 7] = [
     "lua_loadfile",
     "lua_cached_loadfile",
     "lua_load",
@@ -197,6 +197,20 @@ pub const TARGETS: [&str; 7] = [
     "lua_pushlstring",
     "lua_tolstring",
 ];
+
+// 40464 calls one Lua-facing loader for both cached and uncached files.
+// pushlstring is inlined, supplied by the already verified Lua bridge.
+pub const TARGETS: &[&str] = if crate::build_data::native::GAME_BUILD == 40464 {
+    &[
+        "lua_loadfile",
+        "lua_load",
+        "lua_pcallk",
+        "lua_settop",
+        "lua_tolstring",
+    ]
+} else {
+    &LEGACY_TARGETS
+};
 
 /// `profile` with only the entry's own targets ([`TARGETS`]). The hook's
 /// other detours (the step gate first) are installed before the entry, so
@@ -225,11 +239,19 @@ pub fn resolve_targets(profile: &Profile) -> Result<Targets, String> {
     };
     Ok(Targets {
         loadfile: address("lua_loadfile")?,
-        cached_loadfile: address("lua_cached_loadfile")?,
+        cached_loadfile: if crate::build_data::native::GAME_BUILD == 40464 {
+            0
+        } else {
+            address("lua_cached_loadfile")?
+        },
         lua_load: address("lua_load")?,
         lua_pcallk: address("lua_pcallk")?,
         lua_settop: address("lua_settop")?,
-        lua_pushlstring: address("lua_pushlstring")?,
+        lua_pushlstring: if crate::build_data::native::GAME_BUILD == 40464 {
+            crate::lua40464::pushlstring as *const () as usize
+        } else {
+            address("lua_pushlstring")?
+        },
         lua_tolstring: address("lua_tolstring")?,
     })
 }
@@ -260,7 +282,11 @@ pub unsafe fn install(
     let detour = unsafe {
         InlineDetour::install(
             targets.loadfile as *mut u8,
-            entry_thunk as *const () as *const u8,
+            if crate::build_data::native::GAME_BUILD == 40464 {
+                loadfile_40464 as *const () as *const u8
+            } else {
+                entry_thunk as *const () as *const u8
+            },
         )
     }
     .map_err(|error| error.to_string())?;
@@ -268,6 +294,9 @@ pub unsafe fn install(
     *DETOUR
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(detour);
+    if crate::build_data::native::GAME_BUILD == 40464 {
+        return Ok(());
+    }
     // SAFETY: the matching profile verifies the cache entry prologue and ABI.
     let cache = unsafe {
         InlineDetour::install(
@@ -279,6 +308,61 @@ pub unsafe fn install(
     CACHE_ORIGINAL.store(cache.trampoline() as *mut u8, Ordering::Release);
     *CACHE_DETOUR.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
     Ok(())
+}
+
+/// 40464's MakeState lambda_7::_Do_call takes the functor and a Lua
+/// wrapper whose first word is the live state. It consumes one URI and
+/// returns two stack values. This boundary precedes URI parsing and lookup.
+unsafe extern "C-unwind" fn loadfile_40464(functor: usize, holder: *mut *mut c_void) -> c_int {
+    type Loader = unsafe extern "C-unwind" fn(usize, *mut *mut c_void) -> c_int;
+    let original = ORIGINAL.load(Ordering::Acquire);
+    // SAFETY: installed while suspended, with the verified two-argument ABI.
+    let load = unsafe { std::mem::transmute::<*mut u8, Loader>(original) };
+    if !holder.is_null()
+        && let Some(api) = crate::lua::api()
+    {
+        let state = unsafe { *holder };
+        if !state.is_null() && unsafe { (api.gettop)(state) == 1 && (api.type_of)(state, 1) == 4 } {
+            let mut len = 0;
+            let path = unsafe { (api.tolstring)(state, 1, &mut len) };
+            if !path.is_null() && len <= 4096 {
+                // Pick the operation before running any more Lua. The URI
+                // remains rooted at stack slot 1 for the original loader.
+                let uri = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
+                let request = match uri {
+                    b"tpf3mp_1::/tpf3mp/state.lua" => Some(STATE_FILE),
+                    b"tpf3mp_1::/tpf3mp/act.lua" => Some(ACT_FILE),
+                    _ => None,
+                };
+                let industry = matches!(
+                    uri,
+                    b"::/industries/industryutil.lua"
+                        | b"/industries/industryutil.lua"
+                        | b"industries/industryutil.lua"
+                );
+                if uri.ends_with(b"gui/menu/main_page.tl") {
+                    note(if uri.starts_with(b"tpf3mp_1::/") {
+                        "main_page.tl SERVED: the Multiplayer page"
+                    } else {
+                        "main_page.tl MISSED: the base page"
+                    });
+                }
+                if let Some(reply) = request.and_then(|path| answer(state, path))
+                    && push_reply(state, &reply)
+                {
+                    return 2;
+                }
+                patch_once(state);
+                if industry
+                    && eval_string(state, INDUSTRY_RAW).as_deref() != Some("raw")
+                    && push_industry_loader(state)
+                {
+                    return 2;
+                }
+            }
+        }
+    }
+    unsafe { load(functor, holder) }
 }
 
 /// Cache lookup precedes the loader body, including in brand-new Lua states.
@@ -662,7 +746,15 @@ fn eval_string(state: *mut c_void, chunk: &'static str) -> Option<String> {
 fn answer(state: *mut c_void, path: &str) -> Option<String> {
     if path == STATE_FILE {
         crate::install::lobby_pump();
-        return Some(lobby::state().to_lua());
+        let state = lobby::state();
+        let loading = crate::lua::in_room()
+            || std::env::var_os(tpf3mp_ipc::AUTO_LOAD_ENV).is_some()
+            || std::env::var_os("TPF3MP_FIXTURE_LOAD").is_some();
+        return Some(if loading {
+            state.menu_lua(true)
+        } else {
+            state.to_lua()
+        });
     }
     if path != ACT_FILE {
         return None;
@@ -1026,12 +1118,13 @@ mod tests {
     #[test]
     fn the_line_manager_copy_is_pinned_to_the_verified_executables() {
         let current = Profile::from_toml(include_str!(
-            "../../../profiles/tf3_build40444_steam_windows/hooks.toml"
+            "../../../profiles/tf3_build40464_steam_windows/hooks.toml"
         ))
         .unwrap();
         assert!(manager_window_supported(&current));
         // The builds whose window the copy no longer is.
         for previous in [
+            include_str!("../../../profiles/tf3_build40444_steam_windows/hooks.toml"),
             include_str!("../../../profiles/tf3_build40425_steam_windows/hooks.toml"),
             include_str!("../../../profiles/tf3_build40423_steam_windows/hooks.toml"),
             include_str!("../../../profiles/tf3_build40420_steam_windows/hooks.toml"),

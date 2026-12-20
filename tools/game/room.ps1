@@ -21,7 +21,7 @@ param(
   [ValidateRange(1,8)][int]$Players = 2,
   [ValidatePattern("^[A-Za-z0-9_-]+$")][string]$Run = ("run-" + (Get-Date -Format "MMdd-HHmmss")),
   [ValidatePattern("^[A-Za-z0-9_-]+$")][string]$Fixture = "tpf3mp_fixture3",
-  [string]$GameBuild = "40444",
+  [string]$GameBuild = "40464",
   [int]$Stagger = 25,
   [int]$MenuWait = 180,
   [int]$MenuSettle = 5,
@@ -73,8 +73,15 @@ if ($ManualRoom) { $rigArgs += '--manual-room' }
 if ($BatchPeriods) { $rigArgs += @('--batch-periods', $BatchPeriods) }
 if ($BatchLimits) { $rigArgs += @('--batch-limits', $BatchLimits) }
 if ($ReadyBudgets) { $rigArgs += @('--ready-budgets', $ReadyBudgets) }
+# The automatic save load cannot dismiss the stock release notes window.
+$previousFixture = $env:TPF3MP_FIXTURE_LOAD
+try {
+if (-not $ManualRoom) { $env:TPF3MP_FIXTURE_LOAD = "1" }
 $proc = Start-Process -FilePath $rig -ArgumentList $rigArgs -PassThru -WindowStyle Hidden `
   -RedirectStandardOutput "$runDir\rig.out" -RedirectStandardError "$runDir\rig.err"
+} finally {
+  $env:TPF3MP_FIXTURE_LOAD = $previousFixture
+}
 Set-Content "$runDir\rig.pid" $proc.Id
 "run: $runDir (rig pid $($proc.Id))"
 

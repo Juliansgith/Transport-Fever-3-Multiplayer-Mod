@@ -51,6 +51,8 @@ use crate::image::Readable as Probe;
 use crate::log;
 use crate::perf::{self, Piece};
 
+const BUILD_40464: bool = crate::build_data::native::GAME_BUILD == 40464;
+
 /// Set to `1` (or any non-empty value) in the game's environment, the
 /// measurement hooks install: the claim order at the reservation manager,
 /// the road-edge appends and the two fixes' own before-sort orders are
@@ -420,9 +422,8 @@ pub mod land_vehicle {
             // stack and holds it until the hook returns.
             let regs = unsafe { &*regs };
             let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-            // The site follows the seed's fix-up (`cmove r8d, r12d`) and the
-            // mask loop, which leaves r8 alone: r8d is the shuffle's seed.
-            let seed = regs.r8 as u32;
+            // The seed is live in ESI after the inline fix-up on 40464.
+            let seed = if BUILD_40464 { regs.rsi } else { regs.r8 } as u32;
             match apply(regs.rbp) {
                 Ok((sorted, before)) => {
                     if sorted == Sorted::Reordered {
@@ -635,22 +636,30 @@ pub mod terminal {
         let Some(getter) = resolved.get(GETTER) else {
             return off(format!("the profile has no {GETTER:?}"));
         };
-        // The five bytes before the site must be a call of the getter: the
-        // vector in rax is its answer and nothing else's.
-        let call = site.address.wrapping_sub(5);
-        let opcode: Option<u8> = read(call);
-        let rel: Option<i32> = read(call + 1);
-        match (opcode, rel) {
-            (Some(0xE8), Some(rel)) => {
-                let callee = site.address.wrapping_add_signed(i64::from(rel));
-                if callee != getter.address {
-                    return off(format!(
-                        "the call before the site reaches {callee:#x}, not {GETTER:?} at {:#x}",
-                        getter.address
-                    ));
-                }
+        if BUILD_40464 {
+            // The profile checks the whole inlined lookup, including the
+            // call, iterator comparison, miss branch and add rax,8.
+            if getter.address.checked_add(0x31) != Some(site.address) {
+                return off("the successful map lookup does not reach the vector store".into());
             }
-            _ => return off(format!("no call before the site at {:#x}", site.address)),
+        } else {
+            // The five bytes before the site must be a call of the getter: the
+            // vector in rax is its answer and nothing else's.
+            let call = site.address.wrapping_sub(5);
+            let opcode: Option<u8> = read(call);
+            let rel: Option<i32> = read(call + 1);
+            match (opcode, rel) {
+                (Some(0xE8), Some(rel)) => {
+                    let callee = site.address.wrapping_add_signed(i64::from(rel));
+                    if callee != getter.address {
+                        return off(format!(
+                            "the call before the site reaches {callee:#x}, not {GETTER:?} at {:#x}",
+                            getter.address
+                        ));
+                    }
+                }
+                _ => return off(format!("no call before the site at {:#x}", site.address)),
+            }
         }
         // SAFETY: as for the land-vehicle site: resolved, quiescent, nothing
         // branches into the stolen bytes, and the hook only sorts the ids of
@@ -969,14 +978,18 @@ pub mod platform {
             let regs = unsafe { &mut *regs };
             VISIT.with(|visit| {
                 let mut visit = visit.borrow_mut();
-                if regs.rsi == 0 {
-                    // The loop's first iteration: rax is the node-list
-                    // holder, rdi its begin, just loaded.
+                let (index, list) = if BUILD_40464 {
+                    (regs.rdx, &mut regs.r8)
+                } else {
+                    (regs.rsi / RECORD_LEN, &mut regs.rdi)
+                };
+                if index == 0 {
+                    // The node-list holder in RAX just supplied the list.
                     visit.active = false;
                     visit.list = 0;
                     visit.count = 0;
                     let n = VISIT_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-                    match begin_loop(regs.rbp, regs.rax, regs.rdi, &mut visit.sorted) {
+                    match begin_loop(regs.rbp, regs.r13 as i32, regs.rax, *list, &mut visit.sorted) {
                         Ok((records, Sorted::Reordered)) => {
                             let reorders = VISIT_REORDERS.fetch_add(1, Ordering::Relaxed) + 1;
                             if reorders <= 3 {
@@ -984,7 +997,7 @@ pub mod platform {
                                     "order fix {FIX}: {records} vehicles asked for platforms in entity order (update #{n})"
                                 ));
                             }
-                            visit.list = regs.rdi;
+                            visit.list = *list;
                             visit.count = records;
                             visit.active = true;
                         }
@@ -1002,7 +1015,7 @@ pub mod platform {
                 if !visit.active {
                     return;
                 }
-                if regs.rsi / RECORD_LEN >= visit.count || regs.rdi != visit.list {
+                if index >= visit.count || *list != visit.list {
                     // Not the loop the copy was made for: the engine's own
                     // list from here, said once (never seen; the list is not
                     // changed inside the loop).
@@ -1010,7 +1023,7 @@ pub mod platform {
                     VISIT_REFUSALS.note(FIX, "the node list changed inside the loop");
                     return;
                 }
-                regs.rdi = visit.sorted.as_ptr() as u64;
+                *list = visit.sorted.as_ptr() as u64;
             });
         });
     }
@@ -1020,15 +1033,19 @@ pub mod platform {
     /// list already was). The measurement notes the engine's order.
     fn begin_loop(
         rbp: u64,
+        register_count: i32,
         holder: u64,
         begin: u64,
         sorted: &mut Vec<u64>,
     ) -> Result<(u64, Sorted), &'static str> {
         let mut probe = Probe::new();
-        let count: i32 = rbp
-            .checked_add_signed(COUNT)
-            .and_then(|at| probe.read(at))
-            .ok_or("the node count is unreadable")?;
+        let count: i32 = if BUILD_40464 {
+            register_count
+        } else {
+            rbp.checked_add_signed(COUNT)
+                .and_then(|at| probe.read(at))
+                .ok_or("the node count is unreadable")?
+        };
         let count = u64::try_from(count).map_err(|_| "a negative node count")?;
         if count > MAX_RECORDS {
             return Err("more vehicles than any world holds");
@@ -1067,7 +1084,12 @@ pub mod platform {
             // SAFETY: the stub's block, held until the hook returns.
             let regs = unsafe { &*regs };
             let n = CANDIDATE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-            match sort_candidates(regs.r13, regs.r14) {
+            let (begin, end) = if BUILD_40464 {
+                (regs.r12, regs.rdx)
+            } else {
+                (regs.r13, regs.r14)
+            };
+            match sort_candidates(begin, end) {
                 Ok(sorted) => {
                     if sorted == Sorted::Reordered {
                         CANDIDATE_REORDERS.fetch_add(1, Ordering::Relaxed);
@@ -1222,6 +1244,53 @@ pub mod road {
                 });
                 continue;
             };
+            if BUILD_40464 && name == ADD_RANGE {
+                // AddRange now finds the path internally. All three append
+                // paths converge at one manager check before return.
+                let Some(site) = resolved.get(RANGE_DONE) else {
+                    outcomes.push(Outcome {
+                        fix: FIX,
+                        installed: false,
+                        reason: format!("missing {RANGE_DONE}"),
+                    });
+                    continue;
+                };
+                if target.address.checked_add(0x4a5) != Some(site.address) {
+                    outcomes.push(Outcome {
+                        fix: FIX,
+                        installed: false,
+                        reason: "unexpected AddRange completion site".into(),
+                    });
+                    continue;
+                }
+                // SAFETY: the profile pins both function and site. One
+                // complete cmp instruction, reached before any world runs.
+                let result = unsafe {
+                    Splice::install(
+                        site.address as *mut u8,
+                        &RANGE_CHECK,
+                        RANGE_CHECK.len(),
+                        range_done,
+                    )
+                };
+                match result {
+                    Ok(splice) => {
+                        let _kept = std::mem::ManuallyDrop::new(splice);
+                        installed += 1;
+                        outcomes.push(Outcome {
+                            fix: FIX,
+                            installed: wanted,
+                            reason: format!("checked path after {name} at {:#x}", site.address),
+                        });
+                    }
+                    Err(error) => outcomes.push(Outcome {
+                        fix: FIX,
+                        installed: false,
+                        reason: error.to_string(),
+                    }),
+                }
+                continue;
+            }
             // SAFETY: a function the profile resolved and prologue-checked,
             // detoured before any world exists; each detour has the target's
             // ABI with every argument forwarded (integer and pointer
@@ -1650,6 +1719,77 @@ pub mod road {
                 this, entity, component, path, current, bounds, from, to, context,
             )
         };
+        finish_range(
+            this, entity, component, path, current, bounds, from, to, context,
+        );
+        result
+    }
+
+    pub(super) const RANGE_DONE: &str = "EdgeUseManager::AddRange/complete";
+    pub(super) const RANGE_CHECK: [u8; 6] = [0x41, 0x83, 0x7c, 0x24, 0x04, 0xff];
+
+    // On 40464 the path is in R13 for the whole append loop. The
+    // manager in R12 still owns the data saved in the frame. The old
+    // nine-argument entry point no longer exists on this build.
+    unsafe extern "system" fn range_done(regs: *mut SavedRegs) {
+        guarded(FIX, &BROKEN, || {
+            // SAFETY: the splice holds the registers while this runs.
+            let r = unsafe { &*regs };
+            let mut probe = Probe::new();
+            let mut slot = |offset: i64| {
+                r.rbp
+                    .checked_add_signed(offset)
+                    .and_then(|at| probe.read::<u64>(at))
+            };
+            let (Some(data), Some(component), Some(bounds), Some(from), Some(to)) = (
+                slot(0x48),
+                slot(0x40),
+                slot(-0x50),
+                slot(0x1a0),
+                slot(0x1a8),
+            ) else {
+                REFUSALS.note(FIX, "the AddRange frame is unreadable");
+                return;
+            };
+            if measure::enabled() {
+                measure::note_add_range(
+                    [
+                        r.r14 as u32,
+                        component as u32,
+                        r.rbx as u32,
+                        bounds as u32,
+                        from as u32,
+                        to as u32,
+                    ],
+                    r.r13,
+                );
+            }
+            finish_range(
+                data as usize,
+                r.r14 as usize,
+                component as usize,
+                r.r13 as usize,
+                r.rbx as usize,
+                bounds as usize,
+                from as usize,
+                to as usize,
+                r.r12 as usize,
+            );
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_range(
+        this: usize,
+        entity: usize,
+        component: usize,
+        path: usize,
+        current: usize,
+        bounds: usize,
+        from: usize,
+        to: usize,
+        context: usize,
+    ) {
         if SORTING.load(Ordering::Acquire) {
             let _timer = perf::time(Piece::RoadEntry);
             let mut probe = Probe::new();
@@ -1686,7 +1826,6 @@ pub mod road {
                 }
             }
         }
-        result
     }
 
     /// The addresses of `path[from..=to]`'s edge ids, checked against the
@@ -2268,12 +2407,18 @@ mod tests {
 
     #[test]
     fn the_site_bytes_are_what_the_profile_checks() {
-        // The stolen bytes are the two loads of the vector's bounds; the
-        // compare after them stays in place.
-        assert_eq!(land_vehicle::STEAL, 8);
-        assert_eq!(&land_vehicle::EXPECTED[..4], &[0x4C, 0x8B, 0x6D, 0xE0]);
-        assert_eq!(&land_vehicle::EXPECTED[4..8], &[0x48, 0x8B, 0x75, 0xE8]);
-        assert_eq!(terminal::STEAL, 8);
+        if super::BUILD_40464 {
+            assert_eq!(land_vehicle::STEAL, 6);
+            assert_eq!(&land_vehicle::EXPECTED[..6], &[0x41, 0xbb, 1, 0, 0, 0]);
+            assert_eq!(terminal::STEAL, 7);
+        } else {
+            // The stolen bytes are the two loads of the vector's bounds; the
+            // compare after them stays in place.
+            assert_eq!(land_vehicle::STEAL, 8);
+            assert_eq!(&land_vehicle::EXPECTED[..4], &[0x4C, 0x8B, 0x6D, 0xE0]);
+            assert_eq!(&land_vehicle::EXPECTED[4..8], &[0x48, 0x8B, 0x75, 0xE8]);
+            assert_eq!(terminal::STEAL, 8);
+        }
         // The profile's prologues for the two sites are these bytes.
         let profile =
             tpf3mp_hookcore::profile::Profile::from_toml(crate::BUILT_IN_PROFILES[0].1).unwrap();
@@ -2299,6 +2444,17 @@ mod tests {
             prologue(platform::CANDIDATES_SITE),
             platform::CANDIDATES_EXPECTED.to_vec()
         );
+        if super::BUILD_40464 {
+            assert_eq!(prologue(super::road::RANGE_DONE), super::road::RANGE_CHECK);
+            let lookup = prologue(terminal::GETTER);
+            assert_eq!(lookup.len(), 0x31);
+            assert_eq!(
+                &lookup[0x24..],
+                &[
+                    0x74, 0x2c, 0x48, 0x8b, 0x85, 0xd8, 2, 0, 0, 0x48, 0x83, 0xc0, 8
+                ]
+            );
+        }
         for name in [
             land_vehicle::RECORDS,
             terminal::GETTER,
@@ -2790,7 +2946,7 @@ mod splice_tests {
         const VECTOR: usize = 0x500;
 
         fn new() -> Self {
-            let mut memory = vec![0u8; 0x600];
+            let mut memory = vec![0u8; 0x1600];
             let base = memory.as_ptr() as u64;
             let put = |memory: &mut Vec<u8>, at: usize, value: u64| {
                 memory[at..at + 8].copy_from_slice(&value.to_le_bytes());
@@ -2811,13 +2967,33 @@ mod splice_tests {
                 base + Self::RECORDS as u64 + 60,
             );
             put(&mut memory, Self::THIS + 8, base + Self::HOLDER as u64);
-            put(&mut memory, Self::RBP - 0x20, base + Self::VECTOR as u64);
             put(
                 &mut memory,
-                Self::RBP - 0x18,
+                Self::RBP
+                    .checked_add_signed(
+                        crate::build_data::native::order::land_vehicle::VEC_BEGIN as isize,
+                    )
+                    .expect("frame slot"),
+                base + Self::VECTOR as u64,
+            );
+            put(
+                &mut memory,
+                Self::RBP
+                    .checked_add_signed(
+                        crate::build_data::native::order::land_vehicle::VEC_END as isize,
+                    )
+                    .expect("frame slot"),
                 base + Self::VECTOR as u64 + 24,
             );
-            put(&mut memory, Self::RBP - 0x80, base + Self::THIS as u64);
+            put(
+                &mut memory,
+                Self::RBP
+                    .checked_add_signed(
+                        crate::build_data::native::order::land_vehicle::THIS as isize,
+                    )
+                    .expect("frame slot"),
+                base + Self::THIS as u64,
+            );
             Self { memory }
         }
 
@@ -2849,6 +3025,10 @@ mod splice_tests {
         code.extend_from_slice(&world.rbp().to_le_bytes());
         let site_at = code.len();
         code.extend_from_slice(&land_vehicle::EXPECTED);
+        if super::BUILD_40464 {
+            // Load the list from its new frame slot after the seed setup.
+            code.extend_from_slice(&[0x4c, 0x8b, 0xad, 0xb0, 0x10, 0, 0]);
+        }
         code.extend_from_slice(&[0x49, 0x8B, 0x45, 0x00, 0x5E, 0x41, 0x5D, 0x5D, 0xC3]);
         let page = fixture(&code);
         // SAFETY: the page holds our hand-written function of no arguments.
@@ -2893,10 +3073,19 @@ mod splice_tests {
         ];
         // sub rsp, 0x260; mov rax, imm64; <site>; add rsp, 0x260; ret
         let mut code = vec![0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00, 0x48, 0xB8];
+        if super::BUILD_40464 {
+            code = vec![
+                0x55, 0x48, 0x81, 0xec, 0x60, 2, 0, 0, 0x48, 0x89, 0xe5, 0x48, 0xb8,
+            ];
+        }
         code.extend_from_slice(&(vector.as_ptr() as u64).to_le_bytes());
         let site_at = code.len();
         code.extend_from_slice(&terminal::EXPECTED[..terminal::STEAL]);
-        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0x60, 0x02, 0x00, 0x00, 0xC3]);
+        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0x60, 0x02, 0x00, 0x00]);
+        if super::BUILD_40464 {
+            code.push(0x5d);
+        }
+        code.push(0xc3);
         let page = fixture(&code);
         // SAFETY: as above.
         let fun: extern "C" fn() -> u64 =
@@ -2966,9 +3155,22 @@ mod splice_tests {
         code.extend_from_slice(&[0x49, 0xBD]);
         code.extend_from_slice(&(base + THIS as u64).to_le_bytes());
         code.extend_from_slice(&[0x48, 0x89, 0xCE, 0x49, 0x8B, 0x45, 0x08, 0x48, 0x8B, 0x38]);
+        if super::BUILD_40464 {
+            // RDX indexes the nodes in R8, R13D is the live count. Preserve
+            // R14 around the game's load and supply a readable value in RCX.
+            code.extend_from_slice(&[
+                0x41, 0x56, 0x53, 0x48, 0x89, 0xca, 0x48, 0xc1, 0xea, 3, 0x49, 0x89, 0xf8, 0x48,
+                0x89, 0xc1, 0x44, 0x8b, 0x6d, 0,
+            ]);
+        }
         let site_at = code.len();
         code.extend_from_slice(&platform::VISIT_EXPECTED);
-        code.extend_from_slice(&[0x8B, 0x04, 0x3E, 0x5B, 0x5F, 0x5E, 0x41, 0x5D, 0x5D, 0xC3]);
+        if super::BUILD_40464 {
+            code.extend_from_slice(&[0x41, 0x8b, 0x04, 0xd0, 0x5b, 0x41, 0x5e]);
+        } else {
+            code.extend_from_slice(&[0x8B, 0x04, 0x3E]);
+        }
+        code.extend_from_slice(&[0x5B, 0x5F, 0x5E, 0x41, 0x5D, 0x5D, 0xC3]);
         let page = fixture(&code);
         // SAFETY: the page holds a function of one integer argument.
         let fun: extern "C" fn(u64) -> u32 =

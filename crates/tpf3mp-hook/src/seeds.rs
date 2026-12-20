@@ -811,6 +811,20 @@ fn seed_api(resolved: &ResolvedProfile) -> Result<SeedApi, &'static str> {
             unsafe { std::mem::transmute::<usize, _>(address) }
         }};
     }
+    if crate::build_data::native::GAME_BUILD == 40464 {
+        let api = lua::api().ok_or("the verified Lua bridge")?;
+        return Ok(SeedApi {
+            gettop: api.gettop,
+            settop: api.settop,
+            checkstack: api.checkstack,
+            type_of: api.type_of,
+            rawgeti: api.rawgeti,
+            getfield: function!("lua_getfield"),
+            pushnumber: api.pushnumber,
+            pcall: PCall::Lua52(function!("lua_pcallk")),
+            globals: api.globals,
+        });
+    }
     Ok(SeedApi {
         gettop: function!("lua_gettop"),
         settop: function!("lua_settop"),
@@ -961,6 +975,14 @@ mod native {
                 return;
             };
             if let Some(entity) = entity(captures, EVENT_ENTITY) {
+                // 40464 enters the std::function's _Do_call, where RDX
+                // points at a lua::State* just as for Update and PostUpdate.
+                let state = if crate::build_data::native::GAME_BUILD == 40464 {
+                    let Some(state) = word(state) else { return };
+                    state
+                } else {
+                    state
+                };
                 before_script_call(state, ScriptCall::Event, entity, own_seed != 0);
             }
         });

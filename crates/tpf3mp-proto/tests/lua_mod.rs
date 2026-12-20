@@ -15629,6 +15629,13 @@ fn a_road_modifier_is_built_with_its_lanes_decorations_lock_and_owner() {
     lua.load(FAKE_NETWORK).exec().unwrap();
     lua.load(
         r#"
+        -- #236. Original float endpoints and tangents round to the wire
+        -- millimetres. Reconstructing from the rounded numbers charges
+        -- for removing and replacing the neighbouring houses.
+        EDGES[100].position0 = { x=50.00035, y=-39.99962, z=-0.00049 }
+        EDGES[100].position1 = { x=49.99968, y=40.00044, z=0.0004 }
+        EDGES[100].tangent0.y = 79.99964
+        EDGES[100].tangent1.y = 80.00048
         -- Each read of a template's lanes gives new copies, as the game's.
         api.res.streetTemplateRep.get = function(id)
             return setmetatable({ streetStyle = '::/style/country.street_style' }, { __index = function(_, k)
@@ -15683,6 +15690,19 @@ fn a_road_modifier_is_built_with_its_lanes_decorations_lock_and_owner() {
             )
         });
     assert_eq!(built, "0,1|2,3,4,5,6|5|3|false|true|25");
+    lua.load(
+        r#"
+        local c, old = SENT[1].proposal.streetProposal.edgesToAdd[1].comp, EDGES[100]
+        for _, name in ipairs({ "position0", "position1", "tangent0", "tangent1" }) do
+            for _, axis in ipairs({ "x", "y", "z" }) do
+                assert(c[name][axis] == old[name][axis], name .. "." .. axis)
+            end
+        end
+        assert(SENT[1].context.gatherBuildings == true)
+    "#,
+    )
+    .exec()
+    .unwrap();
     // Said in the log once built, the same line in every game.
     let logged: Vec<String> = lua.load("return HOOK.logged").eval().unwrap();
     let said = "upgrade applied: street upgrade of 1 edge(s) rebuilt in place; \
@@ -15690,6 +15710,25 @@ fn a_road_modifier_is_built_with_its_lanes_decorations_lock_and_owner() {
                 TRUCK TRAM ELECTRIC_TRAM; lane speeds 22.22 to 22.22; decorations \
                 ::/infrastructure/edge_addons/barrier_b.edge; locked 1, owned 1; junction settings 0";
     assert!(logged.iter().any(|l| l == said), "{logged:?}");
+    let changed = action.replacen(
+        "tangent1 = { x = 0, y = 80",
+        "tangent1 = { x = 0, y = 80.001",
+        1,
+    );
+    lua.load(format!(
+        "HOOK.batch = {{ {changed} }} UPDATE({{}}, STATE, 0.2)"
+    ))
+    .exec()
+    .unwrap();
+    lua.load(
+        r#"
+        local c = SENT[2].proposal.streetProposal.edgesToAdd[1].comp
+        assert(c.tangent1.y == 80.001)
+        assert(c.position0.x == 50 and c.position1.y == 40)
+    "#,
+    )
+    .exec()
+    .unwrap();
 }
 
 /// A long track bridge's type changed in its window carries no junction

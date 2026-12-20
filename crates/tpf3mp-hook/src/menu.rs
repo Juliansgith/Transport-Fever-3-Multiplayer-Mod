@@ -1111,7 +1111,16 @@ pub(crate) mod tests {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         // Build 40408's `mov rbx, [rsi+0x1bd0]`.
         let read = [0x48, 0x8B, 0x9E, 0xD0, 0x1B, 0x00, 0x00, 0x48];
-        assert_eq!(load_field_at(&read), Some(0x1bd0));
+        assert_eq!(field_at(&read, [0x48, 0x8b, 0x9e]), Some(0x1bd0));
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(load_field_at(&read), None);
+            assert_eq!(
+                load_field_at(&[0x49, 0x8b, 0xb5, 0x88, 0x1e, 0, 0]),
+                Some(0x1e88)
+            );
+        } else {
+            assert_eq!(load_field_at(&read), Some(0x1bd0));
+        }
         assert_eq!(
             load_field_at(&[0x4C, 0x39, 0xAE, 0xD0, 0x1B, 0x00, 0x00]),
             None
@@ -1143,7 +1152,20 @@ pub(crate) mod tests {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         // Build 40408's `cmp [rsi+0x6b0], r13`.
         let test = [0x4C, 0x39, 0xAE, 0xB0, 0x06, 0x00, 0x00, 0x74];
-        assert_eq!(game_field_at(&test), Some(0x6b0));
+        assert_eq!(field_at(&test, [0x4c, 0x39, 0xae]), Some(0x6b0));
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(game_field_at(&test), None);
+            assert_eq!(
+                game_field_at(&[0x49, 0x83, 0xbd, 0x10, 0x09, 0, 0, 0]),
+                Some(0x910)
+            );
+            assert_eq!(
+                game_field_at(&[0x49, 0x83, 0xbd, 0x11, 0x09, 0, 0, 0]),
+                None
+            );
+        } else {
+            assert_eq!(game_field_at(&test), Some(0x6b0));
+        }
         // Another instruction, a short read, an implausible field: none.
         assert_eq!(
             game_field_at(&[0x48, 0x39, 0xAE, 0xB0, 0x06, 0x00, 0x00]),

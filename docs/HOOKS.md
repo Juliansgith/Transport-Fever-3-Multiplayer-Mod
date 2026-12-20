@@ -1,5 +1,7 @@
 # The native hook
 
+For the current Windows Steam build, see the [40464 port notes](../investigation/UPDATE_40464_2026-12-20.md). Earlier build numbers and disassembly below describe the builds on which each technique was first checked.
+
 Acceptance status: line waypoints passed ordinary two-player game
 acceptance on 2026-10-16 and are enabled. Entity rename/recolour
 ([investigation/TPF3_RENAME_2026-10-07.md](../investigation/TPF3_RENAME_2026-10-07.md))

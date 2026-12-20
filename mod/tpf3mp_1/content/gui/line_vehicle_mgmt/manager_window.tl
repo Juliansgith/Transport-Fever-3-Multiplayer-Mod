@@ -1,5 +1,5 @@
 -- TPF3-MP: Transport Fever 3's gui/line_vehicle_mgmt/manager_window.tl (build
--- 40444), served in its place by the hook's menu patch
+-- 40464), served in its place by the hook's menu patch
 -- (crates/tpf3mp-hook/src/menu_entry.rs), with one change, marked TPF3-MP:
 -- stations clicked while a new line is being created are added to it once it
 -- exists, instead of being dropped. Refresh this copy from the game's when a
@@ -334,6 +334,9 @@ local function makeActionMainMode(commonParams : CommonActionParams, __any : any
 		if details and details.station and details.station.stationGroup and not entity_util.isOwnedByPlayerOrNotOwned(details.station.stationGroup) then
 			return ctx.result
 		end
+		if details and details.entity and not entity_util.isOwnedByPlayerOrNotOwned(details.entity) then
+			return ctx.result
+		end
 
 		if not details or commonParams.getDisableHudInteraction() then
 			setContextState(ctx.result)
@@ -569,6 +572,10 @@ local function makeActionSegmentMode(commonParams : CommonActionParams, insertAt
 		local ctx = prepareContextBuilder()
 
 		if details and details.station and details.station.stationGroup and not entity_util.isOwnedByPlayerOrNotOwned(details.station.stationGroup) then
+			commonParams.addStopHoveredStationRef:set(nil)
+			return ctx.result
+		end
+		if details and details.entity and not entity_util.isOwnedByPlayerOrNotOwned(details.entity) then
 			commonParams.addStopHoveredStationRef:set(nil)
 			return ctx.result
 		end
@@ -891,7 +898,7 @@ local function makeActionMoveStopMode(commonParams : CommonActionParams, movingS
 	local function prepareContextBuilder() : LineUtil.ContextBuilder
 		local ctx = line_util.MakeContextBuilder()
 
-		ctx.setMouseCursor(gui_react_util.getMouseCursorInteger("Grab"))
+		ctx.setMouseCursor(gui_react_util.getMouseCursorInteger("Move"))
 		ctx.setShowNavigableLayer(true)
 
 		if movingStop.station then
@@ -955,6 +962,9 @@ local function makeActionMoveStopMode(commonParams : CommonActionParams, movingS
 		local ctx = prepareContextBuilder()
 
 		if details and details.station and details.station.stationGroup and not entity_util.isOwnedByPlayerOrNotOwned(details.station.stationGroup) then
+			return ctx.result
+		end
+		if details and details.entity and not entity_util.isOwnedByPlayerOrNotOwned(details.entity) then
 			return ctx.result
 		end
 
@@ -1079,7 +1089,7 @@ local function makeActionMoveWaypointMode(commonParams : CommonActionParams, mov
 	local function prepareContextBuilder() : LineUtil.ContextBuilder
 		local ctx = line_util.MakeContextBuilder()
 		ctx.setShowNavigableLayer(true)
-		ctx.setMouseCursor(gui_react_util.getMouseCursorInteger("Grab"))
+		ctx.setMouseCursor(gui_react_util.getMouseCursorInteger("Move"))
 		ctx.showTerminalsForLine(lineEntity)
 
 		ctx.highlightLine(movingWaypoint.line, movingWaypoint.stopNumber)
@@ -1276,6 +1286,9 @@ local function makeActionSendVehiclesMode(commonParams : CommonActionParams) : T
 		local ctx = prepareContextBuilder()
 
 		if details and details.station and details.station.stationGroup and not entity_util.isOwnedByPlayerOrNotOwned(details.station.stationGroup) then
+			return ctx.result
+		end
+		if details and details.entity and not entity_util.isOwnedByPlayerOrNotOwned(details.entity) then
 			return ctx.result
 		end
 
@@ -1581,8 +1594,8 @@ local makeVehicleProblemsTooltip = function(problemCount : integer) : string
 	return nil
 end
 
-local makeCheckboxWithProblemCount = function(
-	checkbox : TreeNodeId,
+local makeWithProblemCount = function(
+	item : TreeNodeId,
 	problemCount : integer
 ) : TreeNodeId
 	return builtin.Component{
@@ -1591,7 +1604,7 @@ local makeCheckboxWithProblemCount = function(
 				builtin.FloatingLayoutChild{
 					h = -1,
 					v = -1,
-					item = checkbox,
+					item = item,
 				},
 				problemCount > 0 and builtin.FloatingLayoutChild{
 					h = 1.0,
@@ -1650,7 +1663,7 @@ local LineManagerActionButtons = react.RegisterRecipe("LineManagerActionButtons"
 	end
 	local totalLinesCount = params.commonParams.countDataState:old().countLinesSelected + params.commonParams.countDataState:old().countLinesUnselected
 	local totalDepotsCount = params.commonParams.countDataState:old().countDepotsSelected + params.commonParams.countDataState:old().countDepotsUnselected
-
+	local countLinesWithProblems : integer = params.commonParams.countDataState:old().countLinesWithProblems
 	local actionListChildren = {}
 
 	local moreOptionsLocalState : ReactStateT<boolean> = engine_react_util.useStepState(function() : boolean
@@ -1683,7 +1696,6 @@ local LineManagerActionButtons = react.RegisterRecipe("LineManagerActionButtons"
 		meta = {
 			disableFocusableRecursive = moreOptionsLocalState:old(),
 			enabled = totalCount > 0,
-			tooltip = makeLineProblemsTooltip(params.commonParams.countDataState:old().countLinesWithProblems),
 			onFocusChange = function(focus : boolean)
 				focusedFirstState:set(focus)
 			end,
@@ -1796,10 +1808,7 @@ local LineManagerActionButtons = react.RegisterRecipe("LineManagerActionButtons"
 		triStateSupport = false, -- do not allow indeterminate state to be set externally
 	})
 
-	table.insert(actionListChildren, makeCheckboxWithProblemCount(
-		allLinesCheckbox,
-		params.commonParams.countDataState:old().countLinesWithProblems
-	))
+	table.insert(actionListChildren, allLinesCheckbox)
 
 	local selectedLineColor : Vec4f = color_util.toVec4(defaultColorsRef:get().Invisible)
 	if #params.commonParams.lineManagerStateRef:get().lineListEntitiesSelected == 1 then
@@ -1826,7 +1835,7 @@ local LineManagerActionButtons = react.RegisterRecipe("LineManagerActionButtons"
 		local problemButtons : {TreeNodeId} = {
 			builtin.ToggleButton{
 				content = builtin.ImageView{
-					meta = { class = "category", tooltip = _("Show Lines with Problems") },
+					meta = { class = "category", tooltip = makeLineProblemsTooltip(countLinesWithProblems) or _("Show Lines with Problems") },
 					path = params.commonParams.iconPaths.abFilterProblems,
 					scaling = builtin.type.ImageViewScaling.AutoFit,
 				},
@@ -1841,14 +1850,16 @@ local LineManagerActionButtons = react.RegisterRecipe("LineManagerActionButtons"
 			},
 		}
 
-		table.insert(actionListChildren, builtin.Component{
-			meta = {
-				disableFocusableRecursive = moreOptionsLocalState:old(),
+		table.insert(actionListChildren, makeWithProblemCount(
+			builtin.Component{
+				meta = {
+					class = "filter",
+					disableFocusableRecursive = moreOptionsLocalState:old(),
+				},
+				layout = gui_react_util.makeHorizontalBox(problemButtons),
 			},
-			layout = builtin.BoxLayout{
-				child = statistics_react_util.createFocusBar(problemButtons, nil, nil, nil, true),
-			}
-		})
+			countLinesWithProblems
+		))
 
 		table.insert(actionListChildren, builtin.Component{
 			meta = { class = "horizontal-spacer" }
@@ -1889,11 +1900,10 @@ local LineManagerActionButtons = react.RegisterRecipe("LineManagerActionButtons"
 
 		table.insert(actionListChildren, builtin.Component{
 			meta = {
+				class = "filter",
 				disableFocusableRecursive = moreOptionsLocalState:old(),
 			},
-			layout = builtin.BoxLayout{
-				child = statistics_react_util.createFocusBar(capacityButtons, nil, nil, nil, true),
-			}
+			layout = gui_react_util.makeHorizontalBox(capacityButtons),
 		})
 
 		table.insert(actionListChildren, builtin.Component{
@@ -5132,7 +5142,7 @@ local VehicleManagerActionButtons = react.RegisterRecipe("VehicleManagerActionBu
 		value = vehicleSelectionValue,
 	})
 
-	table.insert(actionListChildren, makeCheckboxWithProblemCount(
+	table.insert(actionListChildren, makeWithProblemCount(
 		allVehiclesCheckbox,
 		countVehicleProblems
 	))
@@ -5256,12 +5266,24 @@ local VehicleManagerActionButtons = react.RegisterRecipe("VehicleManagerActionBu
 		}
 	})
 
-	local tooltipClone : string = nil
+	local prefix : string = nil
 	if ratio == 1 then
-		tooltipClone = _("Clone All Vehicles")
+		prefix = _("Clone All Vehicles For")
 	else
-		tooltipClone = nGetText("Clone Selected Vehicle", "Clone Selected Vehicles", countSelected)
+		prefix = nGetText("Clone Selected Vehicle For", "Clone Selected Vehicles For", countSelected)
 	end
+
+	local clonePriceState : ReactStateT<integer> = engine_react_util.useStepState(function() : integer
+		return vehicle_store_util.calculateVehiclePurchasePrice(
+			getSelectedVehicleEntities(params.commonParams.vehicleManagerStateRef)
+		)
+	end)
+	local clonePrice = clonePriceState:old()
+
+	local tooltipClone = lang_util.format(_("{prefix}\n{cost}"), {
+		prefix = prefix,
+		cost = api.util.formatMoney(clonePrice),
+	})
 
 	table.insert(actionListChildren, button_react_util.makeIconButton(
 		"vehicle-button, buy-sfx, secondary",
@@ -5331,6 +5353,8 @@ local VehicleManagerActionButtons = react.RegisterRecipe("VehicleManagerActionBu
 		return carrierCount == 1
 	end
 
+	local vehicleStoreOpenInfo : VehicleStoreOpenInfo = params.commonParams.vehicleStoreOpenForDepotAndLineRef:get()
+
 	local selectionReplacableState : ReactStateT<boolean> = engine_react_util.useStepState(function() : boolean
 		return allSelectedVehiclesInSingleCarrier(false, true)
 	end)
@@ -5382,11 +5406,11 @@ local VehicleManagerActionButtons = react.RegisterRecipe("VehicleManagerActionBu
 			end
 		end,
 		tooltipReplace,
-		selectionReplacableState:old(),
+		selectionReplacableState:old() and vehicleStoreOpenInfo == nil,
 		nil,
 		moreOptionsLocalState:old(),
-		selectionReplacableState:old() and params.commonParams.vehicleStoreOpenForDepotAndLineRef:get() ~= nil
-			and params.commonParams.vehicleStoreOpenForDepotAndLineRef:get().vehicleStoreMode == "Replace"
+		selectionReplacableState:old() and vehicleStoreOpenInfo ~= nil
+			and vehicleStoreOpenInfo.vehicleStoreMode == "Replace"
 	))
 
 	local selectionModifiableState : ReactStateT<boolean> = engine_react_util.useStepState(function() : boolean
@@ -5438,11 +5462,11 @@ local VehicleManagerActionButtons = react.RegisterRecipe("VehicleManagerActionBu
 			end
 		end,
 		tooltipModify,
-		selectionModifiableState:old(),
+		selectionModifiableState:old() and vehicleStoreOpenInfo == nil,
 		nil,
 		moreOptionsLocalState:old(),
-		selectionReplacableState:old() and params.commonParams.vehicleStoreOpenForDepotAndLineRef:get() ~= nil
-			and params.commonParams.vehicleStoreOpenForDepotAndLineRef:get().vehicleStoreMode == "Modify"
+		selectionReplacableState:old() and vehicleStoreOpenInfo ~= nil
+			and vehicleStoreOpenInfo.vehicleStoreMode == "Modify"
 	))
 
 	table.insert(actionListChildren, builtin.Component{
@@ -6114,6 +6138,7 @@ manager_window.ManagerWindowContent = react.RegisterRecipe("ManagerWindowContent
 	local lvmExit3DControllerFocusRef : ReactRefT<integer> = react.useRef(2)
 	local addStopHoveredStationRef : ReactRefT<LineUtil.StationSelectionDetails> = react.useRef(nil)
 
+	local contentSelfRef = react.useSelfRef()
 	local configureLinesPopoverPosRef = react.useNodeRef()
 	local sendToLinePopoverPosRef = react.useNodeRef()
 	local btnSendToLineRef = react.useNodeRef()
@@ -6228,6 +6253,7 @@ manager_window.ManagerWindowContent = react.RegisterRecipe("ManagerWindowContent
 			curr.vehiclesWithRoundTrips = api.engine.system.simEntityAtVehicleSystem.getVehiclesWithRoundTripCount()
 		end
 		if cacheUpdateCounterSysRef:get() == 2 then
+			-- note: second parameter being false is ok exactly as long as one only wants to know IF there are issues (optimization)
 			curr.line2misconfiguredLines = api.engine.util.line.getLinesIssues(api.engine.util.getPlayer(), false)
 		end
 		cacheUpdateCounterSysRef:set((cacheUpdateCounterSysRef:get() + 1) % 3)
@@ -6769,11 +6795,7 @@ manager_window.ManagerWindowContent = react.RegisterRecipe("ManagerWindowContent
 				lineEntity = lineStateNew.entityAndRevision.entity
 			end
 
-			local newLineComp : Engine.Component.Line = api.type.Line.new()
-			newLineComp.stops = line_util.autoAssignTerminals(lineEntity, lineStateNew.path)
-
-			newLineComp.customFilters = lineStateNew.customFilters
-			newLineComp.reservationPriority = lineStateNew.reservationPriority
+			local newLineComp = line_util.createLineComponentFromReactLine(lineEntity, lineStateNew)
 
 			local oldEntity = lineEntity
 			if lineEntity == nil then
@@ -7588,7 +7610,8 @@ manager_window.ManagerWindowContent = react.RegisterRecipe("ManagerWindowContent
 	end
 	commonParams.openCargoFilter = function(
 		where : LineUtil.StopSelectionDetails,
-		pos : Vec2f, onClose : function()
+		pos : Vec2f, onClose : function(),
+		openedFrom2D : boolean
 	)
 		local cargoFilterParams : CargoFilterUtil.CargoFilterParams = {}
 		cargoFilterParams.onClose = function()
@@ -7605,7 +7628,12 @@ manager_window.ManagerWindowContent = react.RegisterRecipe("ManagerWindowContent
 		cargoFilterParams.stopIndex = where.apiStopIndex0
 		cargoFilterParams.stopNumber = where.stopNumber
 		cargoFilterParams.gameCtx = gameCtx
-		cargoFilterParams.pos = pos + api.type.Vec2f.new(0.002, -0.4)
+		cargoFilterParams.showPassengersToggle = not openedFrom2D
+		local x = pos.x
+		if openedFrom2D and not contentSelfRef:hasExpired() and contentSelfRef:get() ~= nil then
+			x = contentSelfRef:get():getPosition(1.0, 0.0).x
+		end
+		cargoFilterParams.pos = api.type.Vec2f.new(x + 0.002, pos.y - 0.4)
 		gameCtx.windowContainer:get():getApi().addSingletonWindow(CargoFilterWindow, cargoFilterParams)
 	end
 	commonParams.closeCargoFilter = function()
@@ -7705,6 +7733,10 @@ manager_window.ManagerWindowContent = react.RegisterRecipe("ManagerWindowContent
 		local depotsSelected = params.toolParam.lineManagerStateRef:get().depotListEntitiesSelected
 		local singleDepot = (depotsSelected and #depotsSelected > 0) and depotsSelected[1].entity or nil
 		local buyVehiclesEnabled = (singleDepot ~= nil) or (singleLine ~= nil)
+
+		if commonParams.vehicleStoreOpenForDepotAndLineRef:get() ~= nil then
+			buyVehiclesEnabled = false
+		end
 
 		return buyVehiclesEnabled
 	end
@@ -8792,7 +8824,7 @@ manager_window.ManagerEntryPoint = react.RegisterRecipe("ManagerEntryPoint", fun
 			firstStopToSendSchemesRef = firstStopToSendSchemesRef,
 			firstStopToSendSchemeMapRef = firstStopToSendSchemeMapRef,
 			needsToUpdateThenConsumeUpdate = needsToUpdateThenConsumeUpdate,
-		})
+		}, param.stack)
 	end)
 	react.onEvent("closeVehicleManager", function(__ : string, __param : any)
 		entryPointParam.gameCtx.toolStack:get():getApi().pop(manager_window.ManagerTool, nil)

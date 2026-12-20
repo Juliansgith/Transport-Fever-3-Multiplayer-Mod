@@ -173,6 +173,13 @@ local function fetchState()
 end
 lobby.fetchState = fetchState
 
+-- An automatic load suspends the menu before the player can dismiss
+-- this window, leaving it above the game. Keep the news button available.
+function lobby.deferReleaseNotes()
+    local state = fetchState()
+    return state ~= nil and state.defer_release_notes == true
+end
+
 local function jsonString(text)
 	text = tostring(text or "")
 	return '"' .. text:gsub('[%c"\\]', function(c)

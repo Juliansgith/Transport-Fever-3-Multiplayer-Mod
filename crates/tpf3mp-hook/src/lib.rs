@@ -56,6 +56,8 @@ pub mod lanedump;
 pub mod lanehash;
 pub mod log;
 pub mod lua;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod lua40464;
 pub mod menu;
 pub mod modules;
 pub mod motion;
@@ -626,6 +628,16 @@ prologue = "40 53"
         const RELEASE_40444: &str =
             include_str!("../../../profiles/tf3_build40444_steam_windows/hooks.toml");
         let known = [
+            (
+                "Transport Fever 3 Build 40464 (Steam, Windows x64)",
+                include_str!("../../../profiles/tf3_build40464_steam_windows/hooks.toml"),
+                BuildIdentity {
+                    sha256: "9fd42e583faa20aab22bc4b3ebb2235604a56f23bff6091f9a27912c340d79c4"
+                        .into(),
+                    size: Some(124_458_336),
+                    pe_timestamp: Some(0x6B22_6566),
+                },
+            ),
             (
                 "Transport Fever 3 Build 40408 (Steam, Windows x64)",
                 RELEASE_40408,

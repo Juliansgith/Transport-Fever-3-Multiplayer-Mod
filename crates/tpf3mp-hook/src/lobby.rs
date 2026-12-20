@@ -893,9 +893,16 @@ impl LobbyState {
 
     /// The state as a Lua table literal: `{ connection = "…", … }`.
     pub fn to_lua(&self) -> String {
+        self.menu_lua(false)
+    }
+
+    pub fn menu_lua(&self, loading: bool) -> String {
         let mut out = String::with_capacity(512);
         out.push_str("{ connection = ");
         out.push_str(lua_str(self.connection.as_str()).as_str());
+        if loading || self.room.is_some() {
+            out.push_str(", defer_release_notes = true");
+        }
         out.push_str(", server = ");
         out.push_str(&lua_str(&self.server));
         out.push_str(", server_address = ");
@@ -1353,6 +1360,13 @@ mod tests {
         assert!(parse_action(r#"{"action":"kick","player":"7"}"#).is_err());
         let long = "x".repeat(300);
         assert!(parse_action(&format!(r#"{{"action":"chat","text":"{long}"}}"#)).is_err());
+    }
+
+    #[test]
+    fn only_a_room_or_automatic_load_defers_the_update_window() {
+        let state = LobbyState::of(None, false);
+        assert!(!state.to_lua().contains("defer_release_notes"));
+        assert!(state.menu_lua(true).contains("defer_release_notes = true"));
     }
 
     #[test]

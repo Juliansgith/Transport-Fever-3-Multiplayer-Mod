@@ -221,13 +221,22 @@ fn install_clock_at(at: usize) -> String {
     let call = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
     let rel = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
     let target = (at as isize + 5 + rel as isize) as usize;
-    if call[0] != 0xE8 || !crate::image::readable(target, STEP_BYTES.len()) {
+    // Build 40464: save rsi/rdi/rbx, load [rcx+1f8], add dt at +1a0.
+    let expected: &[u8] = if crate::build_data::native::GAME_BUILD == 40464 {
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x81, 0xf8,
+            0x01, 0, 0, 0x48, 0x01, 0x90, 0xa0, 0x01, 0, 0,
+        ]
+    } else {
+        &STEP_BYTES
+    };
+    if call[0] != 0xE8 || !crate::image::readable(target, expected.len()) {
         return format!(
             "frame pacing's clock: the game's ({STEP_CALL_TARGET} at {at:#x} is no call it reads)"
         );
     }
     // SAFETY: readable bytes of the call's target; only read.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, STEP_BYTES.len()) } != STEP_BYTES {
+    if unsafe { std::slice::from_raw_parts(target as *const u8, expected.len()) } != expected {
         return format!(
             "frame pacing's clock: the game's ({STEP_CALL_TARGET} at {at:#x} reaches {target:#x}, not CGame::Step as checked)"
         );

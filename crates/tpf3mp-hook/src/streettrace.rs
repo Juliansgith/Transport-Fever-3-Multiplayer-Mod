@@ -554,6 +554,11 @@ pub fn install_with(
         }
         Err(why) => return vec![format!("street trace: {why}")],
     };
+    if crate::build_data::native::GAME_BUILD == 40464 {
+        return vec![
+            "street trace: not traced, build 40464 has no verified diagnostic sites".into(),
+        ];
+    }
     let (Some(try_at), Some(ret), Some(reject), Some(errors)) = (
         resolved.get(TRY),
         resolved.get(TRY_RETURN),
@@ -767,8 +772,23 @@ mod tests {
 
     #[test]
     fn the_profile_states_the_sites_bytes() {
-        let profile =
-            tpf3mp_hookcore::profile::Profile::from_toml(crate::BUILT_IN_PROFILES[0].1).unwrap();
+        use tpf3mp_hookcore::profile::Profile;
+        let compiled = Profile::from_toml(crate::BUILT_IN_PROFILES[0].1).unwrap();
+        let profile = if crate::build_data::native::GAME_BUILD == 40464 {
+            for name in [TRY, TRY_RETURN, REJECT, ERRORS] {
+                assert!(
+                    compiled.targets.iter().all(|target| target.name != name),
+                    "unverified 40444 trace site {name} in the 40464 profile"
+                );
+            }
+            // Keep checking the decoder against the last supported trace ABI.
+            Profile::from_toml(include_str!(
+                "../../../profiles/tf3_build40444_steam_windows/hooks.toml"
+            ))
+            .unwrap()
+        } else {
+            compiled
+        };
         let target = |name: &str| {
             profile
                 .targets

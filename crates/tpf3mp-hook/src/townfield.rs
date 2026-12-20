@@ -72,19 +72,24 @@ pub fn forced(r10: u64, head_nil: Option<u8>) -> Option<u64> {
 
 /// The site's layout: at its offset in `At`, and its `jne` (`rel8`, the
 /// byte after the stolen five) reaching the miss path.
-pub fn check_layout(field: u64, site: u64, bytes: Option<[u8; 7]>) -> Result<(), String> {
+pub fn check_layout(
+    field: u64,
+    site: u64,
+    bytes: Option<[u8; EXPECTED.len()]>,
+) -> Result<(), String> {
     if site != field.wrapping_add(SITE_AT) {
         return Err(format!("{SITE} at {site:#x} is not {FIELD}+{SITE_AT:#x}"));
     }
     let Some(bytes) = bytes else {
         return Err(format!("{SITE} at {site:#x} is unreadable"));
     };
-    if bytes[5] != 0x75 {
-        return Err(format!("{SITE}+5 is not a jne"));
+    let branch = EXPECTED.len() - 2;
+    if bytes[branch] != 0x75 {
+        return Err(format!("{SITE}+{branch} is not a jne"));
     }
     let target = site
-        .wrapping_add(7)
-        .wrapping_add_signed(i64::from(bytes[6] as i8));
+        .wrapping_add(EXPECTED.len() as u64)
+        .wrapping_add_signed(i64::from(bytes[branch + 1] as i8));
     if target != field.wrapping_add(MISS_AT) {
         return Err(format!(
             "{SITE}'s jne reaches {target:#x}, not {FIELD}+{MISS_AT:#x}"
@@ -111,19 +116,24 @@ unsafe extern "system" fn hook(regs: *mut SavedRegs) {
         let regs = unsafe { &mut *regs };
         let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         let mut probe = Probe::new();
-        let nil = probe.read::<u8>(regs.r10.wrapping_add(NIL));
-        match forced(regs.r10, nil) {
+        let (sentinel, node) = if crate::build_data::native::GAME_BUILD == 40464 {
+            (regs.rcx, &mut regs.r11)
+        } else {
+            (regs.r10, &mut regs.r9)
+        };
+        let nil = probe.read::<u8>(sentinel.wrapping_add(NIL));
+        match forced(sentinel, nil) {
             Some(head) => {
-                if regs.r9 != head {
+                if *node != head {
                     FOUND.fetch_add(1, Ordering::Relaxed);
                 }
-                regs.r9 = head;
+                *node = head;
             }
             None => {
                 if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
                     log::line(&format!(
                         "order fix {FIX}: the cache's head at {:#x} does not read as one; that lookup left to the game",
-                        regs.r10
+                        sentinel
                     ));
                 }
             }
@@ -164,8 +174,8 @@ pub fn install_with(resolved: &ResolvedProfile, wanted: bool) -> String {
         return outcome_line(false, &format!("the profile lacks {FIELD} or {SITE}"));
     };
     let bytes = crate::image::readable(site.address as usize, EXPECTED.len()).then(|| {
-        // SAFETY: seven readable bytes of the game's code.
-        unsafe { std::ptr::read_unaligned(site.address as usize as *const [u8; 7]) }
+        // SAFETY: the complete checked instruction sequence in the game's code.
+        unsafe { std::ptr::read_unaligned(site.address as usize as *const [u8; EXPECTED.len()]) }
     });
     if let Err(why) = check_layout(field.address, site.address, bytes) {
         return outcome_line(false, &why);
@@ -209,13 +219,14 @@ mod tests {
         assert!(check_layout(field, site + 1, Some(EXPECTED)).is_err());
         assert!(check_layout(field, site, None).is_err());
         let mut other = EXPECTED;
-        other[6] = 0x36;
+        other[EXPECTED.len() - 1] ^= 1;
         assert!(
             check_layout(field, site, Some(other))
                 .unwrap_err()
                 .contains("reaches")
         );
-        other[5] = 0x74;
+        other = EXPECTED;
+        other[EXPECTED.len() - 2] = 0x74;
         assert!(check_layout(field, site, Some(other)).is_err());
     }
 

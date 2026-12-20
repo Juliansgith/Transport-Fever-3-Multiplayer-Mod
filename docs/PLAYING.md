@@ -3,6 +3,16 @@
 How to play Transport Fever 3 together with TPF3-MP. Windows is the first
 supported game platform; Linux and macOS packages remain for development.
 
+## Matching the December update
+
+Use the v1.5.2 candidate with the Windows Steam game reporting build 40464.
+Use v1.5.1 on 40444. Everyone in the room should use the same release.
+The launcher, hook and bundled mod belong together. See the
+[candidate notes](RELEASE_NOTES_1.5.2.md) for what has been tested.
+On this candidate, use a shared company. Other players' live construction
+previews and the native filters for company-specific views are unavailable.
+Leave Big Maps disabled on 40464.
+
 ## What you need
 
 - Transport Fever 3, the same build and mods as everyone in your room, in

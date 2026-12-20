@@ -226,6 +226,9 @@ impl std::fmt::Display for When {
 pub struct Entry {
     /// The entry's `rsp`, to pair it with its epilogue.
     pub rsp: u64,
+    // These arguments need not remain in registers at the common return.
+    command: u64,
+    game_state: u64,
     pub when: When,
     pub update: Option<u32>,
     /// The call site's offset in the image.
@@ -408,6 +411,8 @@ unsafe extern "system" fn entry_hook(regs: *mut SavedRegs) {
         let engine = probe.read::<u64>(game_state.wrapping_add(ENGINE));
         let entry = Entry {
             rsp,
+            command: cmd,
+            game_state,
             when,
             update: update_of(&mut probe, game_state),
             caller,
@@ -424,7 +429,7 @@ unsafe extern "system" fn entry_hook(regs: *mut SavedRegs) {
     });
 }
 
-/// `One`'s epilogue: `r14` the command, `r15` the `GameState`.
+/// Match the common return to its command by the saved stack pointer.
 unsafe extern "system" fn return_hook(regs: *mut SavedRegs) {
     guarded(|| {
         let entry_rsp = SavedRegs::rsp(regs).wrapping_add(FRAME);
@@ -444,10 +449,8 @@ unsafe extern "system" fn return_hook(regs: *mut SavedRegs) {
         }) else {
             return;
         };
-        // SAFETY: the stub's block, held until the hook returns.
-        let regs = unsafe { &*regs };
         let mut probe = Probe::new();
-        let (cmd, game_state) = (regs.r14, regs.r15);
+        let (cmd, game_state) = (entry.command, entry.game_state);
         let result = probe.read::<u8>(cmd.wrapping_add(RESULT));
         let after = entity_list(&mut probe, cmd);
         let ids_after = probe
@@ -610,6 +613,8 @@ mod tests {
         let (queue, script_site) = (site("queue"), site("script"));
         let entry = Entry {
             rsp: 0x1000,
+            command: 0,
+            game_state: 0,
             when: When::After(12_760),
             update: Some(113_600),
             caller: Some(queue),
@@ -666,7 +671,14 @@ mod tests {
         assert!(check_layout(apply, ret, None).is_err());
         assert!(check_layout(apply, ret, Some([0x90; 8])).is_err());
         // Five pushes and 0xb0: the epilogue's rsp below the entry's.
-        assert_eq!(FRAME, 5 * 8 + 0xb0);
+        assert_eq!(
+            FRAME,
+            if crate::build_data::native::GAME_BUILD == 40464 {
+                8 * 8 + 0x78
+            } else {
+                5 * 8 + 0xb0
+            }
+        );
     }
 
     #[test]
