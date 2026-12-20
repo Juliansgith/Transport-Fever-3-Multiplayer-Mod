@@ -40,7 +40,7 @@ function data()
 	local MOD = "tpf3mp_1"
 	-- Every module, in an order where each needs only those before it.
 	local MODULES = { "acceptance", "banners", "geom", "roads", "engine", "registry", "companies", "progression", "follow", "capture",
-		"bridge", "modevents", "guard", "hudguard", "worldload", "junctions", "apply", "previews", "ai" }
+		"bridge", "modevents", "guard", "hudguard", "modbuild", "worldload", "junctions", "apply", "previews", "ai" }
 	-- Frames a refusal's notice stays in the game bar.
 	local NOTICE_FRAMES = 360
 
@@ -92,7 +92,7 @@ function data()
 		-- A mod's own loop (a clock setting the time of day each second) is
 		-- refused in the log alone: the player did nothing.
 		if not require("tpf3mp.modevents").quiet(kind, from) then
-			notice = require("tpf3mp.guard").notice(kind)
+			notice = require("tpf3mp.guard").notice(kind, why)
 		end
 	end
 
@@ -914,7 +914,7 @@ function data()
 			for _, offer in ipairs(roster.offers or {}) do
 				if type(offer) == "table" and type(offer.amount) == "number" then
 					offers[#offers + 1] = button("Borrow " .. money(offer.amount),
-						string.format("Borrow %s at %g%% a year", money(offer.amount), (offer.percentage or 0) * 100),
+						string.format("Borrow %s at %g%% total interest", money(offer.amount), (offer.percentage or 0) * 100),
 						function()
 							local nextOffer = replacementOffer(offer)
 							if not nextOffer then
@@ -1256,6 +1256,10 @@ function data()
 					-- The answers to the HUD's state's commands go on to it
 					-- (tpf3mp/hudguard.lua), which waits for them there.
 					pcall(require("tpf3mp.hudguard").forward, link, results)
+					if #results > 0 then
+						local ok, err = pcall(require("tpf3mp.modbuild").forward, link, results)
+						if not ok then say("answering a script's build failed: " .. tostring(err)) end
+					end
 					require("tpf3mp.guard").deliver(guardedCmd, results, sees, clock)
 					local shared = ui()
 					for _, r in ipairs(results or {}) do
@@ -1300,8 +1304,8 @@ function data()
 		local _ = room:old()
 		local shared = ui()
 		if shared.status then
-			local label = summary(shared.status)
-			if shared.unread > 0 then label = label .. " · " .. shared.unread .. " new" end
+			local label = shown:old() and "Multiplayer" or summary(shared.status)
+			if not shown:old() and shared.unread > 0 then label = label .. " · " .. shared.unread .. " new" end
 			children[#children + 1] = builtin.Button{
 				meta = { tooltip = "Open the Multiplayer window" },
 				-- The game bar is low: the small font keeps the button in it.
@@ -1310,7 +1314,10 @@ function data()
 			}
 		end
 		if shown:old() then
-			children[#children + 1] = builtin.TextView{ text = shown:old() }
+			children[#children + 1] = builtin.TextView{
+				meta = { class = "font-scale-annotation", tooltip = shown:old() },
+				text = shown:old(),
+			}
 		end
 		return builtin.BoxLayout{
 			orientation = builtin.type.Orientation.Horizontal,

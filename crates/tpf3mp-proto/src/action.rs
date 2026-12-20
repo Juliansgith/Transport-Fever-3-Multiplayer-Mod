@@ -1358,7 +1358,7 @@ pub struct LoanTerms {
     pub amount: i64,
     /// In the game's milliseconds.
     pub duration: i64,
-    /// The interest a year, in millionths: 0.03 is 30 000.
+    /// Interest over the full term, in millionths (0.03 is 30 000).
     pub percentage: i64,
     #[serde(rename = "birthDay")]
     pub birth_day: Option<i64>,

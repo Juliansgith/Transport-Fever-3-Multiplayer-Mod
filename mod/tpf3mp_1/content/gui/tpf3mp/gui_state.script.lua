@@ -31,6 +31,11 @@ function data()
 			local link = bridge.attach(bridge.find())
 			if not link then return end
 
+			-- The HUD uses the loaded file's name for quick saves. The
+			-- pause menu's own state is handled by menu_entry.rs.
+			local savefiles = ug_require "tpf3mp_1::/scripts/tpf3mp/savefiles.lua"
+			if api.gui then pcall(savefiles.protectSaves, link, api.gui.game) end
+
 			-- The room's guard on this state's own commands
 			-- (tpf3mp/hudguard.lua); its deferred answers run from read(),
 			-- which the HUD calls often.

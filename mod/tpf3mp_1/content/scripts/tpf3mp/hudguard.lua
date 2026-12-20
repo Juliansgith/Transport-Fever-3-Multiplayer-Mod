@@ -301,6 +301,9 @@ function hudguard.install(cmd, link, api, where)
 			return true, nil
 		end,
 		refused = function(kind, reason, from)
+			if not module("modevents").quiet(kind, from) then
+				link:notify(guard.notice(kind, reason))
+			end
 			local name = kind or "command no factory made"
 			local count = (refusals[name] or 0) + 1
 			refusals[name] = count

@@ -32,10 +32,14 @@ param(
   [ValidatePattern('^[01](,[01])*$')][string]$ReadyBudgets,
   [switch]$NoZoom,
   [switch]$ManualRoom,
+  [ValidateRange(0,8)][int]$RelaunchGuest = 0,
   [switch]$NoInstall
 )
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\env.ps1"
+if ($RelaunchGuest -and (!$ManualRoom -or $RelaunchGuest -lt 2 -or $RelaunchGuest -gt $Players)) {
+  throw '-RelaunchGuest must name a guest in a manual room'
+}
 if (-not $GameExe) { throw "Transport Fever 3 not found; set TPF3MP_GAME_EXE" }
 if (-not $GameLocal) { throw "the game's userdata folder not found; set TPF3MP_GAME_LOCAL" }
 $rig = "$Bin\tpf3mp-rig.exe"
@@ -70,6 +74,7 @@ New-Item -ItemType Directory -Force $runDir | Out-Null
 $rigArgs = @("--players", "$Players", "--stagger", "$Stagger", "--wait-for-games", "--server", "local",
   "--game", "`"$GameExe`"", "--data-root", "`"$runDir`"", "--game-build", $GameBuild)
 if ($ManualRoom) { $rigArgs += '--manual-room' }
+if ($RelaunchGuest) { $rigArgs += @('--relaunch-guest', "$RelaunchGuest") }
 if ($BatchPeriods) { $rigArgs += @('--batch-periods', $BatchPeriods) }
 if ($BatchLimits) { $rigArgs += @('--batch-limits', $BatchLimits) }
 if ($ReadyBudgets) { $rigArgs += @('--ready-budgets', $ReadyBudgets) }

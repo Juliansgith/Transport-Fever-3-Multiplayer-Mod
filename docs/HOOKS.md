@@ -1483,6 +1483,15 @@ stands still meanwhile:
   late join's, copies the world the agent fetched from the room in
   afresh. The Multiplayer window does not offer these copies as a world
   to start a room from.
+
+  On 40464 the pause menu has its own Lua state. The hook runs the
+  original `save_game_page.tl` and wraps that state's default name,
+  list and save calls. The small `savefiles.lua` helper is compiled
+  into the hook for this state. It loads no scripts from the staging
+  area. While in the room it hides temporary transfers, suggests
+  `Multiplayer <pid>` for those names, and refuses a manual save under
+  either reserved pattern. The HUD uses the same default name for
+  quick saves. The hook's explicit room save uses a separate call.
 - **The folder** is Steam's for the account playing,
   `<Steam>/userdata/<account>/3493540/local/save`, found when first
   needed and then kept. First as Steam's API in the game names it
@@ -1987,18 +1996,26 @@ state, which the game saves with the world:
   loan table is never changed for a founded
   company's Take. The room books the money to that company as the game books
   a loan (a `LOAN` journal entry, `makeJournalBookAssetCmd`, which raises the
-  account's balance and loan alike, seen on build 40408), and pays it back
-  each month of the game's calendar as an annuity, the interest as
-  `INTEREST` and the rest as `LOAN`, or all at once. Each company pays its
-  own loans only. Paying one back names it by its id and amount. A company
+  account's balance and loan alike, seen on build 40408). On 40464 the
+  quoted percentage covers the entire term. A month after borrowing and
+  after each subsequent payment, the room books rounded principal as
+  `LOAN` and then rounded interest as `INTEREST`, each calculated on the
+  original amount divided by the number of months. The final payment
+  settles both rounding differences. Early repayment covers principal
+  only. Each company pays its own loans only. Paying one back names it by its id and amount. A company
   has four loans at most, as the loan script allows. In GUI states the
   finance window shows a player of another company that company's persisted
   offers and loans: `tpf3mp/follow.lua` answers its loan-script
   `GAME_SCRIPT` component with `companies.loanTable`, so Obtain and Repay go
   to the room as that company. The room's first company continues using the
-  native loan state and finance window. The game script books the months
-  since the last payment on the first update of a new month, in every game
-  alike.
+  native loan state and finance window.
+
+  On first update, a pre-1.6 founded-company loan keeps its ID, outstanding
+  principal and remaining months. Subtract interest already booked (previous
+  monthly payments less retired principal) from the original full-term fee,
+  floored at zero. Display this outstanding contract from the last booked
+  calendar month. Accept the old amount with the same company and ID for
+  an outstanding Repay. No past journal entry changes.
 - *Subsidies.* The game's subsidy script
   (`::/game_mechanics/subventions/subventions.gs`, `subventions.script.tl`
   on build 40408) draws its offers in its `update`: once the last offer is
@@ -2788,6 +2805,15 @@ too; the GUI's Lua answers those (`tpf3mp/follow.lua`). hook.log:
 view-company: 16 of 16 of the views' player reads see the player's company in a room (TPF3MP_HOOK_GUI_COMPANY=0 turns it off)
 view-company: the icons above the map's stations see the player's company 372631 (view: HudIconManager::PreemptiveOctreeTraversal/player)
 ```
+
+**Build 40464.** The active profile checks 15 GUI reads and the line
+viewer's call. The icon pass has both indexed and paged owner storage.
+The layer and two depot searches compare an owner value in EAX. Only the
+layer may treat all room companies as visible. The depot searches run
+only on the GUI thread outside a step, matching the local company even when
+another player's lines are visible. The old Lua push site has no verified
+location on this build. The GUI wrapper remains responsible for that path.
+See the [in-game check](../investigation/UPDATE_40464_2026-12-20.md).
 
 **The map with every company** (2026-10-02, after eba8614). A room's map
 shows every company's icons and lines, not only the player's own: the
@@ -3595,6 +3621,20 @@ track across open ground ($22,054), a track across a street, and a bus
 depot snapped onto a town street, clearing three town buildings
 ($825,816): identical in both games, towns included.
 
+### Local balloon timers on 40464
+
+The game scripts' GUI runs the Deluxe balloon and holiday balloon timers
+on local frames. The holiday script also checks the computer's date.
+Their `FunElements.spawnBalloon` and `FunElements.spawnHolidayBalloon`
+events create simulation entities, consuming IDs in different updates
+during catch-up. The game scripts' GUI has a separate command table from
+the HUD. The first `guiUpdate` installs `guard.localClocks` there. It
+recognises those two commands at creation and checks the room at send
+time. In a room it drops them and logs the first of each. Existing
+balloons loaded from a save still use the game's simulation callbacks.
+Solo play and other events keep their original command and callback.
+See the [Newlyn test](../investigation/UPDATE_40464_2026-12-20.md).
+
 ### Scripts' follow-up builds
 
 *Proposed (D27).* A mod's game script that builds after the player builds
@@ -3738,6 +3778,21 @@ lane(s) carrying TRAIN ELECTRIC_TRAIN; ...`. A game whose build fails says
 `action 1 of this step was not applied: ...` instead of `upgrade
 applied`, and the room's check of the lanes (the network lane reads every
 edge's template) finds it.
+
+### Script build replies on 40464
+
+The native click is cancelled so only the room can build it. On
+Parallel Tracks revision 4 the local cancellation immediately called the
+mod's retry handler, before the room applied the successful proposal.
+For a captured follow-up with a callback, modbuild.lua now lets the
+native cancellation run with a no-op callback. The game scripts' GUI
+keeps the original function for the ordered ticket. Only the plugin
+drains results. It forwards success or failure through two bounded notes,
+keeping each answer until the waiting state removes that ticket. At most
+24 callbacks can wait at once. They get the outcome once and empty result
+tables. No provisional entity IDs or cancelled command pointers cross
+states. Refused capture, independent game activity and commands without
+a callback keep their previous paths.
 
 ### Junction tools
 
@@ -4149,6 +4204,11 @@ and `native/src/preview_plugin.cpp` in tpf2-multiplayer).
   they name nodes of the sender's game, and
   checking them failed every station snapped to a street ("the junction
   no longer exists").
+- **December renderer.** Build 40464 inlines renderer registration and
+  removal. The [40464 offsets and checks](../investigation/UPDATE_40464_2026-12-20.md#renderer-on-steam-27439096)
+  supersede the earlier addresses below. Each member still uses a separate
+  renderer on the GUI thread. If the required sites are missing, the mod
+  uses terrain outlines.
 - **Drawing them** (`crate::drawing`), as TpF2 Multiplayer did
   (`native/src/preview_plugin.cpp`): the hook keeps a `UI::BuilderRenderer`
   of its own for each other member, made by the game's own
@@ -5396,7 +5456,9 @@ detours, so nothing new is hooked) narrows it:
   for one step must be equal; the first that differs bounds the first
   append that differs to 50 steps, and `set` against `sequence` says
   whether different appends were made or the same ones in another order.
-  The first line after a load also holds the load's own appends.
+  A shared load clears the recorder and partial digest. The first batch
+  can be shorter than a joining player's. Only a shared checkpoint
+  consumes the digest, so both games compare the entire first window.
 - **In a window**, `TPF3MP_HOOK_ROAD_ENTRY_TRACE=<from>-<to>` (room steps,
   both included), one line per append inside the step:
 
@@ -6369,7 +6431,7 @@ retained history. An explicit world load or leaving the room clears them;
 an unreadable engine instead marks a gap and breaks allocation inference
 across that gap without discarding earlier evidence.
 
-- At every checkpoint (and the first batch after a load), right after the
+- At every shared checkpoint, right after the
   `ticks:` line:
 
   ```
@@ -6379,9 +6441,10 @@ across that gap without discarding earlier evidence.
   The queue's size, front and a hash of every id in pop order, then what
   the modifications in the room's updates took (new and reused ids) and
   freed since the last checkpoint, with a hash of the freed ids in order.
-  Two games of a room must log equal lines at equal steps. The first line
-  that differs bounds where their ids parted to one checkpoint interval,
-  long before a placed object's id or a vehicle shows it.
+  Compare queue length, front and hash at equal steps from the same
+  save. Modification counts can include extra no-ops from paused calls.
+  The first queue difference bounds the split to one checkpoint interval.
+  It can precede a vehicle mismatch by thousands of updates.
 - Each modification of the simulation's engine that took or freed ids
   outside the room's updates (the first 16, then every 1024th):
 
@@ -6425,6 +6488,12 @@ across that gap without discarding earlier evidence.
   not make an intact recent window incomplete. The launcher's source
   and run budgets can still skip old log
   lines, which its own diagnostics report.
+
+  For a known early split, set TPF3MP_HOOK_FREED_ID_CHECKPOINT to the
+  positive checkpoint step in every game before launch. The trace writes
+  only that interval with a requested header, using the same incident
+  byte and rate limits. Zero, invalid input or an unset value disables
+  the request. A non-checkpoint step never produces an interval.
 
   `free operations: step <checkpoint> part <n>` lines list compact records
   in modification order, each with `step:place:taken/freed:table/queued:
@@ -6756,8 +6825,11 @@ nothing the game computes, so one game of a room may run them alone.
 | `TPF3MP_HOOK_ROAD_ENTRY_RECORD=<n>` | the last `n` steps' `road:` lines kept in memory and written when the room asks for a lane dump |
 | `TPF3MP_HOOK_WATCH_ENTITIES=<e>,...` | each traced or recorded append of those entities lists the entries of the edges it touched |
 
-The `road-entry:` digest at every checkpoint needs no switch: it is on
-while `road-entry-order` sorts.
+Enable `TPF3MP_HOOK_ROAD_ENTRY_DIGEST=1` to log the `road-entry:` digest.
+A trace or recorder enables the digest too. On every shared world load the
+hook clears queued lines, the append counter and the partial digest before
+any replay. A rewind could otherwise leave a future step at the front of
+the queue and prevent eviction until the room caught up.
 
 ### What the renderer shows: the `motion:` line
 

@@ -88,7 +88,7 @@ function data()
 	-- Whether this state is applying the room's actions (in postUpdate);
 	-- the scripts' follow-up builds in the GUI's state, and whether their
 	-- wrapper is on there (tpf3mp/modbuild.lua).
-	local applying, followUps, followUpsOn = false, nil, false
+	local applying, followUps, followUpsOn, buildCallbacks = false, nil, false, nil
 	-- Lanes that could not be read, and kinds the registry could not list,
 	-- logged once per state.
 	local told, toldRegistry, toldOwnership, toldProgression = false, false, false, false
@@ -270,17 +270,14 @@ function data()
 		return { action = action, why = why, shape = shape, tell = true }
 	end
 	-- Tells the player, in the game bar (gui/tpf3mp/tpf3mp.script.lua), that
-	-- a click of theirs did not go to the room: under NOTICE_NOTE, a count
+	-- a click of theirs did not go to the room: under tpf3mp.notice, a count
 	-- first, so the same refusal twice is told twice.
-	local NOTICE_NOTE = "tpf3mp.notice"
-	local noticed = 0
 	-- `what` the room does not carry, when not the crossing window's change
 	-- (a snapshot's `tell`, when a string).
 	local function tell(l, why, what)
-		noticed = noticed + 1
 		local text = "Not in multiplayer yet: " .. (type(what) == "string" and what or "changing a level crossing's type")
 		if why and why ~= "" then text = text .. " (" .. tostring(why) .. ")" end
-		l:note(NOTICE_NOTE, tostring(noticed) .. "	" .. text)
+		l:notify(text)
 	end
 
 	-- The street or track tool's click: its BuildRoad or BuildTrack gets the
@@ -375,10 +372,14 @@ function data()
 		if followUpsOn then return end
 		followUpsOn = true
 		followUps = modbuild.tracker()
+		buildCallbacks = modbuild.callbacks(l)
 		local okGuard, guardModule = pcall(ug_require, MOD .. "::/scripts/tpf3mp/guard.lua")
 		local okCmd, cmd = pcall(function() return api.cmd end)
 		local ok, why = nil, "api.cmd cannot be read"
 		if okCmd then
+			if not (okGuard and type(guardModule) == "table" and guardModule.localClocks(cmd, l)) then
+				l:log("the game scripts' GUI has no guard for local balloon timers")
+			end
 			ok, why = modbuild.install(cmd, {
 				inRoom = function() return l:room() end,
 				applying = function() return applying end,
@@ -625,15 +626,14 @@ function data()
 			local saved = state and state.get and state:get()
 			local begin = l:room() and (type(saved) ~= "table" or registry.incomplete(saved.registry))
 			local quitTutorial = l:room() and tutorialActive()
-			-- A month begun since the companies' loans were last charged.
-			local month = companies.monthNow(api)
-			local monthly = l:room() and type(saved) == "table" and companies.due(saved.companies, month)
+			local monthly, loanRefresh
+			if l:room() and type(saved) == "table" then
+				monthly, loanRefresh = companies.loanWork(saved.companies, api)
+			end
 			-- Founded companies keep their own offers: initialize old rosters
 			-- once and refresh each independent cooldown when it expires.
 			local loanInit = l:room() and type(saved) == "table"
 				and companies.loanOffersNeedInit(saved.companies, api)
-			local loanRefresh = l:room() and type(saved) == "table"
-				and companies.loanOffersDue(saved.companies, api)
 			-- A quarter of a month begun since the companies' scores were
 			-- last sampled, with more than one company (tpf3mp/progression.lua).
 			local quarter = progression.quarterNow(api)
@@ -650,7 +650,7 @@ function data()
 				return nil
 			end
 			return { actions = actions, origins = origins, seals = seals, checkpoint = checkpoint, scanStep = scanStep,
-				begin = begin, monthly = monthly and month or nil, sample = sample and quarter or nil,
+				begin = begin, monthly = monthly, sample = sample and quarter or nil,
 				subsidies = subsidies and day or nil, loanInit = loanInit, loanRefresh = loanRefresh, watch = watch,
 				quitTutorial = quitTutorial }
 		end,
@@ -719,7 +719,6 @@ function data()
 						registry = reg,
 						roster = roster,
 						player = player,
-						company = company and company.entity,
 						company = company and company.entity,
 						progression = prog,
 						seal = type(seal) == "table" and seal or nil,
@@ -801,7 +800,7 @@ function data()
 					l:note(modbuild.NOTE, modbuild.noted(l:note(modbuild.NOTE), lastBuild == "mine"))
 				end
 				if work.monthly then
-					local ok, why = pcall(companies.chargeMonths, roster, work.monthly, apply.send, api)
+					local ok, why = pcall(companies.chargeMonths, roster, work.monthly, apply.send, api, l)
 					if not ok then l:log("the companies' loans were not charged: " .. tostring(why)) end
 				end
 				if work.loanRefresh then
@@ -1019,6 +1018,7 @@ function data()
 			local l = linked()
 			if not l then return end
 			followUpsInGui(l)
+			buildCallbacks.tick()
 			if followUps then followUps.seen(l:note(modbuild.NOTE)) end
 			-- The player's own preview; the others' the Multiplayer plugin shows.
 			if previews and l:room() then previews.tick(l, api) end
@@ -1063,7 +1063,7 @@ function data()
 						end
 					end
 				elseif seen and seen.action then
-					local ok, why = l:command(seen.action)
+					local ok, why = buildCallbacks.submit(seen.action, seen.callback)
 					if ok then
 						ticket = why
 						l:log("handed the player's build to the room"

@@ -125,6 +125,21 @@ steps through the games' Multiplayer/Join a friend pages, then select a save
 or generate a world normally. Quit the owned games with `quit.ps1` afterward.
 The corresponding rig option is `--manual-room`.
 
+For a real restart add `-RelaunchGuest 2` to `-ManualRoom`. After the guest
+has played, quit just P2 with `quit.ps1`. Leave the host running. The rig
+restarts P2 once, with the same identity and worlds, a new launcher and
+a fresh game link. Read the new game PID from the second `p2 plays`
+line of `rig.out`. Rejoin using the menu and the same invite. Confirm the
+rejoined company, continue playing, then quit the replacement game and
+the host. The rig refuses fake games, external servers and a host or
+out-of-range player for this option. An abnormal exit fails the trial.
+
+Success lines in `hook.log` include `save_ms` from the native save request
+through moving the file, and `load_ms` from requesting the local load
+until the game reports it is up. Network transfer and replay are separate.
+Keep save intervals in frame statistics. For a rough comparison with
+older hooks, the bracketed timestamps only resolve whole seconds.
+
 Rooms start from a save in the game's `save` folder:
 
 - `tpf3mp_fixture`: a plain map, 16 by 16 tiles, seed `tpf3mp`, the
@@ -308,19 +323,38 @@ each PID) and compare.
 
 ### Do the games agree?
 
-The mod's determinism probe logs a digest of the world every 100
-simulation steps to each `hook.log` (`[tpf3mp-probe det] step=...`).
-Lanes are vehicles, positions, edges, constructions, town buildings,
-money and people.
+On 40464 the mod logs a rolling world check at each checkpoint. The
+signature covers the network, constructions, lines, vehicles, economy,
+towns and people over the stated range of simulation steps. Timing and
+work remaining in a frame can differ locally.
 
 ```powershell
-tools\game\probes.ps1 -Run run-1001-1042
+tools\game\probes.ps1 -Run v160fleet01 -Participants '1,2'
+tools\game\probes.ps1 -Run v160fleet01
 ```
 
-It compares every step all players sampled, and prints the lanes of each
-step that differs (exit code 1). Equal probes after a test, plus every
-action applied everywhere, is the evidence that the change works in
-multiplayer.
+Use the first command while a third game is still in the menu. Use the
+second once everyone has joined. It checks every shared window, including
+the two original players' windows before a late join. It needs at least
+one window in common across all selected players in the latest world.
+A save load starts a separate comparison keyed by its step and save hash.
+The game can renumber entities after a load (see PROTOCOL.md, Snapshots).
+The tool reports changes from the previous live run separately. It checks
+the entire replay against peers loading the same file. Gaps, conflicting
+duplicates, inconsistent save loads, malformed checks and mismatches
+fail. For older logs it also understands the per-lane determinism probe.
+Use a single world per run.
+
+For active vehicle trials with the v1.6.0 hook, enable the free-ID trace
+(default on) and set TPF3MP_HOOK_ROAD_ENTRY_DIGEST=1 on every game before
+launch. A road recorder also enables the digest. Add -Native to the
+commands above to check each free-ID queue and road-entry set and order
+alongside its rolling window. Missing native samples fail this check.
+For example, the Newlyn late join had a different queue 3,950 steps
+before the first rolling alarm. To record the allocator operations leading
+up to a particular checkpoint see HOOKS.md, The free-id trace.
+Check the game date, actual vehicle activity and each ordered action in
+addition to the checksum results.
 
 For a company or vehicle incident, keep the event-boundary lines from each
 `hook.log`: `company-event`, `assign-vehicle`, `buy-vehicle`,

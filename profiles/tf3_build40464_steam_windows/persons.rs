@@ -84,7 +84,7 @@ pub mod freed_ids {
 
     /// The free-id deque `std::deque<Entity>` in the engine: its map at
     /// `+0x08`, map size `+0x10`, offset `+0x18` and size `+0x20` from here
-    /// (`AddEntity` `0x2bb37fe`, `0x2bb39ed..0x2bb3a16`), four ids a block.
+    /// (`AddEntity` `0x4ff0686..0x4ff06e2`), four ids a block.
     pub const FREE_IDS: u64 = 0xd8;
 
     pub const QUEUE_MAP: u64 = 0x08;
@@ -98,33 +98,27 @@ pub mod freed_ids {
     pub const QUEUE_BLOCK_IDS: u64 = 4;
 
     /// The entity table, a vector of 0x18-byte rows: a new id is its size
-    /// when the deque is empty (`AddEntity` `0x2bb3810..0x2bb3831`).
+    /// when the deque is empty (`AddEntity` `0x4ff07e1..0x4ff087a`).
     pub const ENTITY_TABLE: u64 = 0x90;
 
     pub const ENTITY_ROW: u64 = 0x18;
 
-    /// `EndModification`'s head, `0x241` bytes before the site: three
-    /// stores into the caller's home slots, five pushes (`rbp`, `r12` to
-    /// `r15`), then `sub rsp, 0x100`, so the return address is at the site's
-    /// `rsp + RETURN_FROM_SITE`.
-    pub const HEAD_FROM_SITE: i64 = -0x241;
-
-    pub const HEAD: [u8; 36] = [
-        0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20,
-        0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC9, 0x48,
-        0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,
+    /// EndModification at 0x4fefcb0 pushes eight registers and reserves
+    /// 0xc8 bytes. R13 holds the engine at the append at 0x4fefeba.
+    pub const HEAD_FROM_SITE: i64 = -0x20a;
+    pub const HEAD: [u8; 27] = [
+        0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
+        0xC8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00,
     ];
 
-    pub const RETURN_FROM_SITE: u64 = 0x128;
+    pub const RETURN_FROM_SITE: u64 = 0x108;
 
-    /// The simulation's engine as `GameSim::Step` names it for each update:
-    /// `mov rcx, [rbp+8]; vmovaps xmm1, xmm6; mov rcx, [rcx+0x18]; call`
-    /// `ecs::Engine::Update` (`0x159550`), `rbp` being the step's `this`
-    /// (`0x15939b`).
-    pub const STEP_ENGINE_CALL_AT: u64 = 0x1c0;
+    /// GameSim::Step keeps this in RSI. At 0x156d3e the game reads
+    /// [[rsi+8]+18h] into RCX for the call to Engine::Update (0x4ffb8e0).
+    pub const STEP_ENGINE_CALL_AT: u64 = 0x41e;
 
     pub const STEP_ENGINE_CALL: [u8; 13] = [
-        0x48, 0x8B, 0x4D, 0x08, 0xC5, 0xF8, 0x28, 0xCE, 0x48, 0x8B, 0x49, 0x18, 0xE8,
+        0x48, 0x8B, 0x46, 0x08, 0x48, 0x8B, 0x48, 0x18, 0xC5, 0xF8, 0x28, 0xCE, 0xE8,
     ];
 
     pub const STEP_DATA: u64 = 0x08;

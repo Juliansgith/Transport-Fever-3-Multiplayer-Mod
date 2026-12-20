@@ -78,7 +78,11 @@ fn menu_patch(manager_window_supported: bool) -> String {
     format!("local tpf3mp_manager_window_supported = {manager_window_supported}\n{PATCH}")
 }
 
-const PATCH: &str = r#"
+// The game loads its pause menu in a separate state. Compile only the
+// small, self-contained filename helper into the hook. That state never
+// loads a mod's script or a replacement game page for this guard.
+const PATCH: &str = concat!(
+    r#"
 local ru = resolveutil
 if type(ru) ~= "table" then
 	pcall(debugPrint, "[tpf3mp] main menu: resolveutil is not here yet; the menu stays the game's")
@@ -104,10 +108,37 @@ ru.loadfile = function(path, ...)
 		end
 		pcall(debugPrint, "[tpf3mp] line manager: the mod's manager_window.tl is not loadable (" .. tostring(ok and err or chunk) .. "); the window stays the game's")
 	end
+	if tpf3mp_manager_window_supported and type(path) == "string" and path:find("gui/menu/save_game_page%.tl$") then
+		local original, extra = orig(path, ...)
+		if not original then return original, extra end
+		return function(...)
+			local page = original(...)
+			local ok, why = pcall(function()
+				local files = (function()
+"#,
+    include_str!("../../../mod/tpf3mp_1/content/scripts/tpf3mp/savefiles.lua"),
+    r#"
+				end)()
+				pcall(print, "[tpf3mp] looking for the hook in Save Game")
+				local native = tpf3mp_native
+				if not native or not native.room then return end
+				local function notify(_, text)
+					local key = "tpf3mp.notice"
+					local n = tonumber((native.note(key) or ""):match("^(%d+)")) or 0
+					native.note(key, tostring(n + 1) .. "\t" .. text)
+				end
+				files.protectSaves({room = function() return native.room() end, notify = notify}, api.gui.game, app)
+				pcall(native.log, "Save Game protects room transfers")
+			end)
+			if not ok then pcall(debugPrint, "[tpf3mp] Save Game guard unavailable: " .. tostring(why)) end
+			return page
+		end, extra
+	end
 	return orig(path, ...)
 end
 pcall(debugPrint, "[tpf3mp] main menu: resolveutil.loadfile is wrapped")
-"#;
+"#
+);
 
 // Construction workers can load industryutil as their very first file.
 // Intercept at the native boundary: a Lua wrapper installed during that
@@ -1036,6 +1067,64 @@ mod tests {
         };
         assert!(second.is_null());
         assert_eq!(size, 0);
+    }
+
+    #[test]
+    fn the_pause_menus_own_state_protects_manual_saves() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            debugPrint = function() end
+            active = false
+            local message
+            tpf3mp_native = {
+                room = function() return active end,
+                note = function(k, v) if v then message = v end return message end,
+            }
+            local function bound(f) return setmetatable({}, { __call = f }) end
+            api = { gui = { game = {
+                getDefaultSavegameId = bound(function() return "tpf3mp_room_73" end)
+            } } }
+            local list = {{saveName="tpf3mp_room_73"},{saveName="Coast"}}
+            app = {
+                saveGame = bound(function(_, name) return name end),
+                findAllSavegames = bound(function() return list end),
+            }
+            resolveutil = { loadfile = function(path)
+                if path == "::/gui/menu/save_game_page.tl" then
+                    return function(arg) return arg end, "from the game"
+                end
+                return nil, "missing"
+            end }
+            "#,
+        )
+        .exec()
+        .unwrap();
+        lua.load(menu_patch(true)).exec().unwrap();
+        lua.load(
+            r#"
+            local load = resolveutil.loadfile
+            local missing, why = load("unrelated.tl")
+            assert(missing == nil and why == "missing")
+            local page, extra = load("::/gui/menu/save_game_page.tl")
+            assert(extra == "from the game" and page("stock page") == "stock page")
+            assert(api.gui.game.getDefaultSavegameId() == "tpf3mp_room_73")
+            assert(#app.findAllSavegames() == 2)
+            active = true
+            assert(api.gui.game.getDefaultSavegameId() == "Multiplayer 73")
+            local visible = app.findAllSavegames()
+            assert(#visible == 1 and visible[1].saveName == "Coast")
+            assert(app.saveGame("tpf3mp_73_0", nil, false, false) == nil)
+            assert(tpf3mp_native.note("tpf3mp.notice"):find("Choose another save name", 1, true))
+            assert(app.saveGame("tpf3mp_73_0", nil, false, true) == "tpf3mp_73_0")
+            assert(app.saveGame("tpf3mp_room_73", nil, true, false) == "tpf3mp_room_73")
+            assert(app.saveGame("Coast", nil, false, false) == "Coast")
+            active = false
+            assert(#app.findAllSavegames() == 2)
+            "#,
+        )
+        .exec()
+        .unwrap();
     }
 
     #[test]

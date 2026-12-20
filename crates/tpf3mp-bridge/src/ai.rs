@@ -148,8 +148,7 @@ pub struct AiCompany {
     pub month: u32,
 }
 
-/// A loan a company owes: paid back each of the game's months as an
-/// annuity, its interest on what is still owed.
+/// A company loan with a monthly share of the full-term interest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiLoan {
     /// Its terms as the room keeps them, by its id and amount: what paying

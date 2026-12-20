@@ -344,6 +344,9 @@ end
 -- A recipe of the game's is callable userdata, not a Lua function (what
 -- a pick first refused, 2026-10-04): a callable table here.
 savegame_react_util = {
+	groupSaves = function(saves, filter, marker, sort, ascending)
+		return saves, filter, marker, sort, ascending
+	end,
 	SavegameCard = setmetatable({}, { __call = function(_self, first, second)
 		return { view = "SavegameCard", params = second or first }
 	end }),
@@ -483,6 +486,7 @@ local modules = {
 	["::/gui/menu/mod_manager_react_util.tl"] = mod_manager_react_util,
 }
 function ug_require(path)
+	if path == "tpf3mp_1::/scripts/tpf3mp/savefiles.lua" then return assert(loadstring(SAVEFILES_SOURCE))() end
     if path == "tpf3mp_1::/scripts/tpf3mp/banners.lua" then return assert(loadstring(BANNERS_SOURCE))() end
 	if path == "tpf3mp_1::/gui/menu/roommods.lua" then
 		ROOMMODS = ROOMMODS or assert(loadstring(ROOMMODS_SOURCE, "@roommods.lua"))()

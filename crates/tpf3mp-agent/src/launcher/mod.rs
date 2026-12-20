@@ -1171,13 +1171,8 @@ async fn act(
             };
             // Before the room exists: a save that cannot be found creates
             // no room.
-            let listed = shared.view().saves.clone();
-            let start_world = start_world(
-                start_save.as_deref(),
-                &listed,
-                config.start_save.as_ref(),
-                crate::steam::find_save,
-            )?;
+            let start_world =
+                picked_world(start_save.as_deref(), config.start_save.as_ref()).await?;
             // The room's mods in the versions installed now, not as the
             // launcher started: the game may have updated one since.
             find_mods_again(shared, config).await?;
@@ -1237,8 +1232,9 @@ async fn act(
             let generate_world = start_save
                 .as_deref()
                 .is_some_and(|save| save.trim().is_empty());
-            if let Some(picked) = start_save.as_deref() {
-                shared.view().start_save = offered_start(picked);
+            if start_save.is_some() {
+                shared.view().start_save =
+                    start_world.as_ref().and_then(|(file, _)| save_name(file));
             }
             renew_unused_link(&config.link, game, idle)?;
             begin_session(
@@ -2436,26 +2432,94 @@ async fn wait_for_launch<T: Send + 'static>(
     }
 }
 
+/// The game has its own Load Game page, independent of the launcher's
+/// periodic list. Scan again on a pick, including one made before the first
+/// poll. Use the actual directory entry so a name is never treated as a path.
+async fn picked_world(
+    picked: Option<&str>,
+    default: Option<&PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(name) = picked else {
+        return Ok(default.cloned());
+    };
+    if name.trim().is_empty() {
+        return Ok(None);
+    }
+    let entries = tokio::task::spawn_blocking(crate::steam::save_files)
+        .await
+        .map_err(|why| format!("could not read the game's saves: {why}"))?;
+    let listed = entries.iter().map(|(name, _)| name);
+    start_world(picked, listed, default, |matched| {
+        entries
+            .iter()
+            .find(|(stem, _)| stem == matched)
+            .filter(|(_, file)| file.is_file())
+            .map(|(_, file)| file.clone())
+            .ok_or_else(|| format!("save {matched} is no longer in the save folder"))
+    })
+}
+
 /// The save a room this player creates starts from: the one `picked` names,
 /// which must be one of the player's `listed` saves (a name, never a path:
 /// the game's window names it), none when `picked` is empty, and the
 /// launcher's own `default` when nothing was picked.
-fn start_world(
+fn start_world<'a>(
     picked: Option<&str>,
-    listed: &[String],
+    listed: impl IntoIterator<Item = &'a String>,
     default: Option<&PathBuf>,
-    find: impl Fn(&str) -> Result<PathBuf, String>,
+    find: impl FnOnce(&str) -> Result<PathBuf, String>,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(picked) = picked.map(str::trim) else {
+    let Some(picked) = picked else {
         return Ok(default.cloned());
     };
-    if picked.is_empty() {
+    if picked.trim().is_empty() {
         return Ok(None);
     }
-    if !listed.iter().any(|name| name == picked) {
-        return Err(format!("there is no save {picked} in your save folder"));
+    if picked.contains(['/', '\\', ':', '\0']) || matches!(picked.trim(), "." | "..") {
+        return Err("select a save by name in the game's Load Game page".into());
     }
-    find(picked).map(Some)
+    // Preserve a literal stem first, even a stem ending in .sav. The
+    // stock page can return the extension or trim whitespace for display.
+    let bare = picked
+        .rsplit_once('.')
+        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("sav"))
+        .map(|(stem, _)| stem);
+    let mut matched = None;
+    let mut best = u8::MAX;
+    let mut ambiguous = false;
+    for name in listed {
+        let rank = if name == picked {
+            0
+        } else if name.eq_ignore_ascii_case(picked) {
+            1
+        } else if bare.is_some_and(|stem| name.eq_ignore_ascii_case(stem)) {
+            2
+        } else if name.trim().eq_ignore_ascii_case(picked.trim())
+            || bare.is_some_and(|stem| name.trim().eq_ignore_ascii_case(stem.trim()))
+        {
+            3
+        } else {
+            continue;
+        };
+        if rank < best {
+            matched = Some(name.as_str());
+            best = rank;
+            ambiguous = false;
+        } else if rank == best {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        return Err(format!(
+            "several saves match {picked}. Give the save a unique name and select it again"
+        ));
+    }
+    let name = matched.ok_or_else(|| {
+        format!(
+            "could not find {picked} in the local Steam saves. Save it locally and select it again"
+        )
+    })?;
+    find(name).map(Some)
 }
 
 /// Whether the room's list made of the save `file` would run TPF3-MP's mod
@@ -2563,12 +2627,12 @@ async fn choose_room_mods(
     // leaves the room as it was.
     let start = match start {
         Some((picked, map, year)) => {
-            let listed = shared.view().saves.clone();
             // A save without TPF3-MP is no hindrance here: the room's
             // list always runs it, and every game loads the room's list.
-            let file = start_world(Some(picked), &listed, None, crate::steam::find_save)?
+            let file = picked_world(Some(picked), None)
+                .await?
                 .ok_or("that save is not there")?;
-            Some((picked.trim().to_owned(), file, map.to_owned(), year))
+            Some((file, map.to_owned(), year))
         }
         None => None,
     };
@@ -2598,9 +2662,9 @@ async fn choose_room_mods(
         "the owner picks the room's mods"
     );
     match start {
-        Some((picked, file, map, year)) => {
+        Some((file, map, year)) => {
             // Offered first next time.
-            shared.view().start_save = Some(picked);
+            shared.view().start_save = save_name(&file);
             let save = start_save_named(&file, &map, year);
             forward(
                 session,
@@ -2711,24 +2775,13 @@ fn log_found_again(before: &[crate::picker::Installed], now: &[crate::picker::In
     }
 }
 
-/// Whether `picked` names the save `room` already starts from: then only
-/// what the room shows of it changes, never the room's mods.
-fn names_start_again(room: &tpf3mp_proto::RoomView, picked: &str) -> bool {
-    let picked = picked.trim();
-    !picked.is_empty()
-        && room
-            .start
-            .as_ref()
-            .is_some_and(|start| start.save.name.as_str() == picked)
-}
-
-/// The save the launcher offers first after the owner named `picked` for a
-/// room: that save, next time too; none for a new world, which the room's
-/// owner then sets up (the game's Multiplayer window offers Set up world
-/// instead of Ready while it names none).
-fn offered_start(picked: &str) -> Option<String> {
-    let picked = picked.trim();
-    (!picked.is_empty()).then(|| picked.to_owned())
+/// Compare names after resolving the actual directory entry. Two distinct
+/// saves can differ only in whitespace. Describing the same save again must
+/// never reset the mods the owner picked for it.
+fn names_start_again(room: &tpf3mp_proto::RoomView, resolved: Option<&str>) -> bool {
+    room.start.as_ref().is_some_and(|start| {
+        resolved.is_some_and(|name| !name.is_empty() && start.save.name.as_str() == name)
+    })
 }
 
 async fn choose_start(
@@ -2745,6 +2798,8 @@ async fn choose_start(
     // The save the room already starts from, named again: only what the
     // room shows of it changes (the map and year the owner's game read once
     // the room was made). The room's mods stay as the owner picked them.
+    let file = picked_world(Some(picked), None).await?;
+    let resolved = file.as_deref().and_then(save_name);
     let described = {
         let status = shared.status();
         let room = status.room.as_ref().ok_or("join a room first")?;
@@ -2754,10 +2809,8 @@ async fn choose_start(
         if room.phase != RoomPhase::Lobby {
             return Err("the room's game has begun: it plays the world it has".into());
         }
-        names_start_again(room, picked)
+        names_start_again(room, resolved.as_deref())
     };
-    let listed = shared.view().saves.clone();
-    let file = start_world(Some(picked), &listed, None, crate::steam::find_save)?;
     let declare = if described {
         None
     } else {
@@ -2773,10 +2826,9 @@ async fn choose_start(
         }
         own_start(shared, file.as_deref())
     };
-    let picked = picked.trim();
-    shared.view().start_save = offered_start(picked);
+    shared.view().start_save = resolved;
     info!(
-        none = picked.is_empty(),
+        none = file.is_none(),
         "the owner picks the save the room starts from"
     );
     let start = file.map(|file| {
@@ -4394,12 +4446,20 @@ mod tests {
             start: Some(start("mptest")),
             ais: Vec::new(),
         };
-        assert!(names_start_again(&room, "mptest"));
-        assert!(names_start_again(&room, " mptest "));
-        assert!(!names_start_again(&room, "other"));
-        assert!(!names_start_again(&room, ""));
+        let listed = ["mptest".to_owned()];
+        for input in ["mptest", " mptest ", "MPTEST.SAV"] {
+            let file = start_world(Some(input), &listed, None, |name| {
+                Ok(PathBuf::from(format!("{name}.sav")))
+            })
+            .unwrap();
+            let name = file.as_deref().and_then(save_name);
+            assert!(names_start_again(&room, name.as_deref()));
+        }
+        assert!(!names_start_again(&room, Some(" mptest ")));
+        assert!(!names_start_again(&room, Some("other")));
+        assert!(!names_start_again(&room, None));
         room.start = None;
-        assert!(!names_start_again(&room, "mptest"));
+        assert!(!names_start_again(&room, Some("mptest")));
     }
 
     /// A save without TPF3-MP's mod starts a room all the same when the
@@ -4549,6 +4609,34 @@ mod tests {
     }
 
     #[test]
+    fn room_picks_keep_the_spelling_of_the_save_including_spaces() {
+        let find = |name: &str| Ok(PathBuf::from(format!("saves/{name}.sav")));
+        let listed = [
+            " Güterzug ".to_owned(),
+            "Line 4".to_owned(),
+            "Line 4 ".to_owned(),
+            "North".to_owned(),
+            "North.sav".to_owned(),
+        ];
+        for (picked, expected) in [
+            (" Güterzug ", " Güterzug "),
+            ("Güterzug", " Güterzug "),
+            ("Line 4 ", "Line 4 "),
+            ("LINE 4.SAV", "Line 4"),
+            ("North.sav", "North.sav"),
+            ("North.sav.SaV", "North.sav"),
+        ] {
+            assert_eq!(
+                start_world(Some(picked), &listed, None, find),
+                find(expected).map(Some)
+            );
+        }
+        // Never pick a different save if normalisation is ambiguous.
+        assert!(start_world(Some(" line 4 "), &listed, None, find).is_err());
+        assert!(start_world(Some("../Line 4.sav"), &listed, None, find).is_err());
+    }
+
+    #[test]
     fn a_room_starts_from_a_listed_save_picked_by_name_or_the_launchers_own() {
         let listed = vec!["mptest".to_owned(), "older".to_owned()];
         let default = PathBuf::from("launcher.sav");
@@ -4592,9 +4680,15 @@ mod tests {
         // launcher offers no save: a new world picked after a save must
         // not leave that save offered, or the owner readies a room with no
         // world and its start waits for one the main menu cannot load.
-        assert_eq!(offered_start(" Güterzug "), Some("Güterzug".to_owned()));
-        assert_eq!(offered_start(""), None);
-        assert_eq!(offered_start("  "), None);
+        let listed = ["mptest".to_owned()];
+        let default = PathBuf::from("mptest.sav");
+        for (picked, expected) in [(" mptest ", Some("mptest")), ("", None), ("  ", None)] {
+            let file = start_world(Some(picked), &listed, Some(&default), |name| {
+                Ok(PathBuf::from(format!("{name}.sav")))
+            })
+            .unwrap();
+            assert_eq!(file.as_deref().and_then(save_name).as_deref(), expected);
+        }
     }
 
     #[test]

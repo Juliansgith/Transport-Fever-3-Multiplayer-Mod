@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use tpf3mp_hookcore::pe::PeHeaders;
 use tpf3mp_hookcore::profile::{BuildIdentity, Profile};
 
+#[allow(dead_code)]
+#[path = "../../../profiles/tf3_build40464_steam_windows/persons.rs"]
+mod persons;
+
 const PROFILE: &str = include_str!("../../../profiles/tf3_build40464_steam_windows/hooks.toml");
 const EXE_ENV: &str = "TPF3MP_TF3_BUILD40464_EXE";
 const SHA256: &str = "9fd42e583faa20aab22bc4b3ebb2235604a56f23bff6091f9a27912c340d79c4";
@@ -133,6 +137,42 @@ const TARGETS: &[(&str, u64)] = &[
     ("UI::Bulldozer ctor/owner list", 0x661af5),
     ("UI::Bulldozer set owner list", 0x663e50),
     ("UI::Bulldozer ctor/filter", 0x661d66),
+    (
+        "view: HudIconManager::PreemptiveOctreeTraversal/player",
+        0x946192,
+    ),
+    ("view: StationViewer::vf4/player", 0xc43774),
+    ("view: CSelector pick/player", 0xc472dc),
+    ("view: ViewCreator::vf1/player", 0xc8687c),
+    ("view: CatchmentAreaHelper/player", 0xcb2754),
+    ("view: LayerManagerColorMap/player 1", 0xcb7669),
+    ("view: LayerManagerColorMap/player 2", 0xcb788f),
+    ("view: LayerManagerColorMap/player 3", 0xcb7929),
+    ("view: LayerManager colour lambda/player", 0xcbec65),
+    ("view: LayerManager colour/owner test", 0xcc321c),
+    ("view: react RailroadCrossingComp/player", 0x4a3ac1f),
+    ("view: HudIconManager icon pass/owner", 0x947a7d),
+    ("view: HudIconManager icon pass/paged owner", 0x947aac),
+    ("view: findBestDepot depot owner test", 0x46cde2a),
+    ("view: findBestDepot owner test", 0x46ce3a4),
+    ("view: LineViewer lines of the player/call", 0xbdcf91),
+    ("UI::RendererFactory::Create", 0xc2ad10),
+    ("UI::BuilderRenderer::Clear", 0xb8ea10),
+    ("UI::BuilderRenderer::vf0", 0xb9e520),
+    ("builder_renderer_util::AddToRenderer", 0x838420),
+    ("CreateProposalData", 0xf386e0),
+    ("makeProposalData/CreateProposalData call", 0x447000c),
+    ("UI::CGameUI::~CGameUI", 0x8ff570),
+    ("UI::BuilderRenderer::EndHeightMod", 0xb92f10),
+    ("terrain::ViewTerrain::ApplyBlocks", 0x4caa40),
+    ("UI::CMenuUI::StartGame/CGameUI store", 0x96dbed),
+    ("UI::CGameUI/RendererFactory read", 0x4cc5520),
+    ("UI::CGameUI/mainView read", 0x8ff7fa),
+    ("ProposalViewer/ModelData read", 0x4e08019),
+    ("BuilderRenderer::EndHeightMod/upload flag", 0xb92f8e),
+    ("ProposalViewer/append renderable", 0x4e08240),
+    ("ProposalViewer/remove renderable", 0x4e06d0e),
+    ("CRendererComponent/grow renderable list", 0x70650),
 ];
 
 #[test]
@@ -146,8 +186,8 @@ fn profile_pins_public_steam_build_40464_and_all_target_names() {
     assert_eq!(profile.build.size, Some(SIZE));
     assert_eq!(profile.build.pe_timestamp, Some(PE_TIMESTAMP));
     assert_eq!(profile.image_base, Some(0x0001_4000_0000));
-    assert_eq!(profile.targets.len(), 96);
-    assert_eq!(TARGETS.len(), 96);
+    assert_eq!(profile.targets.len(), 129);
+    assert_eq!(TARGETS.len(), 129);
     for &(name, _) in TARGETS {
         assert!(
             profile.targets.iter().any(|target| target.name == name),
@@ -245,6 +285,121 @@ fn supplied_40464_executable_has_the_exact_identity_and_all_sites() {
             spec.name
         );
     }
+
+    // Only the Lua proposal evaluation is redirected. The inlined
+    // renderer registration must call the game's own vector allocator.
+    for (name, offset, callee) in [
+        (
+            "makeProposalData/CreateProposalData call",
+            0,
+            "CreateProposalData",
+        ),
+        (
+            "ProposalViewer/append renderable",
+            0x4d,
+            "CRendererComponent/grow renderable list",
+        ),
+        (
+            "BuilderRenderer::EndHeightMod/upload flag",
+            0x21,
+            "terrain::ViewTerrain::ApplyBlocks",
+        ),
+        (
+            "UI::CGameUI/RendererFactory read",
+            7,
+            "UI::RendererFactory::Create",
+        ),
+        (
+            "ProposalViewer/ModelData read",
+            0x3a,
+            "builder_renderer_util::AddToRenderer",
+        ),
+    ] {
+        let call = target_rva(name) + offset;
+        let bytes = rva_bytes(&image, &pe, call, 5);
+        assert_eq!(bytes[0], 0xe8);
+        let rel = i32::from_le_bytes(bytes[1..].try_into().unwrap());
+        assert_eq!(
+            (call + 5).checked_add_signed(i64::from(rel)),
+            Some(target_rva(callee)),
+            "{name}"
+        );
+    }
+    for (name, opcode, field) in [
+        (
+            "UI::CMenuUI::StartGame/CGameUI store",
+            &[0x48, 0x89, 0x86][..],
+            0x918,
+        ),
+        (
+            "UI::CGameUI/RendererFactory read",
+            &[0x48, 0x8b, 0x8b],
+            0x7e8,
+        ),
+        ("UI::CGameUI/mainView read", &[0x49, 0x8b, 0x9e], 0xe48),
+        ("ProposalViewer/ModelData read", &[0x48, 0x8b, 0x88], 0x798),
+        (
+            "BuilderRenderer::EndHeightMod/upload flag",
+            &[0x80, 0xbb],
+            0xe8,
+        ),
+        (
+            "ProposalViewer/append renderable",
+            &[0x49, 0x8b, 0x8f],
+            0x788,
+        ),
+        (
+            "ProposalViewer/remove renderable",
+            &[0x49, 0x8b, 0x8f],
+            0x788,
+        ),
+    ] {
+        let bytes = rva_bytes(&image, &pe, target_rva(name), opcode.len() + 4);
+        assert!(bytes.starts_with(opcode), "{name}");
+        assert_eq!(
+            u32::from_le_bytes(bytes[opcode.len()..].try_into().unwrap()),
+            field,
+            "{name}"
+        );
+    }
+
+    let lines = target_rva("view: LineViewer lines of the player/call");
+    let offset = i32::from_le_bytes(rva_bytes(&image, &pe, lines + 1, 4).try_into().unwrap());
+    assert_eq!(
+        (lines + 5).checked_add_signed(i64::from(offset)),
+        Some(0x1049410)
+    );
+    assert_eq!(
+        rva_bytes(&image, &pe, 0x1049410, 12),
+        &[
+            0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x58, 0x89, 0xD1, 0xC1
+        ]
+    );
+
+    // A matched free-list append is insufficient. A stale frame layout used
+    // to silently switch off the trace on this build.
+    use persons::freed_ids as ids;
+    let append = target_rva(ids::SITE);
+    let head = append.checked_add_signed(ids::HEAD_FROM_SITE).unwrap();
+    assert_eq!(head, 0x4fefcb0);
+    assert_eq!(rva_bytes(&image, &pe, head, ids::HEAD.len()), ids::HEAD);
+    assert_eq!(ids::RETURN_FROM_SITE, 8 * 8 + 0xc8);
+    let engine = target_rva("GameSim::Step") + ids::STEP_ENGINE_CALL_AT;
+    assert_eq!(engine, 0x156d3e);
+    assert_eq!(
+        rva_bytes(&image, &pe, engine, ids::STEP_ENGINE_CALL.len()),
+        ids::STEP_ENGINE_CALL
+    );
+    let after_call = engine + ids::STEP_ENGINE_CALL.len() as u64 + 4;
+    let distance = i32::from_le_bytes(
+        rva_bytes(&image, &pe, after_call - 4, 4)
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        after_call.checked_add_signed(i64::from(distance)),
+        Some(target_rva("ecs::Engine::Update"))
+    );
 
     // The paused path calls the function with the two counter increments.
     let site = target_rva("GameSim::Step/paused GameTime advance");

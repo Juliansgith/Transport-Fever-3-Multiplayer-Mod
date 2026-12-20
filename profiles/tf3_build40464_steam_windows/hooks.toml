@@ -777,3 +777,295 @@ signature = "48 8D 05 BB 93 82 05 49 89 07 48 8B 85 58 02 00 00 49 89 47 08 C4 C
 offset = 0
 prologue = "48 8D 05 BB 93 82 05 49 89 07 48 8B 85 58 02 00 00 49 89 47 08 C4 C1 78 11 77 10 C4 C1 78 11 77 1A 4C 89 BB C8 00 00 00 4C 89 BD E0 02 00 00"
 required = false
+
+# GUI-only reads. These sites do not change the player of either world
+# buffer. Values follow the read of GameState+0x20c. The selector leaves
+# EBX live across a RIP-relative lea, which stays at its original address.
+# Checked functions: HudIconManager lambda at 9460a0, StationViewer slot 4
+# at c43640 and the pick from 76a890, CreateSelectorFilter::MyFilter slot 1,
+# CatchmentAreaHelper via cb4e60, CGameUI layer update cb59a0, LayerManager
+# colour lambdas cbec20 and cc2b70, and RailroadCrossingComp at 4a3a360.
+
+# RVA 0x946192
+[[target]]
+name = "view: HudIconManager::PreemptiveOctreeTraversal/player"
+signature = "8B 80 0C 02 00 00 4C 89 BD F8 00 00 00 48 89 BD 00 01 00 00 89 85 08 01 00 00 49 8B 87 20 07 00"
+offset = 6
+prologue = "4C 89 BD F8 00 00 00"
+required = false
+
+# RVA 0xc43774
+[[target]]
+name = "view: StationViewer::vf4/player"
+signature = "8B B8 0C 02 00 00 4D 8B 75 10 4D 8D 66 78 4C 89 AD 58 01 00 00 4D 8D 6E 48 49 83 C6 18 48 8B 9D"
+offset = 6
+prologue = "4D 8B 75 10 4D 8D 66 78"
+required = false
+
+# RVA 0xc472dc
+[[target]]
+name = "view: CSelector pick/player"
+signature = "8B 80 0C 02 00 00 89 85 60 01 00 00 48 89 9D 40 01 00 00 48 8B 5B 10 48 8D 43 78 48 89 85 68 01"
+offset = 6
+prologue = "89 85 60 01 00 00"
+required = false
+
+# RVA 0xc8687c
+[[target]]
+name = "view: ViewCreator::vf1/player"
+signature = "41 8B 9C 24 0C 02 00 00 48 8D 05 04 EA 2F 06 48 89 44 24 30 48 8D 54 24 30 4C 89 F9 E8 D2 C6 3D"
+offset = 15
+prologue = "48 89 44 24 30"
+required = false
+
+# RVA 0xcb2754
+[[target]]
+name = "view: CatchmentAreaHelper/player"
+signature = "8B 80 0C 02 00 00 89 85 F8 00 00 00 41 8B 94 24 9C 00 00 00 85 D2 4C 89 A5 E0 00 00 00 48 89 BD"
+offset = 6
+prologue = "89 85 F8 00 00 00"
+required = false
+
+# RVA 0xcb7669
+[[target]]
+name = "view: LayerManagerColorMap/player 1"
+signature = "8B 80 0C 02 00 00 48 8B 56 60 4C 8B 46 38 C5 F8 10 46 28 4C 8B 0E 48 8B 4E 10 4D 8B 49 58 89 44"
+offset = 6
+prologue = "48 8B 56 60 4C 8B 46 38"
+required = false
+
+# RVA 0xcb788f
+[[target]]
+name = "view: LayerManagerColorMap/player 2"
+signature = "44 8B A0 0C 02 00 00 4C 8B 6E 38 48 8B 5E 30 48 8B 4E 08 4C 8B 76 28 48 8B 7E 60 48 8B 01 FF 50"
+offset = 7
+prologue = "4C 8B 6E 38 48 8B 5E 30"
+required = false
+
+# RVA 0xcb7929
+[[target]]
+name = "view: LayerManagerColorMap/player 3"
+signature = "8B B8 0C 02 00 00 4C 8B 66 38 4C 8B 6E 30 48 8B 4E 08 48 8B 5E 28 4C 8B 76 60 48 8B 01 FF 50 50"
+offset = 6
+prologue = "4C 8B 66 38 4C 8B 6E 30"
+required = false
+
+# RVA 0xcbec65
+[[target]]
+name = "view: LayerManager colour lambda/player"
+signature = "8B 80 0C 02 00 00 4D 8B 06 49 8B 56 10 4D 8B 40 58 89 6C 24 60 44 89 7C 24 58 44 89 64 24 50 44"
+offset = 6
+prologue = "4D 8B 06 49 8B 56 10"
+required = false
+
+# RVA 0xcc321c
+[[target]]
+name = "view: LayerManager colour/owner test"
+signature = "48 85 C0 74 69 8B 00 41 3B 86 0C 02 00 00 75 5E 49 8B 7E 18 45 8B B4 24 B8 00 00 00 48 8D 4F 48"
+offset = 7
+prologue = "41 3B 86 0C 02 00 00"
+required = false
+
+# RVA 0x4a3ac1f
+[[target]]
+name = "view: react RailroadCrossingComp/player"
+signature = "8B 80 0C 02 00 00 89 85 F4 01 00 00 48 8B 85 00 02 00 00 8B 00 89 85 E4 01 00 00 48 8B 06 48 89"
+offset = 6
+prologue = "89 85 F4 01 00 00"
+required = false
+
+# The HUD traversal's lambda at 947450 loads ESI from the captured player
+# at +10. For either PlayerOwned storage path 947ab8 compares [RAX] to ESI.
+# Equality adds the entity at 947540. Both paths reload RSI at the next
+# iteration. Neither splice moves the short jump into the comparison.
+
+# RVA 0x947a7d
+[[target]]
+name = "view: HudIconManager icon pass/owner"
+signature = "48 3D FF FF FF 3F 7F 12 48 C1 E0 02 48 03 41 68 48 85 C0 75 2E E9 B1 FA FF FF 89 C2 05 00 00 00"
+offset = 8
+prologue = "48 C1 E0 02 48 03 41 68"
+required = false
+
+# RVA 0x947aac
+[[target]]
+name = "view: HudIconManager icon pass/paged owner"
+signature = "C1 E2 02 48 03 14 01 48 89 D0 48 85 C0 0F 84 88 FA FF FF 39 30 0F 84 80 FA FF FF E9 9C FA FF FF"
+offset = 7
+prologue = "48 89 D0 48 85 C0"
+required = false
+
+# findBestDepotForLine (registration 42cf21a, closure 44a69a0) and
+# findBestLineAndDepotForVehicle (42cdc4a, 44a6340 via 46ce720) are the
+# only callers of 46cdb30. Both owner checks end in cmp eax,[rcx+20c].
+# EAX dies on both branches. Answer only on the GUI thread outside Step.
+
+# RVA 0x46cde2a
+[[target]]
+name = "view: findBestDepot depot owner test"
+signature = "8B 00 48 8B 8D 88 00 00 00 3B 81 0C 02 00 00 0F 85 CA FE FF FF 83 7D 38 05 0F 83 BB 06 00 00 41"
+offset = 9
+prologue = "3B 81 0C 02 00 00"
+required = false
+
+# RVA 0x46ce3a4
+[[target]]
+name = "view: findBestDepot owner test"
+signature = "8B 00 48 8B 8D 88 00 00 00 3B 81 0C 02 00 00 0F 85 30 FE FF FF C4 C1 7A 10 46 08 C4 C1 7A 58 46"
+offset = 9
+prologue = "3B 81 0C 02 00 00"
+required = false
+
+# The viewers at bd8250 and becdd0 use bdcf50. Only this call queries
+# the per-player index (1049410, RCX system, EDX player, returns a vector
+# at map node +18). The simulation still calls the original directly.
+
+# RVA 0xbdcf91
+[[target]]
+name = "view: LineViewer lines of the player/call"
+signature = "8B 95 B8 00 00 00 E8 7A C4 46 00 48 89 C7 C5 C8 57 F6 C5 F8 11 36 48 89 75 20 48 C7 46 10 00 00"
+offset = 6
+prologue = "E8"
+required = false
+
+# GUI-only preview renderer. The Lua binding at 446f1f0 calls
+# CreateProposalData with the same seven arguments as before. The
+# viewer at 4e06a90 uses the factory, fill, clear and list operations
+# below. The final two list anchors describe inline code, never functions.
+# See investigation/UPDATE_40464_2026-12-20.md for the lifetime checks.
+
+# RVA 0xc2ad10
+[[target]]
+name = "UI::RendererFactory::Create"
+signature = "55 41 56 56 57 53 48 81 EC F0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 68 FE FF FF FF 48 89 CE B9 C8 01 00 00 E8 D2 6F 21 05"
+offset = 0
+prologue = "55 41 56 56 57 53 48 81 EC F0 00 00 00 48 8D AC"
+required = false
+
+# RVA 0xb8ea10
+[[target]]
+name = "UI::BuilderRenderer::Clear"
+signature = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 08 01 00 00 48 8D AC 24 80 00 00 00 C5 F8 29 7D 70 C5 F8 29 75 60 48 C7 45 58 FE FF FF FF 44 89 CB 44 89 C7 41 89 D6 48 89"
+offset = 0
+prologue = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 08"
+required = false
+
+# RVA 0xb9e520
+[[target]]
+name = "UI::BuilderRenderer::vf0"
+signature = "55 41 56 56 57 53 48 81 EC A0 01 00 00 48 8D AC 24 80 00 00 00 48 C7 85 18 01 00 00 FE FF FF FF 89 D7 48 89 CE 48 8D 05 AC 35 33 05 48"
+offset = 0
+prologue = "55 41 56 56 57 53 48 81 EC A0 01 00 00 48 8D AC"
+required = false
+
+# RVA 0x838420
+[[target]]
+name = "builder_renderer_util::AddToRenderer"
+signature = "C5 F8 29 BD 10 03 00 00 C5 F8 29 B5 00 03 00 00 48 C7 85 F0 02 00 00 FE FF FF FF 4C 89 CB 4C 89 C6 49 89 D6 48 8B"
+offset = -91
+prologue = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 28"
+required = false
+
+# RVA 0xf386e0
+[[target]]
+name = "CreateProposalData"
+signature = "55 41 57 41 56 41 54 56 57 53 48 83 EC 60 48 8D 6C 24 60 48 C7 45 F8 FE FF FF FF 4C 89 CF 4C 89 C6 48 89 D3 49 89 CC 4C 8B 7D 60 E8 A0 AF 72 FF 4D 8D B4 24"
+offset = 0
+prologue = "55 41 57 41 56 41 54 56 57 53 48 83 EC 60 48 8D"
+required = false
+
+# RVA 0x447000c
+[[target]]
+name = "makeProposalData/CreateProposalData call"
+signature = "48 8D 8D E0 04 00 00 48 8D 95 20 03 00 00 4C 8D 4D C0 E8 CF 86 AC FC"
+offset = 18
+prologue = "E8 CF 86 AC FC"
+required = false
+
+# RVA 0x8ff570
+[[target]]
+name = "UI::CGameUI::~CGameUI"
+signature = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC D8 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 50 FE FF FF FF 48 8D 05 BE 62 5A 05 48 89 01 48"
+offset = 0
+prologue = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC D8"
+required = false
+
+# RVA 0xb92f10
+[[target]]
+name = "UI::BuilderRenderer::EndHeightMod"
+signature = "C5 78 29 4D 70 C5 78 29 45 60 C5 F8 29 7D 50 C5 F8 29 75 40 48 C7 45 38 FE FF FF FF 48 89 CB 48 8B 81 B0 01 00 00"
+offset = -75
+prologue = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 68"
+required = false
+
+# RVA 0x4caa40
+[[target]]
+name = "terrain::ViewTerrain::ApplyBlocks"
+signature = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC A8 01 00 00 48 8D AC 24 80 00 00 00 C5 F8 29 BD 10 01 00 00 C5 F8 29 B5 00 01 00 00 48 C7 85 F8 00 00 00 FE FF FF FF 44 88 85 F7 00 00 00 48"
+offset = 0
+prologue = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC A8"
+required = false
+
+# RVA 0x96dbed
+[[target]]
+name = "UI::CMenuUI::StartGame/CGameUI store"
+signature = "E8 1A 52 F7 FF 48 8B 85 A8 06 00 00 48 89 86 18 09 00 00 48 8D 35 FD 0B 62"
+offset = 12
+prologue = "48 89 86 18 09 00 00 48 8D 35 FD 0B 62"
+required = false
+
+# RVA 0x4cc5520
+[[target]]
+name = "UI::CGameUI/RendererFactory read"
+signature = "48 8B 8B E8 07 00 00 E8 E4 57 F6 FB 48 8B 4E 20 48 89 46 20 48 85 C9 74 0A 48 8B 01"
+offset = 0
+prologue = "48 8B 8B E8 07 00 00 E8 E4 57 F6 FB 48 8B 4E 20"
+required = false
+
+# RVA 0x8ff7fa
+[[target]]
+name = "UI::CGameUI/mainView read"
+signature = "4C 8B 75 48 49 8B 9E 48 0E 00 00 4D 8B 86 30 10 00 00 48 8B 8B 88 07 00 00 48 8B 93 90 07 00 00 E8"
+offset = 4
+prologue = "49 8B 9E 48 0E 00 00 4D 8B 86 30 10 00 00 48 8B"
+required = false
+
+# RVA 0x4e08019
+[[target]]
+name = "ProposalViewer/ModelData read"
+signature = "48 8B 88 98 07 00 00 48 89 74 24 30 48 89 7C 24 28 48 89 5C 24 20 C6 44 24 48 01 C6 44 24 40 01 C6 44 24 38 00 48 8D 95"
+offset = 0
+prologue = "48 8B 88 98 07 00 00 48 89 74 24 30 48 89 7C 24"
+required = false
+
+# RVA 0xb92f8e
+[[target]]
+name = "BuilderRenderer::EndHeightMod/upload flag"
+signature = "80 BB E8 00 00 00 01 75 1D 48 8B 4B 48 44 0F B6 83 EB 00 00 00 BA 28 1B 00 00 48 03 93 B0 01 00 00 E8 8C 7A 93 FF 80 BB"
+offset = 0
+prologue = "80 BB E8 00 00 00 01 75 1D 48 8B 4B 48 44 0F B6"
+required = false
+
+# RVA 0x4e08240
+[[target]]
+name = "ProposalViewer/append renderable"
+signature = "49 8B 8F 88 07 00 00 49 8B 97 90 07 00 00 49 89 F0 E8 EA C7 03 01 49 8B 97 90 07 00 00 48 39 D0 0F 85 3E 01 00 00 49 3B 87 98 07 00 00 74 0D 48 89 32 49 83 87 90 07 00 00 08 EB 16 49 81 C7 88 07 00 00 4C 8D 85 A0 0B 00 00 4C 89 F9 E8 BE 83 26 FB"
+offset = 0
+prologue = "49 8B 8F 88 07 00 00 49 8B 97 90 07 00 00 49 89"
+required = false
+
+# RVA 0x4e06d0e
+[[target]]
+name = "ProposalViewer/remove renderable"
+signature = "49 8B 8F 88 07 00 00 49 8B 97 90 07 00 00 49 89 F8 E8 1C DD 03 01 4D 8B 87 90 07 00 00 4C 39 C0 0F 84 4B 16 00 00 48 89 C2 48 83 C2 08 49 29 D0 48 89 C1 E8 2A 2E 04 01 49 83 87 90 07 00 00 F8"
+offset = 0
+prologue = "49 8B 8F 88 07 00 00 49 8B 97 90 07 00 00 49 89"
+required = false
+
+# RVA 0x70650
+[[target]]
+name = "CRendererComponent/grow renderable list"
+signature = "4D 29 E9 49 01 C5 4D 39 E5 4D 0F 46 EC 4C 39 C8 4C 0F 47 E9 4C 89 E8 48 C1 E8 3D 0F 85 F9 00 00 00 4D 89 C7 49 89"
+offset = -65
+prologue = "41 57 41 56 41 55 41 54 56 57 53 48 83 EC 30 48"
+required = false

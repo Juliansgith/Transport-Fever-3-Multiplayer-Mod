@@ -57,6 +57,12 @@ fn menu() -> Lua {
     lua.globals().set("ROOMMODS_SOURCE", ROOM_MODS).unwrap();
     lua.globals()
         .set(
+            "SAVEFILES_SOURCE",
+            include_str!("../../../../mod/tpf3mp_1/content/scripts/tpf3mp/savefiles.lua"),
+        )
+        .unwrap();
+    lua.globals()
+        .set(
             "BANNERS_SOURCE",
             include_str!("../../../../mod/tpf3mp_1/content/scripts/tpf3mp/banners.lua"),
         )
@@ -279,6 +285,45 @@ fn a_game_without_its_launcher_says_so_and_offers_nothing() {
     assert!(!enabled(&lua, "Connect to the TPF3-MP server"));
 }
 
+#[test]
+fn the_room_picker_hides_only_internal_copies_and_restores_the_stock_page() {
+    let lua = menu();
+    show(&lua, Some(&online()));
+    open(&lua, None);
+    call(&lua, "click_card", "Host a room");
+    lua.load("originalGroup = savegame_react_util.groupSaves")
+        .exec()
+        .unwrap();
+    call(&lua, "click_card", "Click to choose the save and mods");
+    lua.load(
+        r#"
+        assert(PAGE == "LoadGame")
+        local saves = {
+            {saveName = " Fleet 160 "},
+            {saveName = "tpf3mp_room_21676"},
+            {saveName = "tpf3mp_45308_99"},
+            {saveName = "tpf3mp_room_4294967296"},
+            {saveName = "tpf3mp_001_2"},
+            {saveName = "tpf3mp_1_18446744073709551616"},
+            {saveName = "tpf3mp_room_8 copy"}
+        }
+        local function group()
+            return savegame_react_util.groupSaves(saves, "", "!", "Date", false)
+        end
+        local visible, filter, marker, sort, ascending = group()
+        assert(#visible == 5 and visible[1] == saves[1] and visible[2] == saves[4])
+        assert(visible[5] == saves[7] and #saves == 7)
+        assert(marker == "!" and filter == "" and sort == "Date" and ascending == false)
+        assert(#savegame_react_util.groupSaves(saves, "", "?") == 7)
+        unmount()
+        assert(LOBBY.endPick())
+        assert(originalGroup == savegame_react_util.groupSaves and #group() == 7)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
 /// A second pick from the Host page that ends without a save (the player
 /// goes back) keeps the save and mods picked before.
 #[test]
@@ -345,20 +390,23 @@ fn a_load_game_page_this_mod_does_not_know_is_left_alone_and_said() {
 /// made.
 #[test]
 fn hosting_picks_the_save_and_its_mods_on_the_games_load_game_page() {
-    let lua = menu();
-    show(&lua, Some(&online()));
-    open(&lua, None);
-    call(&lua, "click_card", "Host a room");
-    call(&lua, "type_into", ("Ann's room", "Weekend"));
-    call(&lua, "click_card", "Click to choose the save and mods");
-    // The game drops the main page, and the window with it, while its Load
-    // Game page shows; the window is made anew when the main page is back.
-    lua.load(
-        r#"
+    for suffix in ["", ".SaV"] {
+        let lua = menu();
+        let picked = format!("tpf3mp_room_4294967296{suffix}");
+        lua.globals().set("PICKED_NAME", picked.as_str()).unwrap();
+        show(&lua, Some(&online()));
+        open(&lua, None);
+        call(&lua, "click_card", "Host a room");
+        call(&lua, "type_into", ("Ann's room", "Weekend"));
+        call(&lua, "click_card", "Click to choose the save and mods");
+        // The game drops the main page, and the window with it, while its Load
+        // Game page shows; the window is made anew when the main page is back.
+        lua.load(
+            r#"
         assert(PAGE == "LoadGame")
         unmount()
         INSTALLED = { tpf3mp_1 = { name = "TPF3-MP", source = "StagingArea" } }
-        app.loadGame({ saveGameName = "tpf3mp_room_4294967296" }, false, {
+        app.loadGame({ saveGameName = PICKED_NAME }, false, {
             mods = { { name = "tpf3mp_1" } },
             modParams = {},
             configDict = {},
@@ -366,54 +414,52 @@ fn hosting_picks_the_save_and_its_mods_on_the_games_load_game_page() {
         })
         assert(LOBBY.endPick() == true)
     "#,
-    )
-    .exec()
-    .unwrap();
-    call(&lua, "render", ());
-    call(&lua, "tick", ());
-    // Back on the Host page as it was, with the save picked.
-    let shown = texts(&lua);
-    assert!(
-        shown.contains("tpf3mp_room_4294967296") && shown.contains("Create room"),
-        "{shown}"
-    );
-    click(&lua, "Create room");
-    let actions: [LobbyAction; 1] = sent(&lua).try_into().unwrap();
-    let [
-        LobbyAction::Create {
-            start_save, room, ..
-        },
-    ] = actions
-    else {
-        panic!("not a create")
-    };
-    assert_eq!(room.as_str(), "Weekend", "the name typed before the pick");
-    assert_eq!(
-        start_save.as_ref().map(Text::as_str),
-        Some("tpf3mp_room_4294967296")
-    );
-    // Made: the mods the page held are the room's.
-    show(
-        &lua,
-        Some(&starting_from(
-            true,
-            Some(start("tpf3mp_room_4294967296", "", 0, true)),
-            None,
-        )),
-    );
-    call(&lua, "tick", ());
-    let actions = sent(&lua);
-    assert!(
-        matches!(&actions[..], [LobbyAction::ChooseRoomMods { save: None, mods, .. }] if mods.len() == 1),
-        "{actions:?}"
-    );
-    call(&lua, "tick", ());
-    assert!(
-        !sent(&lua)
-            .iter()
-            .any(|a| matches!(a, LobbyAction::ChooseRoomMods { .. })),
-        "once"
-    );
+        )
+        .exec()
+        .unwrap();
+        call(&lua, "render", ());
+        call(&lua, "tick", ());
+        // Back on the Host page as it was, with the save picked.
+        let shown = texts(&lua);
+        assert!(
+            shown.contains("tpf3mp_room_4294967296") && shown.contains("Create room"),
+            "{shown}"
+        );
+        click(&lua, "Create room");
+        let actions: [LobbyAction; 1] = sent(&lua).try_into().unwrap();
+        let [
+            LobbyAction::Create {
+                start_save, room, ..
+            },
+        ] = actions
+        else {
+            panic!("not a create")
+        };
+        assert_eq!(room.as_str(), "Weekend", "the name typed before the pick");
+        assert_eq!(start_save.as_ref().map(Text::as_str), Some(picked.as_str()));
+        // Made: the mods the page held are the room's.
+        show(
+            &lua,
+            Some(&starting_from(
+                true,
+                Some(start("tpf3mp_room_4294967296", "", 0, true)),
+                None,
+            )),
+        );
+        call(&lua, "tick", ());
+        let actions = sent(&lua);
+        assert!(
+            matches!(&actions[..], [LobbyAction::ChooseRoomMods { save: None, mods, .. }] if mods.len() == 1),
+            "{actions:?}"
+        );
+        call(&lua, "tick", ());
+        assert!(
+            !sent(&lua)
+                .iter()
+                .any(|a| matches!(a, LobbyAction::ChooseRoomMods { .. })),
+            "once"
+        );
+    }
 }
 
 #[test]
@@ -823,7 +869,12 @@ fn a_save_loaded_straight_from_the_pages_list_keeps_its_own_mods() {
     call(&lua, "click_card", "Click to change the save and mods");
     lua.load(
         r#"
-        app.loadGame({ saveGameName = "newest.sav" }, false, nil)
+        local choice = ug_require("tpf3mp_1::/gui/menu/roommods.lua").choice
+        -- Only the launcher has the directory entries. A literal .sav may
+        -- be part of a name even if a shorter save exists alongside it.
+        assert(choice({ saveGameName = "newest.sav" }).save == "newest.sav")
+        assert(choice({ saveGameName = " full name.sav.SAV" }).save == " full name.sav.SAV")
+        app.loadGame({ saveGameName = "newest.SaV" }, false, nil)
         assert(LOBBY.endPick() == true)
     "#,
     )
@@ -833,7 +884,7 @@ fn a_save_loaded_straight_from_the_pages_list_keeps_its_own_mods() {
     assert_eq!(
         sent(&lua),
         [LobbyAction::ChooseStart {
-            save: Text::new("newest").unwrap(),
+            save: Text::new("newest.SaV").unwrap(),
             map: Text::new("").unwrap(),
             year: 0,
         }]

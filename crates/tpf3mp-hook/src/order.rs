@@ -1409,33 +1409,26 @@ pub mod road {
     /// (72 bytes each); the slot's edges `[slot]..[slot+8]` (32 bytes each);
     /// the entries at `edge+8`.
     fn entries_of(probe: &mut Probe, data: u64, edge_id: u64) -> Result<u64, &'static str> {
-        let (entity, index): (i32, i32) = (
-            probe.read(edge_id).ok_or("the edge id is unreadable")?,
-            edge_id
-                .checked_add(4)
-                .and_then(|at| probe.read(at))
-                .ok_or("the edge id is unreadable")?,
-        );
+        // Guard adjacent fields together. Read exactly the two ID words
+        // and each vector's bounds, without relying on pointer alignment
+        // or reading the capacity or a neighbouring field.
+        let [entity, index]: [i32; 2] = probe.read(edge_id).ok_or("the edge id is unreadable")?;
         let entity = u64::try_from(entity).map_err(|_| "a negative edge entity")?;
         let index = u64::try_from(index).map_err(|_| "a negative edge index")?;
-        let slots_of: u64 = probe.read(data).ok_or("the slot index is unreadable")?;
-        let slots_end: u64 = data
-            .checked_add(8)
-            .and_then(|at| probe.read(at))
-            .ok_or("the slot index is unreadable")?;
+        let [slots_of, slots_end]: [u64; 2] =
+            probe.read(data).ok_or("the slot index is unreadable")?;
         if slots_end < slots_of || entity >= (slots_end - slots_of) / 4 {
             return Err("the edge's entity has no slot");
+        }
+        if !(slots_end - slots_of).is_multiple_of(4) {
+            return Err("the slot index has a partial entry");
         }
         let slot: i32 = probe
             .read(slots_of + entity * 4)
             .ok_or("the slot index is unreadable")?;
         let slot = u64::try_from(slot).map_err(|_| "the edge's entity has no slot")?;
-        let slots: u64 = data
+        let [slots, slots_last]: [u64; 2] = data
             .checked_add(0x18)
-            .and_then(|at| probe.read(at))
-            .ok_or("the slots are unreadable")?;
-        let slots_last: u64 = data
-            .checked_add(0x20)
             .and_then(|at| probe.read(at))
             .ok_or("the slots are unreadable")?;
         if slots_last < slots
@@ -1445,10 +1438,8 @@ pub mod road {
             return Err("the slots are not whole slots");
         }
         let at = slots + slot * SLOT_LEN;
-        let edges: u64 = probe.read(at).ok_or("the slot's edges are unreadable")?;
-        let edges_end: u64 = probe
-            .read(at + 8)
-            .ok_or("the slot's edges are unreadable")?;
+        let [edges, edges_end]: [u64; 2] =
+            probe.read(at).ok_or("the slot's edges are unreadable")?;
         if edges_end < edges
             || !(edges_end - edges).is_multiple_of(EDGE_DATA_LEN)
             || index >= (edges_end - edges) / EDGE_DATA_LEN
@@ -1466,11 +1457,7 @@ pub mod road {
         edge_id: u64,
     ) -> Result<Sorted, &'static str> {
         let vector = entries_of(probe, data, edge_id)?;
-        let begin: u64 = probe.read(vector).ok_or("the entries are unreadable")?;
-        let end: u64 = vector
-            .checked_add(8)
-            .and_then(|at| probe.read(at))
-            .ok_or("the entries are unreadable")?;
+        let [begin, end]: [u64; 2] = probe.read(vector).ok_or("the entries are unreadable")?;
         if end < begin || !(end - begin).is_multiple_of(ENTRY_LEN) {
             return Err("the entries are not whole entries");
         }
@@ -1521,19 +1508,15 @@ pub mod road {
 
     /// An edge id's meaningful bytes: entity, index, direction.
     fn edge_key(probe: &mut Probe, edge_id: u64) -> Option<crate::roadtrace::EdgeKey> {
-        Some((
-            probe.read(edge_id)?,
-            probe.read(edge_id.checked_add(4)?)?,
-            probe.read(edge_id.checked_add(8)?)?,
-        ))
+        let [entity, index]: [i32; 2] = probe.read(edge_id)?;
+        Some((entity, index, probe.read(edge_id.checked_add(8)?)?))
     }
 
     /// The entries of the edge `edge_id` names, as the road entry trace
     /// lists them: entity, component, back, front.
     fn listed(probe: &mut Probe, data: u64, edge_id: u64) -> Option<Vec<crate::roadtrace::Listed>> {
         let vector = entries_of(probe, data, edge_id).ok()?;
-        let begin: u64 = probe.read(vector)?;
-        let end: u64 = probe.read(vector.checked_add(8)?)?;
+        let [begin, end]: [u64; 2] = probe.read(vector)?;
         if end < begin
             || !(end - begin).is_multiple_of(ENTRY_LEN)
             || end - begin > MAX_ENTRIES * ENTRY_LEN
@@ -1543,11 +1526,12 @@ pub mod road {
         (0..(end - begin) / ENTRY_LEN)
             .map(|i| {
                 let at = begin + i * ENTRY_LEN;
+                let [entity, component, back, front]: [u32; 4] = probe.read(at)?;
                 Some((
-                    probe.read::<i32>(at)?,
-                    probe.read::<i32>(at + 4)?,
-                    probe.read::<f32>(at + 8)?,
-                    probe.read::<f32>(at + 12)?,
+                    entity as i32,
+                    component as i32,
+                    f32::from_bits(back),
+                    f32::from_bits(front),
                 ))
             })
             .collect()
@@ -1840,11 +1824,7 @@ pub mod road {
             u64::try_from(from).map_err(|_| "a negative path range")?,
             u64::try_from(to).map_err(|_| "a negative path range")?,
         );
-        let begin: u64 = probe.read(path).ok_or("the path is unreadable")?;
-        let end: u64 = path
-            .checked_add(8)
-            .and_then(|at| probe.read(at))
-            .ok_or("the path is unreadable")?;
+        let [begin, end]: [u64; 2] = probe.read(path).ok_or("the path is unreadable")?;
         if end < begin || !(end - begin).is_multiple_of(EDGE_ID_LEN) {
             return Err("the path is not whole edge ids");
         }
@@ -3253,6 +3233,15 @@ mod splice_tests {
                 })
                 .collect::<Vec<_>>()
         };
+        // A torn final slot index is invalid even if the entry we would
+        // access is fully readable. Refuse before reordering any entries.
+        put(&mut memory, DATA + 8, base + INDEX as u64 + 11);
+        assert_eq!(
+            road::sort_edge(&mut Probe::new(), base + DATA as u64, base + EDGE_ID as u64),
+            Err("the slot index has a partial entry")
+        );
+        assert_eq!(entities(&memory), vec![(40, 0), (12, 1), (33, 2)]);
+        put(&mut memory, DATA + 8, base + INDEX as u64 + 12);
         let sorted = road::sort_edge(&mut Probe::new(), base + DATA as u64, base + EDGE_ID as u64);
         assert_eq!(sorted, Ok(Sorted::Reordered));
         assert_eq!(entities(&memory), vec![(12, 1), (33, 2), (40, 0)]);
