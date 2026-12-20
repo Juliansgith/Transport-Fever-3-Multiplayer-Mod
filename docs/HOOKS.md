@@ -4071,6 +4071,21 @@ verdict ... ms), ...`.
 
 ### Build previews
 
+On Steam 40464 the 3D drawing hooks have no verified targets. The
+optional Lua `canDraw()` query tells the GUI whether those hooks are
+installed. An older hook with no query still uses the original drawing
+path. A temporarily busy renderer retains its normal retries.
+
+With no native renderer, the receiving GUI draws non-blocking terrain
+overlays through `api.gui.mission.setZone` and `setZoneCircle`. The bounds
+are 24 straight strips per road or track and one circle per construction
+or stop. Each member has separate keys. A replacement, cancellation or
+room exit removes the old keys. The GUI skips building a local proposal,
+scanning the street network and evaluating collisions for these outlines.
+They have no effect on the ordered action or on its validation.
+
+The following describes the 3D path on builds with a verified renderer.
+
 What a player's build tool shows before the click, the road, track,
 station or building it would build, the other members see in their own
 games while it shows. Advisory: a preview is never applied, ordered,

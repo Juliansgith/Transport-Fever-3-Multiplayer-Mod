@@ -496,6 +496,21 @@ function Link:previews()
 	return changes
 end
 
+-- Optional build capability. Older hooks have no query, so keep trying
+-- their renderer. Its installation is fixed for the lifetime of a link.
+function Link:canDrawPreview()
+	if self.hasRenderer == nil then
+		local check = self.native.canDraw
+		if type(check) == "function" then
+			local ok, installed = pcall(check)
+			self.hasRenderer = ok and installed == true
+		else
+			self.hasRenderer = true
+		end
+	end
+	return self.hasRenderer
+end
+
 -- In the GUI: draws member `from`'s preview, the proposal `proposal` with
 -- `context`, in the hook's renderer for them (docs/HOOKS.md, "Build
 -- previews"): the hook draws what the game evaluates for it with `evaluate`

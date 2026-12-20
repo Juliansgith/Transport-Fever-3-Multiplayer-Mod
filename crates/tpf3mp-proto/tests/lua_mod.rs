@@ -4664,6 +4664,70 @@ fn a_dry_run_makes_a_builds_proposal_and_sends_nothing() {
 }
 
 #[test]
+fn without_a_native_renderer_the_map_shows_passive_build_outlines_and_clears_them() {
+    let lua = gui();
+    lua.load(FAKE_HOOK).exec().unwrap();
+    lua.load(FAKE_CMD).exec().unwrap();
+    lua.load(
+        r#"
+        HOOK.room = true
+        tpf3mp_native.canDraw = function() return false end
+        local nativeCalls, zones = 0, {}
+        package.loaded["tpf3mp.apply"] = { proposalOf = function()
+            nativeCalls = nativeCalls + 1
+            error("a map outline must not evaluate the build")
+        end }
+        api.gui.mission = {
+            setZone = function(key, poly, draw, color, block, animate)
+                assert(draw and not block and not animate and #poly == 4 and color.w > 0)
+                assert(not zones[key])
+                zones[key] = poly
+            end,
+            setZoneCircle = function(key, p, radius, draw, color, block, animate)
+                assert(draw and not block and not animate and radius > 0 and not zones[key])
+                zones[key] = p
+            end,
+            removeZone = function(key) zones[key] = nil end,
+        }
+        local m = mount(loadPlugin())
+        m.step() m.render()
+        local a, b = string.rep('ab', 32), string.rep('cd', 32)
+        local now = 0
+        require("tpf3mp.previews").clock = function() return now end
+        local function change(who, action)
+            now = now + 3
+            HOOK.incoming = { { from=who, action=action } }
+            m.step() m.render()
+        end
+        local poly = { vertices = { {pos={x=10,y=0,z=3}}, {pos={x=200,y=0,z=4}} },
+                       links = { {from=0, to=1, position0={x=12,y=0,z=3}} } }
+        change(a, {BuildRoad={polyline=poly}})
+        local first, strip = next(zones)
+        assert(strip and strip[1].x==12 and strip[1].y~=0, "missing road outline")
+        change(b, {PlaceStop={at={x=24,y=3,z=1}}})
+        local count=0 for _ in pairs(zones) do count=count+1 end
+        assert(count==2 and zones[first])
+        change(a, nil)
+        assert(not zones[first] and next(zones))
+        change(b, nil)
+        assert(not next(zones))
+        change(a, {BuildConstruction={transform={origin={x=31,y=2,z=0}}}})
+        local _, point=next(zones)
+        assert(point and point.x==31)
+        change(a, nil)
+        for i=2,60 do poly.links[i]=poly.links[1] end
+        change(b, {BuildTrack={polyline=poly}})
+        count=0 for _ in pairs(zones) do count=count+1 end
+        assert(count>0 and count<=24)
+        change(b, nil)
+        assert(not next(zones) and nativeCalls==0 and #HOOK.commands==0 and not HOOK.armed)
+    "#,
+    )
+    .exec()
+    .unwrap_or_else(|error| panic!("{error}\n{}", log(&lua)));
+}
+
+#[test]
 fn the_plugin_has_the_hook_draw_each_other_members_preview_and_mounts_nothing() {
     let lua = gui();
     lua.load(FAKE_HOOK).exec().unwrap();
@@ -7900,6 +7964,13 @@ fn the_game_script_rebuilds_a_street_through_a_new_junction() {
          | -3:-4>9 ::/street/country.street_template country lanes ::/style/country.street_style",
         "the old junction's node and edges removed, the street rebuilt in its own kind"
     );
+    // 40464. Without street cleanup, moving this junction can make
+    // the engine demolish and replace neighbouring town buildings.
+    lua.load(
+        "assert(SENT[1].context.cleanupStreetGraph == true and SENT[1].context.gatherBuildings)",
+    )
+    .exec()
+    .unwrap();
     // A stop on an edge it removes: built nowhere.
     lua.load(format!(
         "SENT = {{}} EDGES[102].objects = {{ {{ 555, 1 }} }} HOOK.batch = {{ {JUNCTION} }} UPDATE({{}}, STATE, 0.2)"
@@ -15699,6 +15770,7 @@ fn a_road_modifier_is_built_with_its_lanes_decorations_lock_and_owner() {
             end
         end
         assert(SENT[1].context.gatherBuildings == true)
+        assert(not SENT[1].context.cleanupStreetGraph, "do not simplify streets during a tram retrofit")
     "#,
     )
     .exec()

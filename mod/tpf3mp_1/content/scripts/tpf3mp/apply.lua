@@ -2071,6 +2071,14 @@ local function buildNetwork(network, templateName, style, polyline, crossingType
 	local context = api.type.Context.new()
 	context.player = company()
 	context.gatherBuildings = true
+	-- When a new junction replaces an existing street node, the street
+	-- tool simplifies the graph before the game checks neighbouring
+	-- buildings. Skipping this step rebuilt six houses in Widnes (40464).
+	-- Leave in-place lane upgrades and tracks alone.
+	if network == "Street" and #(polyline.removed_nodes or {}) > 0
+		and #proposal.streetProposal.nodesToAdd > 0 then
+		context.cleanupStreetGraph = true
+	end
 	-- The crossings at the build's vertices on both networks before it, by
 	-- their nodes: one the build extends keeps its type (preferred).
 	local before, readBefore
