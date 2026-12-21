@@ -11,6 +11,7 @@ pub mod brain;
 pub mod chain;
 pub mod costs;
 pub mod econ;
+mod haul;
 pub mod money;
 pub mod place;
 pub mod profile;

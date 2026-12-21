@@ -104,6 +104,9 @@ pub enum AiQuestion {
     /// seat's company would build it, and what it would cost: the game's
     /// own verdict, nothing built ([`AiVerdict`]).
     Verdict(Payload),
+    /// A directional road path for a passenger bus. A truck path need
+    /// not be legal for buses, and one-way streets can break the return.
+    BusRoute { from: Pos, to: Pos },
 }
 
 /// What the game answers.

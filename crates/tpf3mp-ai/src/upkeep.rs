@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use tpf3mp_bridge::ai::{AiCompany, AiDepot, AiLine, AiModel, AiQuestion};
+use tpf3mp_bridge::ai::{AiCompany, AiDepot, AiLine, AiModel, AiQuestion, AiVehicle};
 use tpf3mp_proto::{
     BoundedVec, Text,
     action::{
@@ -220,6 +220,18 @@ impl Brain {
                 .filter(|v| v.line == Some(line.id))
                 .collect::<Vec<_>>()
         };
+        // A queue can persist across many looks, especially on Hard. Do
+        // not count it again until the newest vehicle has had a full round
+        // to serve it. Respect the opening fleet's scheduled departures.
+        let can_expand = |line: &AiLine, vehicles: &[&AiVehicle]| {
+            !vehicles.is_empty()
+                && line.problems == 0
+                && line.income.is_none_or(|_| line.profit > 0)
+                && !self.owed.iter().any(|o| o.line == line.id)
+                && vehicles
+                    .iter()
+                    .all(|v| f64::from(v.age) * crate::econ::YEAR / 12.0 >= f64::from(line.round))
+        };
         // The most worn of its road vehicles past its life.
         let worn = lines
             .iter()
@@ -235,7 +247,11 @@ impl Brain {
         }
         // Running full, with more waiting.
         let full = lines.iter().find(|l| {
-            self.full(l) && !tuned(l) && on(l).len() < usize::from(self.profile.buses_most)
+            if !self.full(l) || tuned(l) {
+                return false;
+            }
+            let fleet = on(l);
+            fleet.len() < usize::from(self.profile.buses_most) && can_expand(l, &fleet)
         });
         if let Some(line) = full {
             return Some(Task::Add {
@@ -290,7 +306,11 @@ impl Brain {
             let Some(first) = trains.first() else {
                 continue;
             };
-            if trains.len() > loops || !self.full(line) || tuned(line) {
+            // Waiting stock before the inaugural delivery is not evidence
+            // that a second train can pay. Let every existing train make a
+            // round and check the line's observed net, including upkeep.
+            if trains.len() > loops || !self.full(line) || tuned(line) || !can_expand(line, &trains)
+            {
                 continue;
             }
             let Some(cargo) = self.cargo_of(line) else {
@@ -381,6 +401,15 @@ impl Brain {
                 || vehicles.iter().any(|v| v.worn < SETTLED)
                 || self.chain_young(company, line)
                 || !Brain::seasoned(company, line, super::ROUNDS_JUDGED)
+            {
+                continue;
+            }
+            // A whole journal year can fall between deliveries on a
+            // long line. Do not dismantle a working train mid-round.
+            if f64::from(line.round) > crate::econ::YEAR
+                && line.income == Some(0)
+                && line.problems == 0
+                && line.load > 0
             {
                 continue;
             }
@@ -843,7 +872,15 @@ impl Brain {
         let platform = modules * rail::MODULE * 10.0;
         let room = (platform - f64::from(engine.length)).max(0.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let wagons = ((room / f64::from(wagon.length.max(1))).floor() as usize).clamp(1, most);
+        let fit = (room / f64::from(wagon.length.max(1))).floor() as usize;
+        let affordable =
+            usize::try_from((money - engine.price).max(0) / wagon.price.max(1)).unwrap_or(0);
+        let wagons = fit.min(affordable).min(most);
+        if wagons == 0 {
+            self.say("no room or money for another working train".into());
+            self.rest(now);
+            return None;
+        }
         let color = tint(&self.seat);
         let part = |m: &AiModel| ConsistPart {
             model: m.model.clone(),

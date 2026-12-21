@@ -965,13 +965,13 @@ function ai.industries(registry, seat, roster)
 	return { Industries = out }
 end
 
--- Whether a truck can drive between the street networks by two places:
+-- Whether a truck or bus can drive between the streets by two places:
 -- the game's pathfinder from the street nodes within 200 m of one to those
 -- of the other. Street nodes only: about half of the network nodes by an
 -- industry are its own (2026-10-30, 30 of 58 by a farm), from which no
 -- truck path starts.
 ai.ROUTE_REACH = 200
-function ai.route(from, to)
+function ai.route(from, to, mode)
 	local octree, Vec2f = api.engine.util.octree, api.type.Vec2f
 	local streets = api.engine.system.streetSystem
 	local function near(p)
@@ -987,7 +987,7 @@ function ai.route(from, to)
 	local a, b = near(from), near(to)
 	local edges, length = 0, 0
 	if #a > 0 and #b > 0 then
-		local path = api.engine.util.pathfinding.findPathNodeToNode(a, b, { api.type.enum.TransportMode.TRUCK })
+		local path = api.engine.util.pathfinding.findPathNodeToNode(a, b, { mode })
 		edges = #(path or {})
 		-- Its length: each item names an edge of a transport network
 		-- ({ EdgeId, forward }), whose geometry says how long it is.
@@ -1071,7 +1071,8 @@ function ai.answer(ask, roster, registry)
 	if type(q) == "table" and q.Streets then return ai.streets(q.Streets.at, q.Streets.radius) end
 	if type(q) == "table" and q.Models then return ai.models(q.Models.mode, q.Models.cargo) end
 	if q == "Industries" then return ai.industries(registry, ask.seat, roster) end
-	if type(q) == "table" and q.Route then return ai.route(q.Route.from, q.Route.to) end
+	if type(q) == "table" and q.Route then return ai.route(q.Route.from, q.Route.to, api.type.enum.TransportMode.TRUCK) end
+	if type(q) == "table" and q.BusRoute then return ai.route(q.BusRoute.from, q.BusRoute.to, api.type.enum.TransportMode.BUS) end
 	if type(q) == "table" and q.Land then return ai.land(q.Land.at, q.Land.cells, q.Land.step) end
 	if type(q) == "table" and q.Verdict then return ai.verdict(ask.seat, q.Verdict, roster) end
 	error("a question of no kind", 0)

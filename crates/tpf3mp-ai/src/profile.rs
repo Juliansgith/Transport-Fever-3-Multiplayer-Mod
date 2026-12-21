@@ -4,7 +4,38 @@
 
 use std::time::Duration;
 
-use tpf3mp_proto::AiDifficulty;
+use tpf3mp_proto::{AiDifficulty, PlayerId};
+
+/// A seat keeps its business preferences when another player takes over
+/// driving the room. Difficulty independently limits pace and ambition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    Freight,
+    Passenger,
+    Expansion,
+    Prudent,
+}
+
+impl Strategy {
+    pub fn of(seat: &PlayerId) -> Self {
+        match seat.as_bytes()[31] % 4 {
+            0 => Self::Freight,
+            1 => Self::Passenger,
+            2 => Self::Expansion,
+            _ => Self::Prudent,
+        }
+    }
+
+    /// Keep exploring alternatives. A specialist favours its market on
+    /// two of three surveys, but switches if its settled lines lose money.
+    pub fn survey_cargo(self, turn: u32) -> bool {
+        match self {
+            Self::Freight => turn % 3 != 2,
+            Self::Passenger => turn % 3 == 2,
+            Self::Prudent | Self::Expansion => turn % 2 == 1,
+        }
+    }
+}
 
 /// What a difficulty decides with.
 #[derive(Debug, Clone, Copy, PartialEq)]

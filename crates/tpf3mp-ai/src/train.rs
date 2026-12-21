@@ -30,7 +30,7 @@ use super::{Brain, CONFIRM_TRIES, GIVE_UP_FOR, Out, SETTLE, Stage, cargo_name, r
 use crate::{
     chain::{Leg, Taker},
     costs::{self, Prices},
-    econ, place,
+    econ, haul, money, place,
     place::P,
     rail::{self, Land, Node, Piece, Station},
 };
@@ -277,6 +277,8 @@ pub(super) struct RailProject {
     /// What the game would charge for its track as laid out, its pieces'
     /// verdicts together, before anything is built.
     pub trialled: i64,
+    /// Quoted station pair, depot, and its connector for this layout.
+    pub facilities: [i64; 4],
     /// The route being laid out: its nodes on the ground, the street runs
     /// it crosses still to ask the game about, and the streets named.
     pub aligned: Vec<Node>,
@@ -295,6 +297,7 @@ pub(super) struct RailProject {
     pub depot: Option<(Pos, P)>,
     pub line: Option<LineId>,
     pub wagons: Vec<AiModel>,
+    pub engines: Vec<AiModel>,
     /// The train it chose before it built anything: engine and wagon.
     pub train: Option<(AiModel, AiModel)>,
     /// A rail depot of its own another line built, by its first station,
@@ -353,7 +356,136 @@ pub fn passenger_key(a: TownId, b: TownId) -> u32 {
     h | 0x8000_0000
 }
 
+struct Choice {
+    engine: AiModel,
+    car: AiModel,
+    count: usize,
+    profit: f64,
+    score: f64,
+    reserve: f64,
+    round: f64,
+}
+
 impl RailProject {
+    /// Compare complete consists on the priced alignment, before committing
+    /// either station. Nominal speed and market size alone cannot tell us
+    /// how much this particular locomotive can deliver.
+    #[allow(clippy::cast_precision_loss)]
+    fn choose_train(
+        &self,
+        company: &AiCompany,
+        budget: i64,
+        uncommitted: i64,
+        build_seconds: f64,
+    ) -> Result<Choice, &'static str> {
+        let infrastructure = self.trialled as f64 * TRIAL_OVERRUN
+            + self
+                .prices
+                .stations_and_depot(self.modules)
+                .max(self.facilities.iter().map(|&v| v as f64).sum());
+        let direct = P::of(self.from.pos).flat_distance(P::of(self.to.pos()));
+        let distance = self
+            .planned
+            .map_or(direct, |[a, b]| direct.min(a.flat_distance(b)));
+        let price_per_unit = if self.passengers {
+            econ::PASSENGER_FARE
+        } else {
+            econ::CARGO_FARE
+        };
+        let most = if self.passengers {
+            PASSENGER_COACHES
+        } else {
+            self.wagons_most
+        };
+        let mut best: Option<Choice> = None;
+        let mut reason = "found no train for the grades and platforms";
+        let mut affordable = false;
+        let mut viable = false;
+        for engine in self.engines.iter().filter(|e| e.power > 0 && !e.electric) {
+            for car in &self.wagons {
+                let room = f64::from(self.modules) * rail::MODULE * 10.0 - f64::from(engine.length);
+                for count in (1..=most).rev() {
+                    let n = count as f64;
+                    if f64::from(car.length.max(1)) * n > room {
+                        continue;
+                    }
+                    let price = engine.price as f64 + n * car.price as f64;
+                    let capital = infrastructure + price;
+                    if capital > budget as f64 {
+                        if !affordable {
+                            reason = "found its track too dear";
+                        }
+                        continue;
+                    }
+                    affordable = true;
+                    let Some(trip) = haul::journey(
+                        &self.nodes,
+                        engine,
+                        car,
+                        u32::try_from(count).unwrap_or_default(),
+                        self.passengers,
+                    ) else {
+                        continue;
+                    };
+                    // The priced nodes end at the platform throats. Include
+                    // both approaches at half speed and some headroom for
+                    // signals and loading. Run 76 took longer still.
+                    let approaches = f64::from(self.modules) * rail::MODULE * 2.0 * 3.6
+                        / f64::from(engine.speed.min(car.speed).max(1));
+                    let round = (trip.round + 2.0 * approaches) * 1.10;
+                    let running = engine.running as f64 + n * car.running as f64;
+                    let loads = if self.passengers { 2.0 } else { 1.0 };
+                    let limit = n * f64::from(car.capacity) * loads * econ::YEAR / round
+                        * distance
+                        * price_per_unit;
+                    // Legacy worlds without destination counts and chain
+                    // feeders have no standalone demand forecast.
+                    let fares = if self.fares > 0.0 {
+                        limit.min(self.fares)
+                    } else {
+                        limit
+                    };
+                    let profit = fares - running;
+                    if profit <= 0.0 || (self.fares > 0.0 && capital > profit * RAIL_PAYBACK) {
+                        if !viable {
+                            reason = "found its line not worth its price after running costs";
+                        }
+                        continue;
+                    }
+                    viable = true;
+                    let opening = money::Opening {
+                        build_seconds,
+                        first_seconds: (trip.outbound + approaches) * 1.10,
+                        round_seconds: round / loads,
+                        annual_fares: fares,
+                        annual_running: running,
+                        vehicles: 1,
+                        departure_gap: 0.0,
+                    };
+                    let reserve = opening.reserve(company);
+                    if capital + reserve > uncommitted as f64 {
+                        reason =
+                            "cannot cover payments before its first fare and the next delivery";
+                        continue;
+                    }
+                    let score = profit - price / PRICE_YEARS as f64;
+                    if best.as_ref().is_none_or(|b| score > b.score) {
+                        best = Some(Choice {
+                            engine: engine.clone(),
+                            car: car.clone(),
+                            count,
+                            profit,
+                            score,
+                            reserve,
+                            round,
+                        });
+                    }
+                }
+            }
+        }
+        best.ok_or(reason)
+    }
+
     /// The edges of line each of its passing loops runs beside: room for
     /// its train.
     pub fn loop_edges(&self) -> usize {
@@ -396,6 +528,10 @@ pub(super) enum RailStage {
     Land,
     /// Asking the game for the streets its route crosses, a run at a time.
     Streets,
+    /// Price both station buildings before the first can be placed.
+    StationTrial {
+        end: usize,
+    },
     /// Asking the verdict on the next placement of station `end` (0 by the
     /// industry, 1 in the town).
     StationVerdict {
@@ -544,7 +680,11 @@ impl Brain {
             from,
             to,
         };
-        self.start_rail_of(leg, true, passenger_key(a.id, b.id))
+        let distance = P::of(at_a).flat_distance(P::of(at_b));
+        self.rail_fares = super::passenger_fares(a, b, distance);
+        let started = self.start_rail_of(leg, true, passenger_key(a.id, b.id));
+        self.rail_fares = 0.0;
+        started
     }
 
     fn start_rail_of(&mut self, leg: Leg, passengers: bool, key: u32) -> bool {
@@ -590,6 +730,7 @@ impl Brain {
             wagons_most: WAGONS_MOST,
             money_before: None,
             trialled: 0,
+            facilities: [0; 4],
             aligned: Vec::new(),
             runs: Vec::new(),
             streets: Vec::new(),
@@ -602,6 +743,7 @@ impl Brain {
             depot: None,
             line: None,
             wagons: Vec::new(),
+            engines: Vec::new(),
             train: None,
             looped: Vec::new(),
             signalled: 0,
@@ -813,7 +955,7 @@ impl Brain {
                     now,
                 )
             }
-            RailStage::StationVerdict { end } => {
+            RailStage::StationVerdict { end } | RailStage::StationTrial { end } => {
                 let year = self.year();
                 #[allow(clippy::cast_possible_wrap)]
                 let seed = (self.random() >> 33) as i64;
@@ -1135,12 +1277,18 @@ impl Brain {
     /// Before its stations are built, a line it could not lay out between
     /// its first placements is laid out between others, the town's end and
     /// the industry's in turn, up to [`SITE_PAIRS`]; then given up, `why`.
-    fn or_other_sites(&mut self, mut laid: bool, why: &str, now: Instant) {
+    fn or_other_sites(&mut self, laid: bool, why: &str, now: Instant) {
+        self.other_sites(laid, why, now, None);
+    }
+
+    fn other_sites(&mut self, mut laid: bool, why: &str, now: Instant, mut refused: Option<usize>) {
         while !laid {
             let Some(project) = self.rail.as_mut() else {
                 return;
             };
-            let end = usize::from(project.pairs_tried % 2 == 1);
+            let end = refused
+                .take()
+                .unwrap_or_else(|| usize::from(project.pairs_tried % 2 == 1));
             if project.built[0].is_some()
                 || project.pairs_tried >= SITE_PAIRS
                 || project.tries[end].len() < 2
@@ -1218,72 +1366,68 @@ impl Brain {
             // A trial: nothing sent; the next piece, then its depot, then
             // the stations.
             (RailStage::Trial { piece }, Action::BuildTrack(_)) => {
-                let money = self.spendable();
                 let project = self.rail.as_mut()?;
                 if piece == 0 {
+                    project.facilities = [0; 4];
                     project.trialled = 0;
                 }
-                project.trialled += cost;
+                project.trialled = project.trialled.saturating_add(cost.max(0));
                 if piece + 1 < project.pieces.len() {
                     self.stage = Stage::Rail(RailStage::Trial { piece: piece + 1 });
-                    return None;
-                }
-                // Its whole track at the game's own prices, with what its
-                // stations, depot and train cost: more than it has, and it
-                // is laid out between other station places, or not at all.
-                // Run 73's Normal AI reckoned a line at up to 5.5 million
-                // between its first station places, laid it out between
-                // others through 2.6 km of tunnel, paid 11.2 million for
-                // it and had nothing left for its train.
-                let most = if project.passengers {
-                    PASSENGER_COACHES
-                } else {
-                    project.wagons_most
-                };
-                #[allow(clippy::cast_precision_loss)]
-                let train = project
-                    .train
-                    .as_ref()
-                    .map_or(TRAIN_RESERVE, |(engine, wagon)| {
-                        engine.price as f64 + most as f64 * wagon.price as f64
-                    });
-                #[allow(clippy::cast_precision_loss)]
-                let whole = project.trialled as f64 * TRIAL_OVERRUN
-                    + project.prices.stations_and_depot(project.modules)
-                    + train;
-                #[allow(clippy::cast_precision_loss)]
-                if whole > money as f64 {
-                    let track = project.trialled;
-                    self.say(format!(
-                        "found its track {track} at the game's prices, {whole:.0} with its stations, depot and train: more than it has"
-                    ));
-                    self.or_other_sites(false, "found its track too dear", now);
-                    return None;
-                }
-                // Or more than its fares bring back in [`RAIL_PAYBACK`]
-                // years: money enough is no reason. Run 75's Hard AI, two
-                // layouts too dear, laid a stone railway reckoned at 3.6
-                // million a year through a hill for 9.7 million, and had
-                // money left for a train of five wagons.
-                let worth = project.fares * FARES_KEPT * RAIL_PAYBACK;
-                if project.fares > 0.0 && whole > worth {
-                    let fares = project.fares;
-                    self.say(format!(
-                        "found its line {whole:.0} at the game's prices with its train, for {fares:.0} a year in fares: not worth it"
-                    ));
-                    self.or_other_sites(false, "found its line not worth its price", now);
                     return None;
                 }
                 self.stage = Stage::Rail(RailStage::DepotTrial { end: 0, place: 0 });
                 return None;
             }
+            (RailStage::StationTrial { end }, Action::BuildConstruction(_)) => {
+                let money = self.spendable();
+                let uncommitted = self.money() - self.committed();
+                let project = self.rail.as_mut()?;
+                project.facilities[end] = cost.max(0);
+                if end == 0 {
+                    self.stage = Stage::Rail(RailStage::StationTrial { end: 1 });
+                    return None;
+                }
+                // Track, station pair, depot, depot link, line, purchase,
+                // assignment and signalling each take room time. The
+                // driver cannot click faster when the game runs at 4x.
+                let actions = project.pieces.len() + 7 + 3 * project.looped.len();
+                #[allow(clippy::cast_precision_loss)]
+                let build_seconds = actions as f64
+                    * (self.profile.action_gap.as_secs_f64() + SETTLE.as_secs_f64())
+                    * f64::from(self.speed.max(100))
+                    / 100.0;
+                let company = self.company.as_ref()?;
+                let choice = project.choose_train(company, money, uncommitted, build_seconds);
+                let choice = match choice {
+                    Ok(choice) => choice,
+                    Err(why) => {
+                        let track = project.trialled;
+                        if why == "found its track too dear" {
+                            self.say(format!("found its track {track} at the game's prices with its stations, depot and train: more than it has"));
+                        } else {
+                            self.say(format!("priced its track at {track}: {why}"));
+                        }
+                        self.or_other_sites(false, why, now);
+                        return None;
+                    }
+                };
+                project.wagons_most = choice.count;
+                project.train = Some((choice.engine, choice.car));
+                self.say(format!("expects {:.0} a year after running costs, {:.0} s a round, keeps {:.0} for payments", choice.profit, choice.round, choice.reserve));
+                self.stage = Stage::Rail(RailStage::StationVerdict { end: 0 });
+                return None;
+            }
             (RailStage::DepotTrial { end, place }, Action::BuildConstruction(_)) => {
+                self.rail.as_mut()?.facilities[2] = cost.max(0);
                 self.stage = Stage::Rail(RailStage::LinkTrial { end, place });
                 return None;
             }
             (RailStage::LinkTrial { end, place }, Action::BuildTrack(_)) => {
-                self.rail.as_mut()?.depot_plan = Some((end, place));
-                self.stage = Stage::Rail(RailStage::StationVerdict { end: 0 });
+                let project = self.rail.as_mut()?;
+                project.depot_plan = Some((end, place));
+                project.facilities[3] = cost.max(0);
+                self.stage = Stage::Rail(RailStage::StationTrial { end: 0 });
                 return None;
             }
             _ => {
@@ -1323,6 +1467,10 @@ impl Brain {
 
     pub(super) fn rail_bad_verdict(&mut self, stage: RailStage, why: &str, now: Instant) {
         match stage {
+            RailStage::StationTrial { end } => {
+                self.say(format!("a rail station placement was refused: {why}"));
+                self.other_sites(false, "found no usable station pair", now, Some(end));
+            }
             RailStage::StationVerdict { end } => {
                 self.say(format!("a rail station placement was refused: {why}"));
                 if let Some(project) = self.rail.as_mut()
@@ -1960,16 +2108,16 @@ impl Brain {
         let room = (platform - f64::from(engine.length)).max(0.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let fit = (room / f64::from(wagon.length.max(1))).floor() as usize;
-        let most = if project.passengers {
-            PASSENGER_COACHES
-        } else {
-            project.wagons_most
-        };
+        let most = project.wagons_most;
         // And as many as its money buys behind its engine: its line may
         // have cost more than its train was chosen by.
         let afford = usize::try_from((self.money() - engine.price).max(0) / wagon.price.max(1))
             .unwrap_or(usize::MAX);
-        let wagons = fit.min(afford).clamp(1, most);
+        let wagons = fit.min(afford).min(most);
+        if wagons == 0 {
+            self.give_up_rail("cannot fit or pay for even one carriage", now);
+            return None;
+        }
         let (origin, _) = project.depot?;
         let color = tint(&self.seat);
         let part = |m: &AiModel| ConsistPart {
@@ -2185,6 +2333,7 @@ impl Brain {
                     self.year() < costs::TRESTLE_UNTIL && engine.speed <= costs::TRESTLE_SPEED;
                 let project = self.rail.as_mut()?;
                 project.prices.trestle = trestle;
+                project.engines = models;
                 project.wagons_most = wagons_most;
                 project.train = Some((engine, wagon));
                 // Its whole line laid out before it builds anything.

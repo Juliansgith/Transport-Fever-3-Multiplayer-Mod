@@ -419,29 +419,24 @@ Multiplayer windows show no **Add an AI player**.
 The room's owner can seat computer players: in the room's page of the
 game's Multiplayer window before the game, or in the Multiplayer window
 during it, pick **Add an AI player** and **Easy**, **Normal** or **Hard**.
-Each AI founds a company of its own under its name, borrows to start (a
-new company has no money), and builds bus lines: stops on a town's
-streets, a depot beside them, the line, and buses on it, then the next
-town while its money lasts. Players cannot join an AI's company, and what
-it owns is protected like anyone's. **Remove** stops an AI from deciding
-anything more; its company keeps running what it built.
+Each opponent starts a company without cash, borrows to open its first
+service and pays the same prices and instalments you do. Its assets
+belong to its company. Players cannot join it. **Remove** stops the
+opponent making decisions and leaves the company operating.
 
-An AI has the same money, prices and rules as you, and acts no faster
-than a quick player: Easy at most every 20 seconds, Normal every 5, Hard
-every second. Harder ones weigh more towns, run more stops and buses, buy
-better buses and borrow more. One player's game drives all the AI players
-(the owner's, while it keeps up with the room); if that player leaves,
-another player's game takes over where it stopped. With nobody to drive
-them, AI players wait.
+Easy can act every 20 seconds, Normal every 5 and Hard every second.
+Companies also have different preferences. Some concentrate on freight
+or passengers. Others expand faster once profitable or hold more cash
+while in debt. The same seat keeps its preference if the room owner
+leaves and another player's game takes over the AI. With no driver the
+opponents wait.
 
-So far AI players run town buses, and carry an industry's cargo to a
-town that needs it (fuel, meat, cement and the like, as the town's window
-lists under cargo demand): by truck, or by train where the two lie a
-couple of kilometres apart or more and the AI can afford a rail line,
-which it builds itself, stations, track, depot and train. Where the
-industry makes too little for want of its own inputs, the AI feeds it
-from the industries that make them, a production chain. Ships and planes
-come next (docs/AI_PLAYERS.md).
+They can build buses within and between towns, feed railway stations,
+carry freight by truck or rail and supply factories with raw materials.
+Normal and Hard can share stops between their own bus lines. Hard may
+enter an existing market if it sees demand going unmet. These are
+experimental opponents. See [AI players](AI_PLAYERS.md) for what has
+been tested.
 
 ## Updates
 

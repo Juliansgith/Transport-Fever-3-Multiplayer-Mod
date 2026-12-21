@@ -1,42 +1,18 @@
 # AI players
 
-Companies a computer plays. The room's owner adds one in the lobby, Easy,
-Normal or Hard, and it plays the room's game as a player would: it founds
-its company, builds streets, track, stations, harbours and airports, buys
-buses, trucks, trains, ships and planes, runs lines and keeps tuning them,
-borrows and pays back. It does all of it through the actions a player's
-tools send, ordered by the server and applied by every game.
+The room owner can add an Easy, Normal or Hard company on a server that
+enables `--ai-players`. The default remains off. The opponents use the same
+ordered actions, money, prices and visible information as human players
+([D32](DECISIONS.md), [server setup](OPERATIONS.md#ai-players)).
 
-Decided in D32 ([DECISIONS.md](DECISIONS.md)). What the game offers and
-what was measured is in
-[investigation/AI_PLAYERS_2026-10-29.md](../investigation/AI_PLAYERS_2026-10-29.md);
-the work is Part 5 of [PLAN.md](PLAN.md).
-
-**Released off (1.4.0, 2026-10-31; 1.5.0).** Releases 1.4.0 and 1.5.0
-carry all of this (1.5.0 adds the passenger stations among houses and the
-trains sized for their lines), but a server seats no AI players unless its
-operator turns them on (`--ai-players`, [OPERATIONS.md](OPERATIONS.md), "AI
-players"; protocol 25 on): they are not yet good enough to play against (none of their
-passenger trains has earned yet, and their bus lines do not repay their
-loans). The Multiplayer windows offer them only where a server does.
-
-**Status (2026-10-29): seats, drivers and town bus lines built.** The
-first milestone is in: AI seats in the server and its log (protocol 24,
-log format 11), the driver and its hand-over with the memo, the mod's
-world reads and verdicts (bridge 31, `tpf3mp/ai.lua`), the AI rules every
-game applies, adding and removing AI players in both Multiplayer windows,
-and the `tpf3mp-ai` mind. Of the second milestone, the AI borrows to
-start, and builds and runs bus lines in towns at all three difficulties: in a
-two-game rig room on the big fixture (2026-10-29), a Hard, a Normal and an
-Easy AI opened seven bus lines in seven minutes, each founded, borrowed
-for, stopped, given a depot joined to the street and bought buses for,
-with no action refused and no divergence between the games. Its trucks
-carry an industry's cargo to a town that needs it: fuel and meat, in the
-same rig room (2026-10-30), alike in both games. Still open in the first
-milestone: a verdict holds the driver's game a frame of 15 to 20 ms on
-average, the game's own verdict most of it, over its 1.5 ms budget
-(investigation, "What a verdict spends"). Track, water and air are still
-to come; see "The work, in milestones".
+**v1.7.0 in development, 2026-12-21.** Companies operate town and intercity
+buses, trucks and trains. Each starts without cash, takes an offered loan
+and builds its own service. The route and finance changes below have
+[offline tests](#testing). No ordinary-start game on Steam 40464 has yet
+validated their profitability, the difficulty ladder, station connections
+or performance. Water and air remain planned work. The original measurements
+are in [the investigation](../investigation/AI_PLAYERS_2026-10-29.md).
+See [Part 5](PLAN.md#part-5-ai-players) for the remaining milestones.
 
 ## What players see
 
@@ -94,15 +70,11 @@ that member's agent which seats it drives.
   seat's intent. Every game applies it as that player's action, so the
   mod books it to the AI's company (`companies.lua`), as it would a
   player's.
-- The seats it is handed open their first lines twenty seconds apart,
-  in the order the room lists them; each founds its company and borrows
-  at once. AIs that start together weigh the same world: in runs 44 and
-  45 two picked the same pair of towns at once and both built toward it,
-  the second giving up with part of its line laid. Its minds tell each
-  other what they are building, and none plans the same ("What a line
-  earns"); until they did the seats started three minutes apart, half a
-  year of a 4x game and 1.8 million of a loan's payments for the second
-  (run 72).
+- Opening surveys start twenty seconds apart, in seat order. Companies
+  can form while they wait, and defer borrowing until they can act. Each
+  planner receives only its own memo and visible observations from the
+  game. Two opponents can still choose the same opportunity before either
+  service appears in the world.
 - When the driver leaves, falls behind or loses its game, the server hands
   its seats to the next member with each seat's memo. With no member to
   drive it, the AI rests: its company runs on; it decides nothing new.
@@ -232,53 +204,64 @@ bridge version 42 the pathfinder's answer says how long the road it
 found is, and a line that would not pay over that is left (run 70's
 stone trucks, 2.8 km from quarry to cement plant by the map and 4.6 km
 by road, took a year and a half over their first load).
-A single line reckoned to pay comes before a chain, whose first leg
-carries nothing until its feeders run. With money for a railway whole in
-hand (10 million to spend) it looks at what a train could carry before
-a bus line, every other turn: in run 69 both AIs opened a bus line first
-and then found a stone railway reckoned at five million a year in fares
-too dear by less than that bus line had cost. It looks at up to three
-railways running, one given up after another, before its buses' turn
-(run 70's first was too dear by 130,000 of its 13 million), and where a
-train of twelve and its long stations alone are too dear it builds for
-six. Its train is chosen by what its line is likely to cost (1.25 times
-its reckoning; the line is begun only with 1.5 times in hand), and
-bought with as many wagons as its money then buys. Once its track is
-laid out, every piece put to the game's verdict, it adds up what the
-game itself would charge: with its stations, depot and train more than
-it has, the line is laid out between other station places or not built
-(run 73's Normal AI reckoned a line at up to 5.5 million between its
-first station places, laid it out between others through 2.6 km of
-tunnel, paid 11.2 million and had nothing left for its train). Money
-enough is no reason either: what the line and its train cost, as first
-reckoned and again at the game's prices, must come back in its fares
-within three years, 85 in 100 of them kept over its train's running
-(run 75's Hard AI, two layouts too dear, laid a stone railway reckoned
-at 3.6 million a year through a hill for 9.7 million, with money left
-for a train of five wagons). A cargo
-railway of its own left without a train gets one once it has two
-million to spend. It says what each railway took of its money against
-its reckoning. A station it builds by an industry must reach it, as the
-game lists what stands in a station's catchment (bridge version 43),
-before any track is laid: run 74's Normal AI built a quarry's station
-250 m off, its train loaded nothing, and a railway of 7.3 million was
-closed after a year. A train of more than six wagons may take an engine
-that pulls it up half the line's grade, slowly: no engine of 1922
-within its money hauled twelve loaded wagons up 2.5 %, and runs 73 and
-74 ran six before stations built for twelve.
+A single paying line takes priority over a chain whose first leg needs
+feeders. With 10 million available to spend, the AI investigates up to
+three possible railways before buses. With a large opening loan and no
+lines it also makes one survey when cash reaches 10 million and 6 million
+is available after reserves. Only the survey starts earlier. All purchase,
+debt and operating checks still apply. If the twelve-wagon train and long
+stations cost too much, the planner can try shorter platforms and six
+wagons. The first estimate allows a 50% construction margin. The planner
+then asks for quotes on every track piece, the depot and connector and
+both stations before placing the first station. It keeps the larger of
+the facility quotes and the nominal facility cost, plus 10% on track.
+A changed site, a refused split or a change in terrain can still invalidate
+a quote. The game checks every actual build again. Cargo stations must reach
+a cargo taker when the game reports their catchment. Bridge 43 supplies
+the count, which does not identify a particular industry.
 
-**Money on a loan is put to work.** A loan is paid back each month
-whatever its lines earn (13 million over four years takes 300,000 a
-month), so what it does not build on goes back to the lender: with
-three million to spend it does not wait on its young lines before
-another. Run 70's Normal AI, six lines young, waited with four and a
-half million in hand; a year on its loan had taken all of it.
+**Choosing a train.** The planner compares affordable engines, car types
+and consist lengths on the proposed elevation profile. It limits speed by
+the engine and cars, models acceleration from tractive effort and power,
+and estimates time on grades, curves and station approaches. Freight
+returns empty. It assumes one tonne per cargo unit, 80 kg per passenger,
+rolling resistance of 0.0025, at most 1 m/s² lateral acceleration and
+10% extra time for stops and signals. These are forecasting assumptions.
+The train must fit the platform. For a known market, forecast fares are
+capped by both demand and throughput. The route must recover its capital
+within three years after annual running costs. A chain feeder without
+independent demand still depends on the outlet and its actual shipments.
 
-**The AI players one game drives tell each other what they are
-building** (a town, a pair of towns, a cargo from its industry), and
-none plans what another builds: the game shows a line only once it
-stands, and in run 70 two AIs looking in the same seconds each opened a
-bus line between the same two towns.
+**Funding an opening.** A 13 million loan over 48 months with a 5%
+full-term fee takes 284,375 in a regular month. A forecast covers the
+construction actions at the room speed, the first receipt and the next
+delivery. It counts only half of positive existing monthly earnings, 75%
+of the expected first receipt and all scheduled debt up to maturity. It
+keeps the minimum cash cushion and reserves the full purchase prices of
+vehicles still to come. Road fleet upkeep starts with each departure.
+Before building a freight terminal the planner prices the truck model
+for the cargo and any depot it needs. It can start with fewer trucks
+if they still pay and meet the delivery deadline.
+
+**Expanding a fleet.** A queue can persist through several planning cycles.
+The AI lets the scheduled vehicles depart first. Where the timetable and
+accounts are available it waits until the newest vehicle has had time for
+a round and the line has made a profit. It skips lines with reported
+problems. A loaded train on a journey longer than a year can survive a
+gap between deliveries even when the last twelve months show no fares.
+
+**Transfers and competition.** The planner checks a bus path both ways
+before building between towns. Normal and Hard can connect local and
+intercity routes at a common bus stop, up to three lines at one stop.
+Passenger feeders target a stop within 150 m of the railway station.
+This distance test cannot establish a walkable path through every street
+layout. Industries' own cargo terminals serve as transfer points between
+incoming and outgoing supply lines. The planner deducts shipped volume
+before sizing trucks. Hard can compete on a visibly operating corridor
+with at least 120 unserved trips and more than twice as many unserved as
+served. It assumes half the remaining market is available. It can also
+compete for unshipped output when a rival carries some production but
+less than a third. The planners exchange no private route intentions.
 
 **What its lines then earn takes rounds to show.** A fare is paid where
 a rider gets off, and a round between two towns takes most of a year.
@@ -653,10 +636,10 @@ or one fewer shows in a line's load and money only over the next weeks.
   up with four million spent. A depot built whose track is refused all
   the same is tried at its next place, not given up with the line. No
   station or depot is built whose verdict touches something that stands,
-  as one stood across a player's station. Then the line, and
-  its train with as many wagons as the platforms take (six at most,
-  twelve at long stations; a passenger train three coaches): no electric engine, as its track has no
-  catenary. A line's first station
+  as one stood across a player's station. The first train uses up to six
+  wagons, twelve at long stations or three passenger coaches. It can use
+  fewer if the shorter train pays better or climbs the route more reliably.
+  Unwired track rules out electric engines. A line's first station
   ending within 400 m of a rail depot of its own shares that depot, its
   free end joined to the depot's track (the verdict deciding), rather
   than building another for about a million. A line of 2 km or more
@@ -749,7 +732,20 @@ templates and are checked by verdicts; the AI keeps no copy of rules a
 game patch could change. It learns what a line earns from the lines'
 own income in the game's finance tables, so its estimates follow the game.
 
+## Business preferences
+
+A stable part of the AI seat ID selects a style. Driver handover keeps
+that preference without another protocol field. Freight and passenger
+specialists favour that market on two out of three ordinary surveys.
+Expansion companies can grow faster after proving their lines and
+covering debt. A prudent company with debt keeps five extra percentage
+points of cash and limits concurrent young lines. None changes action
+limits, loan terms or access to information.
+
 ## The three difficulties
+
+The table describes the design target. Current behaviour is described
+above and in [the player guide](PLAYING.md#ai-players).
 
 | | Easy | Normal | Hard |
 |---|---|---|---|
@@ -806,6 +802,18 @@ fail closed): it builds what players may build, and its milestones wait
 for Part 3's lines, vehicles and stations where they need them.
 
 ## Testing
+
+Run `cargo test -p tpf3mp-ai` for the focused suite, including three
+50-year regression scenarios. The full offline matrix is reproducible with
+
+```sh
+cargo test -p tpf3mp-ai --test brain fifty_years_from_empty_company -- --ignored --nocapture
+```
+
+[The offline test report](../investigation/AI_ECONOMY_1.7.0.md) describes
+its inputs, cash accounting, results and limits. It exercises each AI
+independently. The multiplayer ladder and ordinary player starts still need
+the game.
 
 - **`tpf3mp-ai` on its own.** Planners on made-up terrain (a route
   around a hill, over a lake, between two towns), routes within the

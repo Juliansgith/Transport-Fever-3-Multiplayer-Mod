@@ -4047,6 +4047,13 @@ see (sent before the click, without the type); the cost of a type (the
 replay builds at the game's cost for its proposal).
 ### AI players' questions
 
+Bridge 44 adds `AiQuestion::BusRoute`. Each direction is a separate
+pathfinder request in bus mode with the existing `AiAnswer::Route`
+reply. The agent checks both before placing intercity stops. Truck
+queries still use `AiQuestion::Route` in truck mode. The agent and hook
+must agree on bridge version. The room protocol and log format stay
+unchanged.
+
 Since bridge version 39 both rooms the agent hands the game, the main
 menu's lobby (`LobbyRoom`) and the running game's (`RoomInfo`), say whether
 its owner may seat AI players (`ai_seats`: the server seats them,

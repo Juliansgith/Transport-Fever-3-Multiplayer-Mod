@@ -174,7 +174,7 @@ const GAME: &str = r#"
                     -- A path only between street nodes.
                     for _, n in ipairs(a) do if n.entity == 80 then return {} end end
                     -- Each item an edge of a network and its direction.
-                    if ROAD_JOINS and a[1].entity ~= b[1].entity and modes[1] == 4 then
+                    if ROAD_JOINS and a[1].entity ~= b[1].entity and modes[1] == (BUS_ONLY and 3 or 4) then
                         return { { { entity = 90, index = 0 }, true }, { { entity = 90, index = 1 }, true },
                             { { entity = 91, index = 0 }, false } }
                     end
@@ -717,7 +717,14 @@ fn industries_routes_and_trucks_by_cargo_read_as_the_ai_reads_them() {
     };
     assert!(joined.connected && joined.edges == 3);
     assert_eq!(joined.length, 526, "its edges' lengths together, in metres");
-    lua.load("ROAD_JOINS = false").exec().unwrap();
+    let bus = route.replace("Route", "BusRoute");
+    assert!(matches!(answer(&lua,&bus), AiAnswer::Route(r) if !r.connected));
+    lua.load("BUS_ONLY = true").exec().unwrap();
+    assert!(matches!(answer(&lua,&bus), AiAnswer::Route(r) if r.connected && r.length == 526));
+    assert!(matches!(answer(&lua,route), AiAnswer::Route(r) if !r.connected));
+    lua.load("BUS_ONLY = nil; ROAD_JOINS = false")
+        .exec()
+        .unwrap();
     let AiAnswer::Route(apart) = answer(&lua, route) else {
         panic!("not a route")
     };
