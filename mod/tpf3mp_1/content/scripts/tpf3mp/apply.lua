@@ -1937,6 +1937,41 @@ function networkInto(proposal, network, templateName, style, polyline, dangling,
 		end
 	end
 
+	-- A tram retrofit on a town street must keep its exact curve. Even
+	-- sub-millimetre changes make the game rebuild adjacent houses and
+	-- charge for them (#236). Use the existing floats only for a matching
+	-- replacement. A split, a new template or an edited curve keeps the
+	-- coordinates the player supplied.
+	if network == "Street" and #removalEdges > 0 then
+		local function mm(x)
+			if x < 0 then return math.ceil(x * 1000 - 0.5) end
+			return math.floor(x * 1000 + 0.5)
+		end
+		local function same(a, b)
+			return b and mm(a.x) == mm(b.x) and mm(a.y) == mm(b.y) and mm(a.z) == mm(b.z)
+		end
+		local from = {}
+		for k, old in ipairs(removalEdges) do
+			if polyline.removals[k].network == "Street" then
+				local exits = from[old.node0] or {}
+				exits[old.node1] = old.comp
+				from[old.node0] = exits
+			end
+		end
+		for j, edge in ipairs(links) do
+			local c, link = edge.comp, polyline.links[j]
+			local exits = from[c.node0]
+			local old = exits and exits[c.node1]
+			if old and (not link.kind or link.kind.network == "Street") and c.roadTemplate == old.roadTemplate
+				and same(link.position0 or polyline.vertices[link.from + 1].pos, old.position0)
+				and same(link.position1 or polyline.vertices[link.to + 1].pos, old.position1)
+				and same(link.tangent0, old.tangent0) and same(link.tangent1, old.tangent1) then
+				c.position0, c.position1 = old.position0, old.position1
+				c.tangent0, c.tangent1 = old.tangent0, old.tangent1
+			end
+		end
+	end
+
 	proposal.streetProposal.nodesToAdd = nodesToAdd
 	proposal.streetProposal.edgesToAdd = edgesToAdd
 	proposal.streetProposal.edgesToRemove = edgesToRemove
@@ -2055,6 +2090,14 @@ local function buildNetwork(network, templateName, style, polyline, crossingType
 	local context = api.type.Context.new()
 	context.player = company()
 	context.gatherBuildings = true
+	-- When a new junction replaces an existing street node, the street
+	-- tool simplifies the graph before the game checks neighbouring
+	-- buildings. Skipping this step rebuilt six houses in Widnes (40464).
+	-- Leave in-place lane upgrades and tracks alone.
+	if network == "Street" and #(polyline.removed_nodes or {}) > 0
+		and #proposal.streetProposal.nodesToAdd > 0 then
+		context.cleanupStreetGraph = true
+	end
 	-- The crossings at the build's vertices on both networks before it, by
 	-- their nodes: one the build extends keeps its type (preferred).
 	local before, readBefore

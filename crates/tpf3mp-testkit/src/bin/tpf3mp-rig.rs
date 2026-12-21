@@ -142,6 +142,11 @@ struct Args {
     #[arg(long, conflicts_with = "mods")]
     manual_room: bool,
 
+    /// Restart this guest's launcher and game once after a clean exit,
+    /// keeping its identity. Rejoin through the normal menus.
+    #[arg(long, requires = "manual_room", value_parser = clap::value_parser!(u8).range(2..=64))]
+    relaunch_guest: Option<u8>,
+
     /// Run the local server without a snapshot store. Every player then
     /// loads the world it starts from itself, as on a server that keeps no
     /// worlds, so every game must start from the same one: the fake games
@@ -198,7 +203,7 @@ struct Player {
     link: String,
     dir: PathBuf,
     /// The agent, which stops when dropped.
-    _launcher: Launcher,
+    launcher: Launcher,
     handle: LauncherHandle,
 }
 
@@ -237,7 +242,18 @@ async fn main() -> ExitCode {
     }
 }
 
+fn relaunch_index(args: &Args) -> Result<Option<usize>> {
+    let Some(guest) = args.relaunch_guest else {
+        return Ok(None);
+    };
+    if !args.server.eq_ignore_ascii_case("local") || args.game == "fake" || guest > args.players {
+        bail!("--relaunch-guest requires a guest in a real local manual room");
+    }
+    Ok(Some(usize::from(guest - 1)))
+}
+
 async fn run(args: Args) -> Result<ExitCode> {
+    let relaunch = relaunch_index(&args)?;
     if args.steps.is_some() && args.game != "fake" {
         bail!("--steps drives the fake game; give a real game its own options with --game-arg");
     }
@@ -296,6 +312,7 @@ async fn run(args: Args) -> Result<ExitCode> {
         ..RoomSettings::DEFAULT
     };
     let mut players = Vec::new();
+    let mut restart = None;
     for number in 1..=args.players {
         let name = format!("p{number}");
         let dir = root.join(&name);
@@ -305,7 +322,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             .with_context(|| format!("opening the worlds in {}", dir.display()))?;
         // The process ID keeps two rigs on one PC apart.
         let link = format!("tpf3mp.rig.{}.{name}", std::process::id());
-        let launcher = Launcher::start_local(LauncherConfig {
+        let config = LauncherConfig {
             listen: ([127, 0, 0, 1], 0).into(),
             tunnel: tunnel.clone(),
             remember: None,
@@ -335,13 +352,17 @@ async fn run(args: Args) -> Result<ExitCode> {
             link: link.clone(),
             worlds,
             room_settings,
-        });
+        };
+        if relaunch == Some(players.len()) {
+            restart = Some((players.len(), config.clone()));
+        }
+        let launcher = Launcher::start_local(config);
         let handle = launcher.handle();
         players.push(Player {
             name,
             link,
             dir,
-            _launcher: launcher,
+            launcher,
             handle,
         });
     }
@@ -357,7 +378,7 @@ async fn run(args: Args) -> Result<ExitCode> {
     let outcome = tokio::select! {
         outcome = async {
             start_games(&args, &game, &players, &mut games).await?;
-            play(&args, &server, &players, &mut games).await
+            play(&args, &server, &mut players, &mut games, &game, restart).await
         } => outcome,
         _ = tokio::signal::ctrl_c() => {
             println!("rig: stopped");
@@ -431,15 +452,12 @@ async fn start_games(
 async fn play(
     args: &Args,
     server: &str,
-    players: &[Player],
+    players: &mut [Player],
     games: &mut [AbortOnDrop],
+    command: &Arc<GameCommand>,
+    restart: Option<(usize, LauncherConfig)>,
 ) -> Result<ExitCode> {
-    let watch = tokio::spawn(watch(
-        players
-            .iter()
-            .map(|player| (player.name.clone(), player.handle.clone()))
-            .collect(),
-    ));
+    let mut monitor = watch_players(players);
     // Waiting for the games takes as long as they take to start.
     let setup_timeout = if args.wait_for_games {
         SETUP_TIMEOUT
@@ -457,12 +475,50 @@ async fn play(
         ),
     }
 
+    if let Some((index, mut config)) = restart {
+        let first = (&mut games[index].0)
+            .await
+            .context("the guest's task failed")??;
+        if !first.success || games[0].0.is_finished() {
+            bail!(
+                "cannot test rejoin after {} ({}) or the host stopped",
+                first.name,
+                first.status
+            );
+        }
+        monitor.abort();
+        let player = &mut players[index];
+        act(player, Action::Disconnect).await?;
+        // Never reuse a previous process's unread bridge messages. The
+        // new launcher retains the guest's identity, files and server.
+        config.link.push_str(".rejoin");
+        player.link.clone_from(&config.link);
+        player.launcher = Launcher::start_local(config);
+        player.handle = player.launcher.handle();
+        let seat = player.seat();
+        let game = Arc::clone(command);
+        println!("rig: restarting {} once, rejoin from the menu", seat.name);
+        games[index] =
+            tokio::task::spawn_blocking(move || game.spawn(&seat, index).map(AbortOnDrop))
+                .await
+                .context("restarting the guest failed")??;
+        monitor = watch_players(players);
+    }
     let mut ends = Vec::new();
     for game in games {
         ends.push((&mut game.0).await.context("a game's task failed")??);
     }
-    watch.abort();
+    monitor.abort();
     Ok(report(&ends))
+}
+
+fn watch_players(players: &[Player]) -> JoinHandle<()> {
+    tokio::spawn(watch(
+        players
+            .iter()
+            .map(|player| (player.name.clone(), player.handle.clone()))
+            .collect(),
+    ))
 }
 
 /// The host creates the room; everyone else joins its invite; all get
@@ -1044,6 +1100,39 @@ mod tests {
         assert!(
             Args::try_parse_from(["rig", "--server", "local", "--batch-periods", "0,100"]).is_err()
         );
+    }
+
+    #[test]
+    fn only_a_local_manual_real_game_can_relaunch_one_guest() {
+        let seat = |args: &[&str]| -> Result<Option<usize>> {
+            let args = Args::try_parse_from(args)?;
+            relaunch_index(&args)
+        };
+        let base = [
+            "rig",
+            "--server",
+            "local",
+            "--manual-room",
+            "--game",
+            "real.exe",
+        ];
+        assert_eq!(seat(&base).unwrap(), None);
+        let mut args = base.to_vec();
+        args.extend(["--relaunch-guest", "2"]);
+        assert_eq!(seat(&args).unwrap(), Some(1));
+        for (i, value) in [
+            (7, "0"),
+            (7, "1"),
+            (7, "3"),
+            (5, "fake"),
+            (2, "server.example:1"),
+        ] {
+            let mut bad = args.clone();
+            bad[i] = value;
+            assert!(seat(&bad).is_err());
+        }
+        args.remove(3);
+        assert!(seat(&args).is_err());
     }
 
     #[tokio::test]

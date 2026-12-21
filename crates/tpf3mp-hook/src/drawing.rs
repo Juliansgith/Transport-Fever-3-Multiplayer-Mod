@@ -68,6 +68,9 @@ use std::{
 
 use tpf3mp_proto::PlayerId;
 
+#[cfg(tpf3mp_inline_renderers)]
+mod render_list;
+
 pub use crate::build_data::native::drawing::ADD_TARGET;
 pub use crate::build_data::native::drawing::APPLY_TARGET;
 pub use crate::build_data::native::drawing::CALL_TARGET;
@@ -162,6 +165,25 @@ impl Upload {
     /// that sequence.
     pub fn read(code: &[u8], at: usize) -> Option<Self> {
         let code = code.get(..UPLOAD_LEN)?;
+        // 40464 keeps the renderer in RBX. The offset of the list is
+        // loaded as an immediate, then added to the renderer's state.
+        if code.starts_with(&[0x80, 0xBB]) {
+            if code[6..12] != [1, 0x75, 0x1D, 0x48, 0x8B, 0x4B]
+                || !(1..0x80).contains(&code[12])
+                || code[33] != 0xE8
+            {
+                return None;
+            }
+            let rel = i32::from_le_bytes(code[34..38].try_into().ok()?);
+            return Some(Self {
+                upload: field_after(code, &[0x80, 0xBB])?,
+                state: field_after(&code[26..], &[0x48, 0x03, 0x93])?,
+                list: field_after(&code[21..], &[0xBA])?,
+                flag: field_after(&code[13..], &[0x44, 0x0F, 0xB6, 0x83])?,
+                terrain: usize::from(code[12]),
+                apply: at.checked_add(38)?.checked_add_signed(rel as isize)?,
+            });
+        }
         if code[6] != 0 || code[7] != 0x74 || code[31..34] != [0x48, 0x8B, 0x49] || code[35] != 0xE8
         {
             return None;
@@ -213,9 +235,9 @@ pub trait Renderers {
     /// A new renderer from the factory, or 0.
     fn create(&self, factory: usize) -> usize;
     /// Registers `renderer` with the component `view`.
-    fn register(&self, view: usize, renderer: usize);
+    fn register(&self, view: usize, renderer: usize) -> bool;
     /// Takes `renderer` off the component `view`.
-    fn unregister(&self, view: usize, renderer: usize);
+    fn unregister(&self, view: usize, renderer: usize) -> bool;
     /// Clears what `renderer` shows, and resets the view terrain when the
     /// hook composes it.
     fn clear(&self, renderer: usize);
@@ -272,7 +294,10 @@ impl Table {
         if renderer == 0 {
             return Err("the game made no renderer".into());
         }
-        ops.register(view, renderer);
+        if !ops.register(view, renderer) {
+            ops.destroy(renderer);
+            return Err("the game's renderer list did not accept the preview".into());
+        }
         self.drawn.push(Drawn {
             from,
             renderer,
@@ -309,10 +334,15 @@ impl Table {
         self.drawn = kept;
         for d in &gone {
             ops.clear(d.renderer);
-            if view != 0 {
-                ops.unregister(view, d.renderer);
+            // Never free a renderer while an unreadable or changed view
+            // could still hold its pointer.
+            if view == 0 || ops.unregister(view, d.renderer) {
+                ops.destroy(d.renderer);
+            } else {
+                crate::lua::log(
+                    "build previews: cannot detach renderer from the closing view".into(),
+                );
             }
-            ops.destroy(d.renderer);
         }
         gone.len()
     }
@@ -402,7 +432,11 @@ pub fn cost() -> Option<Cost> {
 struct Game {
     layout: Layout,
     create: unsafe extern "C-unwind" fn(usize) -> usize,
+    #[cfg(tpf3mp_inline_renderers)]
+    registration: render_list::Registration,
+    #[cfg(not(tpf3mp_inline_renderers))]
     add: unsafe extern "C-unwind" fn(usize, usize),
+    #[cfg(not(tpf3mp_inline_renderers))]
     remove: unsafe extern "C-unwind" fn(usize, usize),
     clear: unsafe extern "C-unwind" fn(usize, u8, u8, u8),
     destroy: unsafe extern "C-unwind" fn(usize, u32) -> usize,
@@ -431,14 +465,33 @@ impl Renderers for Game {
         // SAFETY: the factory the live CGameUI owns, on the GUI thread.
         unsafe { (self.create)(factory) }
     }
-    fn register(&self, view: usize, renderer: usize) {
-        // SAFETY: the live main component, a renderer it does not hold yet
-        // (the table registers each once).
-        unsafe { (self.add)(view, renderer) }
+    fn register(&self, view: usize, renderer: usize) -> bool {
+        // SAFETY: GUI thread, live main component, fresh renderer.
+        unsafe {
+            #[cfg(tpf3mp_inline_renderers)]
+            {
+                self.registration.set(view, renderer, true)
+            }
+            #[cfg(not(tpf3mp_inline_renderers))]
+            {
+                (self.add)(view, renderer);
+                true
+            }
+        }
     }
-    fn unregister(&self, view: usize, renderer: usize) {
-        // SAFETY: as register, a renderer it holds.
-        unsafe { (self.remove)(view, renderer) }
+    fn unregister(&self, view: usize, renderer: usize) -> bool {
+        // SAFETY: same thread at destructor entry, still a live view.
+        unsafe {
+            #[cfg(tpf3mp_inline_renderers)]
+            {
+                self.registration.set(view, renderer, false)
+            }
+            #[cfg(not(tpf3mp_inline_renderers))]
+            {
+                (self.remove)(view, renderer);
+                true
+            }
+        }
     }
     fn clear(&self, renderer: usize) {
         // Composing, as the game's own ProposalViewer clears: the view
@@ -858,8 +911,7 @@ pub unsafe fn install(
     at: &dyn Fn(&str) -> Result<usize, String>,
     detour: unsafe fn(*mut u8, *const u8) -> Result<usize, String>,
 ) -> String {
-    let why =
-        |error: String| format!("the others' build previews are not drawn (fail closed): {error}");
+    let why = |error: String| format!("3D build previews unavailable, using map outlines: {error}");
     let code = |name: &str| -> Option<Vec<u8>> {
         let address = at(name).ok()?;
         // SAFETY: an instruction the profile resolved and checked in this
@@ -873,8 +925,6 @@ pub unsafe fn install(
     let targets = (|| {
         Ok::<_, String>((
             at(CREATE_TARGET)?,
-            at(ADD_TARGET)?,
-            at(REMOVE_TARGET)?,
             at(CLEAR_TARGET)?,
             at(DESTROY_TARGET)?,
             at(FILL_TARGET)?,
@@ -883,8 +933,19 @@ pub unsafe fn install(
             at(GAME_UI_DTOR_TARGET)?,
         ))
     })();
-    let (create, add, remove, mut clear, mut destroy, fill, evaluate, call, dtor) = match targets {
+    let (create, mut clear, mut destroy, fill, evaluate, call, dtor) = match targets {
         Ok(targets) => targets,
+        Err(error) => return why(error),
+    };
+    #[cfg(tpf3mp_inline_renderers)]
+    // SAFETY: the loader verifies every byte in both instruction spans.
+    let registration = match unsafe { render_list::Registration::resolve(at) } {
+        Ok(registration) => registration,
+        Err(error) => return why(error),
+    };
+    #[cfg(not(tpf3mp_inline_renderers))]
+    let (add, remove) = match at(ADD_TARGET).and_then(|a| at(REMOVE_TARGET).map(|r| (a, r))) {
+        Ok(pair) => pair,
         Err(error) => return why(error),
     };
     // The terrain composition: every part, or no heights at all.
@@ -939,7 +1000,11 @@ pub unsafe fn install(
         Game {
             layout,
             create: std::mem::transmute(create),
+            #[cfg(tpf3mp_inline_renderers)]
+            registration,
+            #[cfg(not(tpf3mp_inline_renderers))]
             add: std::mem::transmute(add),
+            #[cfg(not(tpf3mp_inline_renderers))]
             remove: std::mem::transmute(remove),
             clear: std::mem::transmute(clear),
             destroy: std::mem::transmute(destroy),
@@ -1002,6 +1067,7 @@ mod tests {
     struct Record {
         calls: RefCell<Vec<String>>,
         next: Cell<usize>,
+        refuse: Cell<bool>,
     }
 
     impl Renderers for Record {
@@ -1013,15 +1079,17 @@ mod tests {
                 .push(format!("create {factory:#x} -> {r:#x}"));
             r
         }
-        fn register(&self, view: usize, renderer: usize) {
+        fn register(&self, view: usize, renderer: usize) -> bool {
             self.calls
                 .borrow_mut()
                 .push(format!("register {view:#x} {renderer:#x}"));
+            !self.refuse.get()
         }
-        fn unregister(&self, view: usize, renderer: usize) {
+        fn unregister(&self, view: usize, renderer: usize) -> bool {
             self.calls
                 .borrow_mut()
                 .push(format!("unregister {view:#x} {renderer:#x}"));
+            !self.refuse.get()
         }
         fn clear(&self, renderer: usize) {
             self.calls.borrow_mut().push(format!("clear {renderer:#x}"));
@@ -1031,6 +1099,23 @@ mod tests {
                 .borrow_mut()
                 .push(format!("destroy {renderer:#x}"));
         }
+    }
+
+    #[test]
+    fn registration_failure_does_not_leave_a_dangling_renderer() {
+        let ops = Record::default();
+        let mut table = Table::default();
+        ops.refuse.set(true);
+        assert!(table.renderer_for(&ops, player(1), 1, 2, 3).is_err());
+        assert!(table.drawn.is_empty());
+        assert_eq!(ops.calls.borrow().last().unwrap(), "destroy 0x100");
+
+        ops.refuse.set(false);
+        table.renderer_for(&ops, player(1), 1, 2, 3).unwrap();
+        ops.refuse.set(true);
+        ops.calls.borrow_mut().clear();
+        table.teardown(&ops, 1, 3);
+        assert_eq!(*ops.calls.borrow(), ["clear 0x200", "unregister 0x3 0x200"]);
     }
 
     fn player(n: u8) -> PlayerId {
@@ -1067,11 +1152,29 @@ mod tests {
                 0xf0,
             ),
         ];
+        // Exercise the historical instructions independently of the
+        // selected profile, then build the same fields with its opcodes.
+        let fields = [
+            GAME_UI_FIELD,
+            FACTORY_FIELD,
+            MAIN_VIEW_FIELD,
+            MODEL_DATA_FIELD,
+            UPLOAD_FIELD,
+        ];
+        let historical: [&[u8]; 5] = [
+            &[0x48, 0x89, 0x83],
+            &[0x49, 0x8D, 0x84, 0x24],
+            &[0x49, 0x89, 0x8C, 0x24],
+            &[0x48, 0x8B, 0x89],
+            &[0x80, 0xB9],
+        ];
+        for ((_, bytes, expected), opcode) in anchors.iter().zip(historical) {
+            assert_eq!(field_after(bytes, opcode), Some(*expected));
+        }
         let code = |name: &str| {
-            anchors
-                .iter()
-                .find(|(n, _, _)| *n == name)
-                .map(|(_, bytes, _)| bytes.to_vec())
+            let (_, _, field) = anchors.iter().find(|(n, _, _)| *n == name)?;
+            let (_, opcode) = fields.iter().find(|(n, _)| *n == name)?;
+            Some([*opcode, &u32::try_from(*field).unwrap().to_le_bytes()].concat())
         };
         let layout = Layout::read(&code).unwrap();
         assert_eq!(
@@ -1246,6 +1349,31 @@ mod tests {
         let rel = (0x396a00_i64 - 0x7bbb92_i64) as i32;
         code.extend_from_slice(&rel.to_le_bytes());
         code
+    }
+
+    #[test]
+    fn steam_40464_reads_the_view_terrain_upload_in_rbx() {
+        let code = [
+            0x80, 0xBB, 0xE8, 0, 0, 0, 1, 0x75, 0x1D, 0x48, 0x8B, 0x4B, 0x48, 0x44, 0x0F, 0xB6,
+            0x83, 0xEB, 0, 0, 0, 0xBA, 0x28, 0x1B, 0, 0, 0x48, 0x03, 0x93, 0xB0, 1, 0, 0, 0xE8,
+            0x8C, 0x7A, 0x93, 0xFF, 0x80, 0xBB,
+        ];
+        assert_eq!(
+            Upload::read(&code, 0xb92f8e),
+            Some(Upload {
+                upload: 0xe8,
+                state: 0x1b0,
+                list: 0x1b28,
+                flag: 0xeb,
+                terrain: 0x48,
+                apply: 0x4caa40
+            })
+        );
+        for i in [1, 6, 7, 8, 11, 16, 21, 28, 33] {
+            let mut changed = code;
+            changed[i] ^= 1;
+            assert_eq!(Upload::read(&changed, 0xb92f8e), None, "byte {i}");
+        }
     }
 
     #[test]

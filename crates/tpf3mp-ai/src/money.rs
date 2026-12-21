@@ -51,31 +51,18 @@ impl Books {
     }
 }
 
-/// The payment each month that pays back `amount` in `months` at `rate` a
-/// month: an annuity, as the room charges a loan (companies.lua, `annuity`).
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-pub fn annuity(amount: i64, rate: f64, months: i64) -> i64 {
-    let months = months.max(1);
-    if rate <= 0.0 {
-        return (amount + months - 1) / months;
-    }
-    let a = amount as f64;
-    let n = i32::try_from(months).unwrap_or(i32::MAX);
-    (a * rate / (1.0 - (1.0 + rate).powi(-n))).ceil() as i64
-}
-
-/// What an offered loan would take each month, the game's month `month`
-/// long in its milliseconds; none where that is unknown.
-#[allow(clippy::cast_precision_loss)]
+/// The regular instalment in companies.lua. The fee covers the entire
+/// term, and the game rounds principal and interest independently. Only
+/// the last instalment corrects the residuals.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub fn payment(offer: &LoanTerms, month: u32) -> Option<i64> {
-    if month == 0 || offer.amount <= 0 || offer.duration <= 0 {
+    if month == 0 || offer.amount <= 0 || offer.duration <= 0 || offer.percentage < 0 {
         return None;
     }
     let months = (offer.duration as f64 / f64::from(month)).round().max(1.0);
-    // A year's interest in millionths, a month's as a fraction.
-    let rate = offer.percentage as f64 / 1e6 / 12.0;
-    #[allow(clippy::cast_possible_truncation)]
-    Some(annuity(offer.amount, rate, months as i64))
+    let share = offer.amount as f64 / months;
+    let interest = share * (offer.percentage as f64 / 1e6);
+    Some((share.round() + interest.round()) as i64)
 }
 
 /// The loan to take, if any. To start, what its first lines need at the
@@ -186,12 +173,12 @@ mod tests {
 
     use super::*;
 
-    fn terms(amount: i64, months: i64, year_percent: i64) -> LoanTerms {
+    fn terms(amount: i64, months: i64, term_percent: i64) -> LoanTerms {
         LoanTerms {
             kind: Text::new("Large").unwrap(),
             amount,
             duration: months * 121_750,
-            percentage: year_percent * 10_000,
+            percentage: term_percent * 10_000,
             birth_day: None,
             cooldown_until: None,
             last_pay_day: None,
@@ -247,11 +234,12 @@ mod tests {
     }
 
     #[test]
-    fn a_loans_payment_is_the_rooms_annuity() {
-        // The room's: 27 million over 144 months at 10 % a year, 322,672
-        // a month as the long run's first loan (rate 0.00833 a month).
-        assert_eq!(payment(&terms(27_000_000, 144, 10), 121_750), Some(322_672));
-        assert_eq!(annuity(1_200, 0.0, 12), 100);
+    fn loans_cost_the_two_rounded_shares_shown_in_the_finance_window() {
+        assert_eq!(payment(&terms(27_000_000, 144, 10), 121_750), Some(206_250));
+        assert_eq!(payment(&terms(61_000_000, 216, 10), 121_750), Some(310_648));
+        assert_eq!(payment(&terms(1_200, 12, 0), 121_750), Some(100));
+        assert_eq!(payment(&terms(1_000, 3, 5), 121_750), Some(350));
+        assert_eq!(payment(&terms(500_000, 6, 5), 121_750), Some(87_500));
         assert_eq!(payment(&terms(500_000, 6, 5), 0), None, "a month unknown");
     }
 
@@ -270,7 +258,7 @@ mod tests {
         assert!(!books.covered());
         assert_eq!(offer_to_take(&losing, &books, true, 1.25), None);
         // Its lines earn 1.2 million a month over its loans' 300,000: the
-        // small loan's 84,000 a month is carried, the large one's 322,672
+        // small loan's 87,500 a month is carried, the large one's 206,250
         // too at 1.25 times over (900,000 spare).
         let earning = company(100_000, &[14_400_000], &[(20_000_000, 300_000)]);
         let books = Books::of(&earning);
@@ -279,9 +267,14 @@ mod tests {
             offer_to_take(&earning, &books, true, 1.25).map(|o| o.amount),
             Some(27_000_000)
         );
-        // At three times over, only the small one.
+        // At three times over the large loan still fits. At five
+        // times over only the small one fits.
         assert_eq!(
             offer_to_take(&earning, &books, true, 3.0).map(|o| o.amount),
+            Some(27_000_000)
+        );
+        assert_eq!(
+            offer_to_take(&earning, &books, true, 5.0).map(|o| o.amount),
             Some(500_000)
         );
     }

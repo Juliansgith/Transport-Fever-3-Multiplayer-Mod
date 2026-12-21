@@ -100,22 +100,6 @@ local COPIED_POLLS = 5
 -- seconds. Its errors show until they are gone.
 local NOTICE_POLLS = 20
 
--- Whether the save `name` is one of the hook's own copies of a room's world
--- (docs/HOOKS.md, "The room's world"), which it removes once their game
--- ends: never a world to start a room from.
-local function plainUint(value, maximum)
-	return value ~= nil and value:match("^%d+$") ~= nil
-		and (value == "0" or value:sub(1, 1) ~= "0")
-		and (#value < #maximum or (#value == #maximum and value <= maximum))
-end
-local function hookCopy(name)
-	local pid = name:match("^tpf3mp_room_(%d+)$")
-	if pid then return pid ~= "0" and plainUint(pid, "4294967295") end
-	local owner, event = name:match("^tpf3mp_(%d+)_(%d+)$")
-	return owner ~= "0" and plainUint(owner, "4294967295")
-		and plainUint(event, "18446744073709551615")
-end
-
 -- The request channel -------------------------------------------------------
 
 local function say(line)
@@ -172,6 +156,13 @@ local function fetchState()
 	return state, nil, reply
 end
 lobby.fetchState = fetchState
+
+-- An automatic load suspends the menu before the player can dismiss
+-- this window, leaving it above the game. Keep the news button available.
+function lobby.deferReleaseNotes()
+    local state = fetchState()
+    return state ~= nil and state.defer_release_notes == true
+end
 
 local function jsonString(text)
 	text = tostring(text or "")
@@ -1369,7 +1360,10 @@ function lobby.content(onClose, focus, onNewGame, onPick, onModHub, commonParams
 				end
 			end
 			local carried = hostChoiceRef:get()
-			if carried and owning and room.start and room.start.name == carried.save then
+			-- The launcher reports the file's stem. The original pick may
+			-- have included the extension. Never strip it before lookup.
+			if carried and owning and room.start and (room.start.name == carried.save
+				or room.start.name == carried.save:gsub("%.[sS][aA][vV]$", "")) then
 				hostChoiceRef:set(nil)
 				refusedS:set(act({ action = "choose_room_mods", mods = carried.mods, params = carried.params }))
 			end

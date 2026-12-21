@@ -434,6 +434,15 @@ struct State {
     recorder: Recorder,
 }
 
+impl State {
+    fn reset_world(&mut self) {
+        *self = Self {
+            recorder: Recorder::new(self.recorder.keep),
+            ..Self::default()
+        };
+    }
+}
+
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -494,14 +503,30 @@ pub fn note(step: Option<u64>, append: &Append, reordered: u64, entries: Option<
         return;
     }
     let line = trace_line(step, state.index, append, reordered, entries);
+    let trace = config.traced(step);
     if let Some(step) = step
         && config.record > 0
     {
+        if !trace {
+            state.recorder.push(step, line);
+            return;
+        }
         state.recorder.push(step, line.clone());
     }
-    if config.traced(step) {
+    if trace {
         drop(guard);
         crate::log::line(&line);
+    }
+}
+
+/// A shared load can rewind the room by thousands of steps. A future
+/// step at the front of the queue would prevent eviction during replay
+/// and carry the previous world's partial digest into the first window.
+pub fn reset_world() {
+    if enabled()
+        && let Some(state) = state().as_mut()
+    {
+        state.reset_world();
     }
 }
 
@@ -681,6 +706,28 @@ mod tests {
         let long = vehicle(1, (0..10).map(|i| (100, i, 1)).collect());
         assert!(trace_line(Some(1), 1, &long, 0, None).contains("edges 10 100/0/1,"));
         assert!(trace_line(Some(1), 1, &long, 0, None).contains("100/7/1,+2 reordered"));
+    }
+
+    #[test]
+    fn a_replay_does_not_mix_old_traffic_with_the_loaded_world() {
+        let mut state = State {
+            recorder: Recorder::new(3),
+            step: Some(18950),
+            index: 10,
+            ..State::default()
+        };
+        state.digest.note(&person(1), 0);
+        state.recorder.push(18950, "live".into());
+        state.reset_world();
+        assert_eq!(state.step, None);
+        assert_eq!(state.index, 0);
+        assert_eq!(state.digest.set, Digest::default().set);
+        for step in 13550..=13553 {
+            state.recorder.push(step, "replay".into());
+        }
+        let (span, lines) = state.recorder.take();
+        assert_eq!(span, Some((13551, 13553)));
+        assert_eq!(lines, vec!["replay"; 3]);
     }
 
     #[test]

@@ -102,6 +102,23 @@ polyline travel:
   re-adds between two existing nodes as part of the command, rebuilt with its
   own properties rather than the new road's.
 
+### Upgrading an existing street
+
+Replacing the lanes of a town street must leave its curve intact. On
+build 40464 a sub-millimetre change made the engine remove and recreate
+two neighbouring buildings during an electric tram upgrade (#236). For
+a replacement with the same directed nodes and template, compare both
+end positions and both tangents with the existing edge at the wire's
+millimetre precision. When all four match, reuse the edge's exact values.
+The normal construction, clearance and price checks still run. See the
+[measured bills](../investigation/UPDATE_40464_2026-12-20.md).
+
+When a road replaces an existing node with a new junction, let the game
+simplify the street graph before it checks for adjacent buildings
+(`Context.cleanupStreetGraph`). Keep this separate from upgrades in
+place, track placement and construction edits. The normal road estimate
+can still differ slightly from the final bill.
+
 ### Resolving a vertex on the receiver
 
 Each instance resolves every vertex against its own world, in this order

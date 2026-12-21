@@ -39,6 +39,7 @@ LOBBY_PAGE = '''-- TPF3-MP: the Multiplayer page, shown over the main menu while
 -- (title-icon-only): their node refs must stay attached, or the game
 -- stops ("Could not initialize all node refs", 2026-10-04).
 local record LobbyModule
+	deferReleaseNotes : function() : boolean
 	prepareNewWorld : function()
 	content : function(onClose : function(), focus : string, onNewGame : function(), onPick : function(), onModHub : function(), commonParams : CommonMenuParams) : TreeNodeId
 	beginPick : function(setPage : any) : boolean
@@ -254,6 +255,8 @@ def build(source_text):
          'pcall(debugPrint, "[tpf3mp] main menu: TPF3-MP main_page.tl is in effect")\n')
     edit('ug_require "configs/deluxe_content.lua"', 'ug_require "::/gui/menu/configs/deluxe_content.lua"')
     edit('ug_require "releasenotes_window.tl"', 'ug_require "::/gui/menu/releasenotes_window.tl"')
+    edit('local startWithReleaseNotes = mainPageParams.params and mainPageParams.params.startWithReleaseNotes or false',
+         'local startWithReleaseNotes = mainPageParams.params and mainPageParams.params.startWithReleaseNotes and not lobby.deferReleaseNotes() or false')
     edit('local GameEditionTextMainPage = react.RegisterRecipe(',
          LOBBY_PAGE + 'local GameEditionTextMainPage = react.RegisterRecipe(')
     edit('	if titleIconOnlyState:old() then\n		react.setStyleClasses("title-icon-only")', SHOW)
@@ -330,7 +333,7 @@ def build(source_text):
     # A leading-slash path is resolved against the requiring file's root, which
     # for the mod's copy is tpf3mp_1::/; name the game's root explicitly.
     text = re.sub(r'"/(gui|scripts|base|mission)/', lambda m: '"::/' + m.group(1) + '/', text)
-    return text
+    return "\n".join(line.rstrip() for line in text.split("\n"))
 
 
 def main():

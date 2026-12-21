@@ -158,9 +158,10 @@ impl Clock {
 }
 
 /// The profile target: `UI::CGameUI::GameStep`'s call of `CGame::Step`
-/// (40425 `0x65f26c`), redirected to [`game_step`].
+/// (40425 `0x65f26c`, 40444 `0x65faa2`), redirected to [`game_step`].
 pub const STEP_CALL_TARGET: &str = "UI::CGameUI::GameStep/CGame::Step call";
-/// `CGame::Step`'s first instructions on 40425 (`0x11f400`), up to its
+/// `CGame::Step`'s first instructions on 40425 (`0x11f400`) and 40444
+/// (`0x11f7e0`, the same bytes), up to its
 /// `add [m_data + totalTime], rdx`: the `dt` the redirect changes is the
 /// one added to the vehicles' clock, in µs.
 pub const STEP_BYTES: [u8; 31] = [
@@ -220,13 +221,22 @@ fn install_clock_at(at: usize) -> String {
     let call = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
     let rel = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
     let target = (at as isize + 5 + rel as isize) as usize;
-    if call[0] != 0xE8 || !crate::image::readable(target, STEP_BYTES.len()) {
+    // Build 40464: save rsi/rdi/rbx, load [rcx+1f8], add dt at +1a0.
+    let expected: &[u8] = if crate::build_data::native::GAME_BUILD == 40464 {
+        &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x81, 0xf8,
+            0x01, 0, 0, 0x48, 0x01, 0x90, 0xa0, 0x01, 0, 0,
+        ]
+    } else {
+        &STEP_BYTES
+    };
+    if call[0] != 0xE8 || !crate::image::readable(target, expected.len()) {
         return format!(
             "frame pacing's clock: the game's ({STEP_CALL_TARGET} at {at:#x} is no call it reads)"
         );
     }
     // SAFETY: readable bytes of the call's target; only read.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, STEP_BYTES.len()) } != STEP_BYTES {
+    if unsafe { std::slice::from_raw_parts(target as *const u8, expected.len()) } != expected {
         return format!(
             "frame pacing's clock: the game's ({STEP_CALL_TARGET} at {at:#x} reaches {target:#x}, not CGame::Step as checked)"
         );
@@ -395,14 +405,14 @@ mod tests {
     #[test]
     fn the_profile_names_the_step_call() {
         let profile = tpf3mp_hookcore::profile::Profile::from_toml(include_str!(
-            "../../../profiles/tf3_build40425_steam_windows/hooks.toml"
+            "../../../profiles/tf3_build40444_steam_windows/hooks.toml"
         ))
         .unwrap();
         let target = profile
             .targets
             .iter()
             .find(|target| target.name == STEP_CALL_TARGET)
-            .expect("the 40425 profile names the call");
+            .expect("the 40444 profile names the call");
         assert!(!target.required);
         assert_eq!(target.prologue, vec![0xE8], "a call of CGame::Step");
     }

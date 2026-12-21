@@ -1508,11 +1508,14 @@ impl<G: RoomGate> StepDriver<G> {
             }),
         };
         let event = saving.event;
+        // Include the game, waiting for its answer and moving the file.
+        // Transfer to the other players starts after this timer.
+        let save_ms = saving.since.elapsed().as_millis();
         self.saving = None;
         match &outcome {
-            Ok(()) => self
-                .log
-                .push(format!("saved the world for the room (event {event})")),
+            Ok(()) => self.log.push(format!(
+                "saved the world for the room (event {event}) save_ms={save_ms}"
+            )),
             Err(reason) => self.log.push(format!(
                 "the world was not saved for the room (event {event}): {reason}"
             )),
@@ -1565,13 +1568,14 @@ impl<G: RoomGate> StepDriver<G> {
             return false;
         }
         let next_step = loading.next_step;
+        let load_ms = now.saturating_duration_since(loading.since).as_millis();
         self.loading = None;
         if let Err(error) = self.gate.loaded(next_step) {
             self.hold(format!("taking the room's world: {error}"));
             return false;
         }
         self.log.push(format!(
-            "playing the room's world from its save, from step {next_step}"
+            "playing the room's world from its save, from step {next_step} load_ms={load_ms}"
         ));
         self.world_loaded(next_step);
         true
@@ -1580,6 +1584,7 @@ impl<G: RoomGate> StepDriver<G> {
     /// The room's world is loaded and runs `next_step` next: the reseed and
     /// the order measurement number updates by the room's steps from here.
     fn world_loaded(&mut self, next_step: u64) {
+        crate::roadtrace::reset_world();
         crate::persons::freed_ids::trace::reset_world();
         crate::industries::reset_world();
         self.next_step = Some(next_step);
@@ -3259,6 +3264,16 @@ pub(crate) mod tests {
             "saved and reported: the steps go on"
         );
         assert_eq!(d.gate.saves, vec![Ok(())]);
+        let timings: Vec<_> = d
+            .take_log()
+            .into_iter()
+            .filter_map(|line| {
+                line.strip_prefix("saved the world for the room (event 7) save_ms=")
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(timings.len(), 1);
+        assert!(timings[0].parse::<u128>().is_ok());
         assert!(
             !written.exists() && wanted.exists(),
             "moved to the room's file"
@@ -3312,7 +3327,7 @@ pub(crate) mod tests {
         assert!(
             d.take_log()
                 .iter()
-                .any(|line| line.contains("from its save, from step 101"))
+                .any(|line| line.contains("from its save, from step 101 load_ms="))
         );
     }
 

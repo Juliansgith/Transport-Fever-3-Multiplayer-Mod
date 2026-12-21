@@ -246,9 +246,11 @@ Dev C (building):
 
 **Test A** (the gate to Part 3):
 
-- [ ] Two players each build 20 roads and tracks, crossing each other's;
-  lanes match at every checkpoint.
-- [ ] 60 in-game days without divergence.
+- [x] Two players each build 20 roads and tracks, crossing each other's.
+  Lanes match at every checkpoint (40464, v160fleet02, 858 windows).
+- [x] 60 in-game days without divergence. See
+  [the 40464 fleet runs](../investigation/UPDATE_40464_2026-12-20.md).
+  The guest restart in v160fleet05 was a clean exit.
 - [ ] *Added:* vehicles leaving a depot a few millimetres to 30 cm apart
   in each game. *Cause found:* the depot sets a leaving vehicle back by its
   entity id, and a game that kept its world numbers entities differently
@@ -479,7 +481,7 @@ Dev C:
   (towns, industries, network, stations, camera, click to move, companies
   and industry types); then the terrain picture rendered by the hook; in a
   room, other players' cameras and builds.
-- [ ] *Added* (proposed by tearded, 2026-10-02, for the owner): other
+- [x] *Added* (proposed by tearded, 2026-10-02, for the owner): other
   players' build previews in the game, as TpF2 Multiplayer showed them:
   what a player's road, track, station or building tool shows before the
   click, the others see in 3D, in the game's own blue or red, while it
@@ -487,8 +489,9 @@ Dev C:
   The transport (protocol 17, bridge 24) and the hook's
   `UI::BuilderRenderer` for each other member on build 40408 are built
   (the game's own `ProposalViewer` fails fatally outside a tool's action)
-  (investigation/TPF3_BUILD_PREVIEWS_2026-10-02.md). Tick once seen in the
-  real game.
+  (investigation/TPF3_BUILD_PREVIEWS_2026-10-02.md). Seen in two games on
+  40464 in [v160fleet07 and 08](../investigation/UPDATE_40464_2026-12-20.md),
+  including simultaneous tools, a rejected site and a modded roundhouse.
 - [ ] *Changed:* (D17, the hold lifted by the owner on 2026-09-30): the
   room in the game. The main menu's Multiplayer window connects, creates
   and joins rooms, shows the players and their ready marks, chats and

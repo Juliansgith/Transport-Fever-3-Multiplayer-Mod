@@ -110,7 +110,12 @@ has, from each place the game keeps them (`tpf3mp_modscan::roots`):
 
 A mod is found by its `mod.json`'s `modId`, else its folder's name. A save
 lists a Mod Hub mod by its `modId`, the mod.io number only as its hub id
-(SEEN, below).
+(SEEN, below). A `mod.json`, and each of mod.io's own files read here, may
+start with a UTF-8 byte order mark, which the game reads past (SEEN,
+2026-11-08: the Curved Railway Station's revision 2 from the Mod Hub,
+loaded by its `modId`); the scan reads past it too. Until then it found
+that mod by its folder's number, and a room asking for it called it
+missing.
 
 ### Where Mod Hub keeps its downloads
 
@@ -644,6 +649,25 @@ for three reasons, and all three are needed:
    game's `guiUpdate` would send the same build. Only the game whose player
    placed the first signal may hand it to the room, as the build tools'
    clicks are (HOOKS.md, "The build tools").
+
+### Shared mods on Windows Steam 40464
+
+In two local games with an existing fleet, v1.6.0 carried these builds.
+Install the same releases in both games and enable them on the room
+save's Mods tab. These checks cover the listed operations only.
+
+| Mod | Installed revision | Observed in the room |
+|---|---:|---|
+| Parallel Tracks | 4 | Each player laid a main track and three parallel tracks. Each group went through once. |
+| Auto Signals | 5 | The guest set 200 m spacing. Two further path signals were added along their line. |
+| Roundhouse with turntable | 4 | Changing the stalls from 2 left and 1 right to 5 left and 3 right updated the other player's preview. The nine-place depot survived a guest restart. |
+| Bus And Truck Bay | 39 | A small street with bus bays and two stops on opposite sides after rejoining. |
+
+See the [40464 test runs](../investigation/UPDATE_40464_2026-12-20.md).
+Auto Signals and Automatic Signal Spacing are separate mods. Timetables
+was unavailable for these runs. Its earlier evidence above is for other
+game builds. Parallel track proposals that also remove existing road
+segments still require a separately checked crossing path.
 
 ### Parallel Tracks, Parallel Roads, Auto Signals
 

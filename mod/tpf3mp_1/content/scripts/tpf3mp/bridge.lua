@@ -297,6 +297,14 @@ function Link:note(key, value)
 	return nil
 end
 
+-- Both GUI states can post to the same game bar. Advance the last
+-- sequence number so repeated refusals are visible across windows.
+function Link:notify(text)
+	local key = "tpf3mp.notice"
+	local n = tonumber((self:note(key) or ""):match("^(%d+)")) or 0
+	self:note(key, tostring(n + 1) .. "\t" .. text)
+end
+
 -- What the hook asks of the game, once: { save = name }, { load = name },
 -- or nil.
 function Link:poll()
@@ -494,6 +502,21 @@ function Link:previews()
 	local ok, changes = pcall(self.native.previews)
 	if not ok or type(changes) ~= "table" then return {} end
 	return changes
+end
+
+-- Optional build capability. Older hooks have no query, so keep trying
+-- their renderer. Its installation is fixed for the lifetime of a link.
+function Link:canDrawPreview()
+	if self.hasRenderer == nil then
+		local check = self.native.canDraw
+		if type(check) == "function" then
+			local ok, installed = pcall(check)
+			self.hasRenderer = ok and installed == true
+		else
+			self.hasRenderer = true
+		end
+	end
+	return self.hasRenderer
 end
 
 -- In the GUI: draws member `from`'s preview, the proposal `proposal` with

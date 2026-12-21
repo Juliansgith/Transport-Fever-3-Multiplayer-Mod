@@ -168,6 +168,10 @@ pub fn checkpoint_line(step: u64, counters: Result<Counters, &str>) -> String {
 /// Reads both counters through the game's getters, from the `CGameTime`
 /// the step's speed call was made on. Every read is checked first.
 pub fn read_counters(game_time: usize) -> Result<Counters, &'static str> {
+    if crate::build_data::native::GAME_BUILD == 40464 && game_time != 0 {
+        return crate::netread::counters_40464(game_time)
+            .map_err(|_| "cannot read the current GameTime component");
+    }
     let tick = TICK_GETTER.load(Ordering::Acquire);
     let update = UPDATE_GETTER.load(Ordering::Acquire);
     if tick == 0 || update == 0 {
@@ -328,7 +332,13 @@ mod tests {
 
     #[test]
     fn the_layout_is_the_release_builds() {
-        assert_eq!(check_layout(0x159412, 0xbace10, 0xbace99), Ok(()));
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(check_layout(0x156e1f, 0x118b190, 0x118b25a), Ok(()));
+            assert!(check_layout(0x156e1f, 0x118b190, 0x118b25b).is_err());
+            assert!(check_layout(0x118b200, 0x118b190, 0x118b25a).is_err());
+        } else {
+            assert_eq!(check_layout(0x159412, 0xbace10, 0xbace99), Ok(()));
+        }
         assert!(check_layout(0x159412, 0xbace10, 0xbace9a).is_err());
         assert!(check_layout(0x159412, 0xbace99, 0xbace10).is_err());
         assert!(check_layout(0xbace20, 0xbace10, 0xbace99).is_err());
@@ -381,6 +391,18 @@ mod tests {
         };
         assert_eq!(target(SITE).prologue, vec![0xE8], "the call itself");
         assert_eq!(target(ADVANCE_TICK).prologue, TICK_BYTES.to_vec());
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert!(
+                target(ADVANCE).required && target(SITE).required && target(ADVANCE_TICK).required
+            );
+            assert!(
+                !profile
+                    .targets
+                    .iter()
+                    .any(|t| t.name == GET_TICK_COUNT || t.name == GET_UPDATE_COUNT)
+            );
+            return;
+        }
         for name in [ADVANCE, GET_TICK_COUNT, GET_UPDATE_COUNT] {
             assert!(!target(name).prologue.is_empty(), "{name}");
             assert!(!target(name).required, "{name} is optional");

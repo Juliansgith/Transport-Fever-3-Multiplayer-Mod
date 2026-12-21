@@ -359,6 +359,80 @@ local function show(link, make, draw, from, action)
 	return ms
 end
 
+-- A game without the optional native renderer can still mark where a
+-- teammate is building. Use the GUI's terrain overlays directly from the
+-- portable action. Never evaluate, execute or block a build for an outline.
+-- Bound both allocations and draw calls per member, including huge routes.
+local outlines = {}
+local MAX_STRIPS = 24
+
+local function outline(action)
+	local mission = api.gui and api.gui.mission
+	if not (mission and mission.removeZone and mission.setZone and mission.setZoneCircle) then
+		return nil, "this game has no map overlays"
+	end
+	local road = action.BuildRoad or action.BuildTrack
+	if road and road.polyline then
+		local poly = road.polyline
+		local strips = {}
+		local n = #poly.links
+		local count = math.min(MAX_STRIPS, n)
+		for i = 1, count do
+			local index = count == 1 and 1 or 1 + math.floor((i - 1) * (n - 1) / (count - 1))
+			local edge = poly.links[index]
+			local a = edge.position0 or poly.vertices[edge.from + 1].pos
+			local b = edge.position1 or poly.vertices[edge.to + 1].pos
+			local dx, dy = b.x - a.x, b.y - a.y
+			local length = math.sqrt(dx * dx + dy * dy)
+			if length >= 0.1 then
+				local x, y = -dy * 4 / length, dx * 4 / length
+				local vec = api.type.Vec2f.new
+				strips[#strips + 1] = {
+					vec(a.x + x, a.y + y), vec(b.x + x, b.y + y),
+					vec(b.x - x, b.y - y), vec(a.x - x, a.y - y),
+				}
+			end
+		end
+		if #strips > 0 then return { strips = strips } end
+	end
+	local con, stop = action.BuildConstruction, action.PlaceStop
+	local p = (con and con.transform.origin) or (stop and stop.at)
+	if p then return { point = api.type.Vec2f.new(p.x, p.y), radius = con and 16 or 7 } end
+	return nil, "no position to show"
+end
+
+local function clearOutline(from)
+	local keys = outlines[from]
+	if not keys then return end
+	outlines[from] = nil
+	for _, key in ipairs(keys) do pcall(api.gui.mission.removeZone, key) end
+end
+
+local function drawOutline(from, kept)
+	clearOutline(from)
+	if not kept then return true end
+	local mission = api.gui.mission
+	local color = api.type.Vec4f.new(0.05, 0.80, 0.93, 0.60)
+	local item = kept.proposal
+	local keys = {}
+	outlines[from] = keys
+	for i = 1, item.point and 1 or #item.strips do
+		local key = "tpf3mp_preview_" .. from .. "_" .. i
+		keys[i] = key
+		local ok, why
+		if item.point then
+			ok, why = pcall(mission.setZoneCircle, key, item.point, item.radius, true, color, false, false)
+		else
+			ok, why = pcall(mission.setZone, key, item.strips[i], true, color, false, false)
+		end
+		if not ok then
+			clearOutline(from)
+			return nil, tostring(why)
+		end
+	end
+	return true
+end
+
 -- In the Multiplayer plugin, once a frame: takes what changed of the other
 -- members' previews and makes each into its proposal with
 -- `make(action, from)`, which answers the proposal, its context and the
@@ -368,6 +442,9 @@ end
 -- member's at most is drawn a call; one gone is cleared at once.
 -- Returns whether any changed.
 function previews.take(link, make, draw)
+	if link.canDrawPreview and not link:canDrawPreview() then
+		make, draw = outline, drawOutline
+	end
 	local changed = false
 	for _, change in ipairs(link:previews()) do
 		local from, action = change.from, change.action
@@ -441,6 +518,7 @@ end
 
 -- Forgets everything: a new world's GUI.
 function previews.reset()
+	for from in pairs(outlines) do clearOutline(from) end
 	showing, lookedAt, remote, said, saidCount, toldTools = nil, nil, {}, {}, 0, false
 	pending, dueAt = {}, {}
 	retriedAt = nil

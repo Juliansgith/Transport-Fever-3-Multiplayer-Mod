@@ -225,6 +225,31 @@ pub fn read_now() -> Result<Network, String> {
     network(&memory, engine, image)
 }
 
+/// 40464 inlines the counter getters. Use the same checked component-store
+/// walk as the network lane, including the paged case in CGameTime::Advance.
+pub(crate) fn counters_40464(time: usize) -> Result<crate::ticks::Counters, String> {
+    if time == 0 || time != crate::install::game_time_now() {
+        return Err("no current game time".into());
+    }
+    let (memory, engine, image) = engine_now()?;
+    let entity_ptr = read_array::<8>(&memory, time + 0x10, "GameTime entity pointer")?;
+    let entity = u32::from_le_bytes(read_array::<4>(
+        &memory,
+        usize::try_from(u64::from_le_bytes(entity_ptr)).map_err(|_| "invalid entity pointer")?,
+        "GameTime entity",
+    )?) as usize;
+    let store = Store::new(&memory, engine, image)?;
+    let kind = store.kind(0x5e5a3d8, 0x48, "GameTime")?;
+    let mut data = [0; 0x48];
+    if entity >= store.entities || !store.component_into(entity, &kind, &mut data)? {
+        return Err("no GameTime component".into());
+    }
+    Ok(crate::ticks::Counters {
+        tick_count: u32_at(&data, 0x3c),
+        update_count: u32_at(&data, 0x40),
+    })
+}
+
 /// The memory, the engine and the image of the game's step running now.
 fn engine_now() -> Result<(Process, usize, usize), String> {
     let game_time = crate::install::game_time_now();

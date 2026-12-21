@@ -444,10 +444,12 @@ or one fewer shows in a line's load and money only over the next weeks.
    the game's line window sets them, at most 600 s and 30 s more for a load:
    bus stops that waited none were left before anyone boarded, and no AI
    bus line carried a passenger in the long run of 2026-10-30.
-4. **Money** (`crates/tpf3mp-ai/src/money.rs`). A room's loans are paid
-   back each of the game's months as an annuity (`tpf3mp/companies.lua`,
-   \"loans\"); the company answer lists each loan it owes, what is left and
-   its monthly payment, and the game's month. It keeps four months of its
+4. **Money** (`crates/tpf3mp-ai/src/money.rs`). The monthly payment
+   matches the finance window. Divide principal by the term in months,
+   multiply this unrounded share by the full-term interest rate, then
+   round the two parts independently. The final instalment settles rounding
+   differences. The company reports outstanding principal and scheduled
+   payments for each loan. It keeps four months of its
    loans' payments in hand beyond its difficulty's reserve before it spends,
    and four months of what its lines lose where they lose money together.
    It borrows to start out (a founded company has no money) what its first

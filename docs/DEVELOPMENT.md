@@ -178,7 +178,9 @@ on the feature branch ([HOOKS.md](HOOKS.md#reviewing-the-native-data-for-a-game-
 
 For the combined process, use `tpfre update`: it snapshots an installed
 update or reads an existing archive, collects all archived file changes,
-script changes, profiled hook/function changes and independent blockers, then checks/tests and builds only when its
+script changes, profiled hook/function changes and independent blockers.
+Inspect the private review.json for omitted target names and changed
+command or event counts. The tool checks, tests and builds only when its
 exact reviewed native bundle is selected. Batch the diagnosed changes before
 rerunning; use `--check-only` for the initial analysis. See the
 [one-run command and reports](../tools/tpfre/README.md#one-update-run).
@@ -238,6 +240,23 @@ Build 40425 (Steam build ID 26129055, the update of 2026-10-24) likewise has
 `TPF3MP_GAME_ARCHIVE_40425`, checked whenever `native-build.txt` selects
 `tf3_build40425_steam_windows`; the 40423 variable stays for the commits
 released on 40423. Without it a 40425-selected commit fails verification.
+
+Build 40444 (Steam build ID 26643808, the update of 2026-11-20) has
+`TPF3MP_GAME_ARCHIVE_40444`, checked whenever `native-build.txt` selects
+`tf3_build40444_steam_windows`; the 40425 variable stays for the commits
+released on 40425. Without it a 40444-selected commit fails verification.
+
+Build 40464 (Steam build ID 27439096) selects the complete private archive
+in `TPF3MP_GAME_ARCHIVE_40464`. Keep the 40444 archive for v1.5.1. To run
+the binary checks locally, point `TPF3MP_TF3_BUILD40464_EXE` at the archived
+executable and run `cargo test -p tpf3mp-hookcore --test tf3_build40464_profile`.
+The [port notes](../investigation/UPDATE_40464_2026-12-20.md) describe the
+new layout and the real-game checks. The v1.6.0 profile also verifies
+the company viewers, line-list call, freed-ID tracing and the proposal
+renderer on this binary.
+Run the [active vehicle and rejoin checks](GAME_TESTING.md#next-desync-trial)
+when changing those paths. Every release still requires the
+private verification workflow on the selected commit.
 
 Set up the runner and repository variable in each repository before merging
 these release-workflow changes there. A runner registered to a fork and the
@@ -461,11 +480,11 @@ tpf3mp-launcher --server 127.0.0.1:29470 --name bob --auto-join --invite-file in
 tpf3mp-launcher --server 127.0.0.1:29470 --name cat --auto-join --invite-file invite.txt --auto-play
 ```
 
-With Transport Fever 3 itself (build 40425), two games run on one PC like
+With Transport Fever 3 itself (build 40464), two games run on one PC like
 this:
 
 ```sh
-tpf3mp-rig --players 2 --stagger 75 --wait-for-games --no-snapshots --server local     --game "<Steam>/steamapps/common/Transport Fever 3/TransportFever3.exe" --game-build 40425
+tpf3mp-rig --players 2 --stagger 75 --wait-for-games --no-snapshots --server local     --game "<Steam>/steamapps/common/Transport Fever 3/TransportFever3.exe" --game-build 40464
 ```
 
 - `--stagger 75` starts each game 75 s after the one before: two started at

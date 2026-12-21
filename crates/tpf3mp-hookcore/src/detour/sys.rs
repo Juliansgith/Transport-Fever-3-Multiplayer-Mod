@@ -106,6 +106,30 @@ mod imp {
         (base >= start && base.checked_add(len)? <= end).then_some(base)
     }
 
+    /// VirtualQuery starts at the queried page. Walking BaseAddress backwards
+    /// through a large image queries every page and repeatedly scans the rest
+    /// of the same region. Occupied pages belong to a single reservation up
+    /// to AllocationBase, even when individual protections differ.
+    fn preceding_address(info: &MEMORY_BASIC_INFORMATION) -> Option<usize> {
+        let start = info.BaseAddress as usize;
+        let allocation = info.AllocationBase as usize;
+        if info.State != MEM_FREE && allocation != 0 && allocation <= start {
+            allocation.checked_sub(1)
+        } else {
+            start.checked_sub(1)
+        }
+    }
+
+    #[test]
+    fn backwards_search_skips_a_whole_reservation_from_an_interior_page() {
+        let buffer = alloc(0x40000).unwrap();
+        let base = buffer.as_ptr() as usize;
+        let inside = query(base + 0x32000).unwrap();
+        assert_eq!(inside.BaseAddress as usize, base + 0x32000);
+        assert_eq!(preceding_address(&inside), Some(base - 1));
+        assert_eq!(preceding_address(&query(0).unwrap()), None);
+    }
+
     /// A read-write buffer within [`NEAR`] of `target`, walking the free
     /// regions below it and then above it; anywhere if none is free.
     pub fn alloc_near(target: usize, len: usize) -> Result<ExecBuffer, DetourError> {
@@ -120,7 +144,7 @@ mod imp {
             {
                 return Ok(buffer);
             }
-            let Some(below) = (info.BaseAddress as usize).checked_sub(1) else {
+            let Some(below) = preceding_address(&info) else {
                 break;
             };
             address = below;

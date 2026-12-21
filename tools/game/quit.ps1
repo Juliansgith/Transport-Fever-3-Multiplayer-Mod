@@ -11,7 +11,7 @@
 # the window's size differs from the one they were read on
 # (docs/GAME_TESTING.md).
 param([string[]]$GamePids, [string]$QuitAt = "314,726", [string]$DesktopAt = "1177,726",
-  [string]$ResumeAt = "314,352")
+  [string]$ResumeAt = "314,352", [switch]$DesktopFromConsole)
 . "$PSScriptRoot\env.ps1"
 # "1234,5678" from powershell -File, or an array from a script.
 $GamePids = @($GamePids | ForEach-Object { $_ -split "," } | Where-Object { $_ } | ForEach-Object { [int]$_ })
@@ -22,6 +22,15 @@ function Running([int]$gp) {
   return [bool]($p -and $p.ProcessName -eq "TransportFever3")
 }
 foreach ($gp in $GamePids) {
+  # Opt-in recovery for a stuck menu overlay blocking Return to Desktop.
+  # Use only on the owned rig with its developer console closed. This is
+  # the desktop button's own app callback, not an engine command.
+  if ($DesktopFromConsole) {
+    if (Running $gp) {
+      & $g console 'app.quit(true)' -GamePid $gp -Open | Out-Null
+    }
+    continue
+  }
   for ($try = 1; $try -le 3 -and (Running $gp); $try++) {
     if ($try -gt 1) {
       # Quit was greyed: the game resumed so its save finishes, then asked

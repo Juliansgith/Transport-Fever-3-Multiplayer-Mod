@@ -22,7 +22,11 @@ local table_util = ug_require "::/scripts/table_util.tl" as TableUtil
 -- TPF3-MP: the game log shows the copy is in effect, even if nothing is clicked.
 pcall(debugPrint, "[tpf3mp] main menu: TPF3-MP main_page.tl is in effect")
 
-local ModManagementStatusMainPage = react.RegisterRecipe("ModManagementStatusMainPage", function() : TreeNodeId
+local record ModManagementStatusMainPageParams
+	calloutContainerRef : ReactRefWrapApi0<CalloutApi>
+end
+
+local ModManagementStatusMainPage = react.RegisterRecipe("ModManagementStatusMainPage", function(params : ModManagementStatusMainPageParams) : TreeNodeId
 	local remoteModhub = mod_manager_react_util.getModPublishBackendId()
 
 	local modManagementBusyState = engine_react_util.useStepState(function() : boolean
@@ -31,15 +35,17 @@ local ModManagementStatusMainPage = react.RegisterRecipe("ModManagementStatusMai
 			return false
 		end
 
-		return api.modhub.getModManagementState(remoteModhub).busy
+		return mod_manager_react_util.isModManagementActive(api.modhub.getModManagementState(remoteModhub))
 	end)
 
 	return gui_react_util.makeHorizontalBox({
 		modManagementBusyState:old() and mod_manager_react_util.ModManagementStatus {
 			context = {
-				backendId = remoteModhub
+				backendId = remoteModhub,
+				calloutContainerRef = params.calloutContainerRef,
 			},
 			upload = false,
+			calloutBelow = true,
 		} or nil
 	})
 end)
@@ -79,6 +85,7 @@ end)
 -- (title-icon-only): their node refs must stay attached, or the game
 -- stops ("Could not initialize all node refs", 2026-10-04).
 local record LobbyModule
+	deferReleaseNotes : function() : boolean
 	prepareNewWorld : function()
 	content : function(onClose : function(), focus : string, onNewGame : function(), onPick : function(), onModHub : function(), commonParams : CommonMenuParams) : TreeNodeId
 	beginPick : function(setPage : any) : boolean
@@ -186,7 +193,7 @@ local DelayUntilClickable : {DelayUntilClickableKey : number} = {
 }
 
 return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<MainPageParam>) : TreeNodeId
-	local startWithReleaseNotes = mainPageParams.params and mainPageParams.params.startWithReleaseNotes or false
+	local startWithReleaseNotes = mainPageParams.params and mainPageParams.params.startWithReleaseNotes and not lobby.deferReleaseNotes() or false
 
 	local titleIconOnlyState = react.useState(startWithReleaseNotes)
 	local showReleaseNotesWhenReadyRef = react.useRef(startWithReleaseNotes)
@@ -207,7 +214,7 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 
 	local cardWrapRef = react.useNodeRef()
 	local showReleaseNotes = function()
-		local pos = api.type.Vec2f.new(0.5, 0.5)
+		local pos = cardWrapRef:get() and cardWrapRef:get():getPosition(0.5, 0)
 		showReleaseNotesWhenReadyRef:set(false)
 		titleIconOnlyState:set(true)
 		mainPageParams.commonParams.showReleaseNotes(true, function()
@@ -299,7 +306,7 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 			},
 		}
 	end
-	
+
 	local vBox = function(children : {TreeNodeId}, class? : string, ref? : ReactRefWrap) : TreeNodeId
 		if ref then
 			return builtin.Component(react.ref(ref), {
@@ -540,7 +547,7 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 				end
 				return false
 			end
-			
+
 			local hasSavegameErrors = checkForSavegameErrors(errorTypes)
 			local continueOld = continueState:old()
 			local dataOld = dataContinueState:old()
@@ -597,15 +604,15 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 		end
 	end
 
-	-- local notifications = button_react_util.makeIconButton(nil, "::/gui/menu/icons/news_50.tga",
-	-- 	function()
-	-- 		if clickAllowed("TopBar") then
-	-- 			showReleaseNotes()
-	-- 		end
-	-- 	end, _("Check the Latest Release Notes"))
+	local notifications = button_react_util.makeIconButton(nil, "::/gui/menu/icons/news_50.tga",
+		function()
+			if clickAllowed("TopBar") then
+				showReleaseNotes()
+			end
+		end, _("Check the Latest Release Notes"))
 
 	local profile = menu_util.UserProfile()
-	
+
 	local achievements = button_react_util.makeIconButton(nil, "::/gui/menu/icons/achievements_50.tga", function()
 		if clickAllowed("TopBar") then
 			mainPageParams.commonParams.setPage("Achievements")
@@ -631,7 +638,7 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 			mainPageParams.commonParams.setPage("Credits")
 		end
 	end, _("Credits"))
-	
+
 	local exit = not api.util.isConsoleMode() and button_react_util.makeIconButton(nil, "::/gui/menu/icons/quit_50.tga", function()
 		if clickAllowed("TopBar") then
 			app.quit(false)
@@ -664,10 +671,10 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 		campaignSwapOffset,
 		campaignDisplayDuration
 	)
-	
+
 	local newGameCard = menu_icon_react_util.makeCardButton(
-		_("New Game"), 
-		function() 
+		_("New Game"),
+		function()
 			if clickAllowed("Cards") then
 				mainPageParams.commonParams.setPage("NewGame", { map = false })
 			end
@@ -697,7 +704,7 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 		loadGameImgIdx,
 		loadGameSwapOffset,
 		loadGameDisplayDuration,
-		"small-card, bottom-left" 
+		"small-card, bottom-left"
 	)
 
 	local modBrowserCard = menu_icon_react_util.makeCardButton(
@@ -706,12 +713,12 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 			if not clickAllowed("Cards") then
 				return
 			end
-			
+
 			if not mod_manager_react_util.checkModManagerAccess(mainPageParams.commonParams.windowContainer:get():getApi()) then
 				return
 			end
 
-			mainPageParams.commonParams.setPage("ModManager") 
+			mainPageParams.commonParams.setPage("ModManager")
 		end,
 		function(x : number, y : number) -- onAttention
 			mainPageParams.commonParams.triggerBackgroundEvent(api.type.Vec2f.new(x, y))
@@ -907,14 +914,14 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 			tutorialImgIdx,
 			nil, -- imageSwapOffsetSeconds
 			nil, -- displayDurationSeconds
-			"small-card, load-savegame-sound" 
+			"small-card, load-savegame-sound"
 		)
 	end
 
 	local cardWrap = vBox({
 		hBox({ vBox({ -- TPF3-MP: the game's cards, then the Multiplayer column
 		hBox({
-			newGameCard, 
+			newGameCard,
 			modBrowserCard and vBox({
 				mapEditorCard,
 				modBrowserCard
@@ -943,20 +950,20 @@ return react.RegisterRecipe("MainPage", function(mainPageParams : MenuPageParam<
 		},
 		cardWrap,
 	}, "level0", toSelect)
-	
+
 	return menu_icon_react_util.makePage(nil, nil, nil, nil, {
 		makeFloatChild({0.5, 0.0}, hBox({
 			vBox({
 				profile,
 				GameEditionTextMainPage(gameEditionParamState:old(), nil),
-				ModManagementStatusMainPage(),
+				ModManagementStatusMainPage{ calloutContainerRef = mainPageParams.commonParams.calloutContainerRef },
 			}, "left"),
 			vBox({
 				hBox({
-					--notifications, 
+					notifications,
 					gui_react_util.makeHorizontalSpacer(),
 					multiplayer, -- TPF3-MP
-					settings, 
+					settings,
 					achievements,
 					credits,
 					exit,

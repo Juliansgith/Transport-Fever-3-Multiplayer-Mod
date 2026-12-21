@@ -9,6 +9,11 @@ with your friends in one world, each with your own company or sharing one.
 > [release notes](https://github.com/Juliansgith/Transport-Fever-3-Multiplayer-Mod/releases)
 > for supported actions and remaining playtest checks.
 
+This branch targets **Transport Fever 3 build 40464** on Steam for
+Windows (Steam build 27439096). The [v1.6.0 candidate notes](docs/RELEASE_NOTES_1.6.0.md)
+list the tested actions and remaining checks. Players still on build 40444
+should use v1.5.1.
+
 ## What you get
 
 - **Rooms with a six-character invite.** Create a room, send your friends
@@ -16,6 +21,8 @@ with your friends in one world, each with your own company or sharing one.
 - **No hosting, no port forwarding.** Games are held together by the
   project's server, so nobody has to leave their PC on for the others,
   and nobody sees anyone else's IP address.
+- **Plan together in 3D.** Watch a teammate lay out a road, bridge,
+  station or depot while you work on your own connection.
 - **Join a game that is already running.** Late players, and players who
   come back after a crash, receive the room's world and catch up.
 - **Your choice of rules.** Play with the game's own economy, just as in

@@ -52,15 +52,20 @@ pub const MAX_COMPANIES: usize = 8;
 
 /// Which register a site's player is in, and how the site uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Individual builds use different registers.
 pub enum Reg {
     Rax,
     Rbx,
     Rdx,
     R8,
     R14,
+    Rdi,
+    Rsi,
+    R12,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Older builds compare an owner pointer instead of its value.
 pub enum Kind {
     /// The register holds the player read just before the splice.
     Value,
@@ -70,6 +75,12 @@ pub enum Kind {
     /// The HUD icon pass: the owner's pointer is about to be formed as
     /// `rax + rcx*4` and compared with the traversal's player (`r12d`).
     IconOwner,
+    /// EAX holds the owner, compared directly to the player in memory.
+    OwnerValue,
+    /// The HUD is about to index the dense PlayerOwned array.
+    IconIndex,
+    /// The HUD already has a pointer to a paged PlayerOwned component.
+    IconPointer,
 }
 
 /// One spliced read.
@@ -370,9 +381,10 @@ pub fn companies(note: Option<&str>) -> Vec<i64> {
 /// Whether `owner` is a company of the room (the save's player, the room's
 /// first, included).
 fn a_company(owner: i32) -> bool {
-    COMPANIES
-        .iter()
-        .any(|c| c.load(Ordering::Acquire) == i64::from(owner))
+    owner >= 0
+        && COMPANIES
+            .iter()
+            .any(|c| c.load(Ordering::Acquire) == i64::from(owner))
 }
 
 /// The icon pass and the layer colours with every company: whether an
@@ -415,7 +427,50 @@ fn reg(regs: &mut SavedRegs, reg: Reg) -> &mut u64 {
         Reg::Rdx => &mut regs.rdx,
         Reg::R8 => &mut regs.r8,
         Reg::R14 => &mut regs.r14,
+        Reg::Rdi => &mut regs.rdi,
+        Reg::Rsi => &mut regs.rsi,
+        Reg::R12 => &mut regs.r12,
     }
+}
+
+/// The compare on 40464 uses a dead-on-exit dword owner register.
+/// Only the map colour test may admit every company. The store always
+/// uses the local company, including when every line is visible.
+fn owner_value(current: u64, company: i64, save: i64, layer: bool, listed: bool) -> u64 {
+    let held = current as u32 as i32;
+    if save < 0 || company < 0 {
+        return current;
+    }
+    if layer && listed {
+        return save as u64;
+    }
+    match owner(held, company, save) {
+        Some(true) => save as u64,
+        Some(false) => u64::from(u32::MAX),
+        None => current,
+    }
+}
+
+/// Read the owner the HUD is about to compare. The dense and paged paths
+/// meet at a two-byte compare, too short to splice there. Keep the engine
+/// pointer, data and branch untouched and change only the comparison key.
+fn icon_owner(kind: Kind, regs: &SavedRegs) -> Option<i32> {
+    let mut probe = crate::image::Readable::new();
+    let at = match kind {
+        Kind::IconIndex if regs.rax <= 0x3fff_ffff => {
+            let begin: u64 = probe.read(regs.rcx.checked_add(0x68)?)?;
+            if begin == 0 {
+                return None;
+            }
+            begin.checked_add(regs.rax * 4)?
+        }
+        Kind::IconPointer => regs.rdx,
+        _ => return None,
+    };
+    if at == 0 || !at.is_multiple_of(4) {
+        return None;
+    }
+    probe.read(at)
 }
 
 /// A site's work: never unwinds; a panic switches every site off.
@@ -448,6 +503,37 @@ fn at_site(index: usize, regs: *mut SavedRegs) {
                 let changed = next != *slot;
                 *slot = next;
                 changed
+            }
+            Kind::OwnerValue => {
+                let slot = reg(regs, site.reg);
+                let layer = index == LAYER_OWNER_SITE && ALL.load(Ordering::Acquire);
+                let next = owner_value(
+                    *slot,
+                    company,
+                    save,
+                    layer,
+                    layer && a_company(*slot as i32),
+                );
+                let changed = next != *slot;
+                *slot = next;
+                changed
+            }
+            Kind::IconIndex | Kind::IconPointer => {
+                if !ALL.load(Ordering::Acquire) {
+                    return false;
+                }
+                let player = i64::from(*reg(regs, site.reg) as u32);
+                if player != company && player != save {
+                    return false;
+                }
+                let Some(held) = icon_owner(site.kind, regs) else {
+                    return false;
+                };
+                if held < 0 || !shown(held, player as i32, true, a_company(held)) {
+                    return false;
+                }
+                *reg(regs, site.reg) = u64::from(held as u32);
+                true
             }
             Kind::IconOwner => {
                 // The owner's pointer the next instruction forms.
@@ -855,6 +941,71 @@ mod tests {
     }
 
     #[test]
+    fn the_active_profile_covers_the_company_views_and_store() {
+        let profile =
+            tpf3mp_hookcore::profile::Profile::from_toml(crate::build_data::native::PROFILE_TOML)
+                .expect("bundled profile");
+        assert_eq!(SITES.len() - GUI_THREAD_ONLY_FROM, 2);
+        for site in SITES {
+            let target = profile
+                .targets
+                .iter()
+                .find(|t| t.name == site.name)
+                .unwrap_or_else(|| panic!("missing {}", site.name));
+            assert_eq!(target.prologue, site.expected, "{}", site.name);
+        }
+        assert!(
+            profile
+                .targets
+                .iter()
+                .any(|target| target.name == LINES_SITE)
+        );
+    }
+
+    #[test]
+    fn the_store_never_borrows_a_visible_rivals_depot() {
+        let local = 48_144;
+        let save = 30_468;
+        for visible in [false, true] {
+            assert_eq!(
+                owner_value(local as u64, local, save, false, visible),
+                save as u64
+            );
+            assert_ne!(
+                owner_value(save as u64, local, save, false, visible),
+                save as u64
+            );
+            assert_eq!(owner_value(77, local, save, false, visible), 77);
+        }
+        assert_eq!(owner_value(77, local, save, true, true), save as u64);
+        assert_eq!(owner_value(77, local, save, true, false), 77);
+        assert_eq!(owner_value(77, -1, save, true, true), 77);
+        assert_eq!(
+            owner_value(save as u64, save, save, false, true),
+            save as u64
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn both_icon_storage_paths_read_the_exact_owner() {
+        let ids = [30_468_i32, 48_144];
+        let mut table = [0_u64; 14];
+        table[13] = ids.as_ptr() as u64;
+        // SAFETY: the saved register image only contains integers.
+        let mut regs: SavedRegs = unsafe { std::mem::zeroed() };
+        regs.rcx = table.as_ptr() as u64;
+        regs.rax = 1;
+        regs.rdx = ids.as_ptr() as u64;
+        assert_eq!(icon_owner(Kind::IconIndex, &regs), Some(48_144));
+        assert_eq!(icon_owner(Kind::IconPointer, &regs), Some(30_468));
+        regs.rax = u64::MAX;
+        regs.rdx = 0;
+        assert_eq!(icon_owner(Kind::IconIndex, &regs), None);
+        assert_eq!(icon_owner(Kind::IconPointer, &regs), None);
+    }
+
+    #[test]
     fn every_site_is_whole_and_distinct() {
         for site in SITES {
             assert!((5..=16).contains(&site.expected.len()), "{}", site.name);
@@ -956,11 +1107,18 @@ mod tests {
         );
         assert_eq!(line_players(true, false, &companies, -1), Vec::<i64>::new());
         assert_eq!(line_players(true, true, &[], 372_609), vec![372_609]);
-        assert_eq!(
-            LINES_CALLEE_BYTES[..4],
-            [0x89, 0x54, 0x24, 0x10],
-            "mov [rsp+0x10],edx"
-        );
+        if crate::build_data::native::GAME_BUILD == 40464 {
+            assert_eq!(
+                LINES_CALLEE_BYTES[..9],
+                [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x58]
+            );
+        } else {
+            assert_eq!(
+                LINES_CALLEE_BYTES[..4],
+                [0x89, 0x54, 0x24, 0x10],
+                "mov [rsp+0x10],edx"
+            );
+        }
     }
 
     #[test]
@@ -975,11 +1133,15 @@ mod tests {
             !on_gui_thread(0, 0, false),
             "the GUI's thread not known yet: the game's"
         );
-        // Both are owner tests: a load of the player and its compare.
         for site in &SITES[GUI_THREAD_ONLY_FROM..] {
-            assert_eq!(site.kind, Kind::Owner);
             assert_eq!(site.reg, Reg::Rax);
-            assert_eq!(site.expected[6], 0x39, "{}: then a compare", site.name);
+            if crate::build_data::native::GAME_BUILD == 40464 {
+                assert_eq!(site.kind, Kind::OwnerValue);
+                assert_eq!(site.expected, [0x3B, 0x81, 0x0C, 0x02, 0, 0]);
+            } else {
+                assert_eq!(site.kind, Kind::Owner);
+                assert_eq!(site.expected[6], 0x39, "{}: then a compare", site.name);
+            }
         }
         // A depot of the player's company is the player's; the first
         // company's is not.
@@ -996,7 +1158,7 @@ mod tests {
         };
         assert!(install_with(&empty, false)[0].contains("off"));
         let lines = install_with(&empty, true);
-        assert!(lines[0].starts_with(&format!("{FIX}: 0 of 19")));
+        assert!(lines[0].starts_with(&format!("{FIX}: 0 of {}", SITES.len())));
         refresh();
         assert_eq!(COMPANY.load(Ordering::Relaxed), -1);
     }
