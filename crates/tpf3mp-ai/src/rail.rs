@@ -1911,6 +1911,57 @@ pub fn tightest(nodes: &[Node]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// On straight, level ground three 100 m edges can be laid as two
+/// 150 m edges with the same alignment. Keep crossings, structures,
+/// grades and bends exactly as planned. The normal verdict and piece
+/// limits still apply to the result.
+pub(crate) fn compact_straights(nodes: &[Node]) -> Vec<Node> {
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut i = 0;
+    while i < nodes.len() {
+        let a = nodes[i];
+        if let Some(span) = nodes.get(i..i + 4) {
+            let b = span[3];
+            let dx = b.at.x - a.at.x;
+            let dy = b.at.y - a.at.y;
+            let length = dx.hypot(dy);
+            let heading = dy.atan2(dx);
+            let flat = (260.0..=320.0).contains(&length)
+                && span.iter().all(|n| {
+                    n.kind == Kind::Ground
+                        && n.crossing.is_none()
+                        && (n.at.z - a.at.z).abs() < 0.0005
+                        && angle_between(n.heading, heading) < 1e-5
+                        && ((n.at.x - a.at.x) * dy - (n.at.y - a.at.y) * dx).abs() < 0.001 * length
+                })
+                && span.windows(2).all(|pair| {
+                    let p = pair[0].at;
+                    let q = pair[1].at;
+                    (q.x - p.x) * dx + (q.y - p.y) * dy > 0.0
+                });
+            if flat {
+                let half = cost(&span[..3]) * 0.5;
+                out.push(Node { cost: half, ..a });
+                out.push(Node {
+                    at: P {
+                        x: a.at.x + dx / 2.0,
+                        y: a.at.y + dy / 2.0,
+                        z: a.at.z,
+                    },
+                    heading,
+                    cost: half,
+                    ..a
+                });
+                i += 3;
+                continue;
+            }
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
 /// One build of a line's track: the nodes it lays, from `first` to `last`,
 /// and what it should cost.
 #[derive(Debug, Clone, PartialEq)]
@@ -3281,6 +3332,53 @@ mod tests {
         assert!(planned[k].crossing.is_none(), "no crossing over it");
         assert_eq!(planned[k - 1].kind, Kind::Bridge);
         assert_eq!(planned[k].kind, Kind::Bridge);
+    }
+
+    #[test]
+    fn only_compact_straight_level_track_without_structures_or_crossings() {
+        let nodes: Vec<_> = (0..=18)
+            .map(|k| Node {
+                cost: 5_000.0,
+                ..Node::on(p(f64::from(k) * 100.0, 0.0), 0.0)
+            })
+            .collect();
+        let short = compact_straights(&nodes);
+        assert_eq!(short.len(), 13);
+        assert_eq!(cost(&short), cost(&nodes));
+        assert_eq!(short.first().unwrap().at, nodes[0].at);
+        assert_eq!(short.last().unwrap().at, nodes[18].at);
+        assert_eq!(pieces(&short, 1923, &PRICES).len(), 2);
+        assert_eq!(pieces(&nodes, 1923, &PRICES).len(), 3);
+        let a = nodes[1];
+        for change in [
+            Node {
+                at: P { z: 10.1, ..a.at },
+                ..a
+            },
+            Node {
+                at: P { y: 1.0, ..a.at },
+                ..a
+            },
+            Node { heading: 0.02, ..a },
+            Node {
+                kind: Kind::Tunnel,
+                ..a
+            },
+            Node {
+                kind: Kind::Bridge,
+                ..a
+            },
+            Node {
+                crossing: Some(EdgeEnds {
+                    a: p(100.0, -50.0).pos(),
+                    b: p(100.0, 50.0).pos(),
+                }),
+                ..a
+            },
+        ] {
+            let span = [nodes[0], change, nodes[2], nodes[3]];
+            assert_eq!(compact_straights(&span), span);
+        }
     }
 
     #[test]

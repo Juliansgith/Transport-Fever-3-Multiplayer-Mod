@@ -318,6 +318,15 @@ impl Economy {
 }
 
 fn simulate(market: Market, seed: u8, difficulty: AiDifficulty) -> (Economy, World) {
+    play_at_speed(market, seed, difficulty, 1)
+}
+
+fn play_at_speed(
+    market: Market,
+    seed: u8,
+    difficulty: AiDifficulty,
+    speed: u16,
+) -> (Economy, World) {
     let trace = std::env::var_os("TPF3MP_AI_TRACE").is_some();
     let mut w = scenario(market, seed);
     let id = PlayerId::ai_seat(&RoomId(FixedBytes([seed; 16])), 0);
@@ -325,8 +334,10 @@ fn simulate(market: Market, seed: u8, difficulty: AiDifficulty) -> (Economy, Wor
     let mut economy = Economy::default();
     let start = Instant::now();
     for second in 0..MONTHS * YEAR / 12 {
-        let now = start + Duration::from_secs(u64::from(second));
-        while let Some(out) = brain.poll(now, 100) {
+        // The bank and timetable run in game time. The AI's hands
+        // still have to wait real seconds between two actions.
+        let now = start + Duration::from_millis(u64::from(second) * 1000 / u64::from(speed));
+        while let Some(out) = brain.poll(now, speed * 100) {
             let next = match out {
                 Out::Ask(q) => brain.answered(Ok(w.answer(&q)), now),
                 a @ Out::Act(_) => Some(a),
@@ -377,13 +388,23 @@ fn simulate(market: Market, seed: u8, difficulty: AiDifficulty) -> (Economy, Wor
 #[test]
 #[ignore = "50-year offline cash-flow matrix, see docs/AI_PLAYERS.md"]
 fn fifty_years_from_empty_company() {
+    check_matrix(1);
+}
+
+#[test]
+#[ignore = "50-year offline cash-flow matrix in faster rooms"]
+fn fifty_years_at_four_times_speed() {
+    check_matrix(4);
+}
+
+fn check_matrix(speed: u16) {
     for market in [Market::Passenger, Market::LongHaul, Market::EarlyRail] {
         for difficulty in [AiDifficulty::Easy, AiDifficulty::Normal, AiDifficulty::Hard] {
             let mut solvent = 0;
             let mut positive = 0;
             let mut rail = 0;
             for seed in 0..10 {
-                let (e, w) = simulate(market, seed, difficulty);
+                let (e, w) = play_at_speed(market, seed, difficulty, speed);
                 assert!(w.company.is_some() && w.loans_taken > 0 && e.repayments > 0);
                 assert!(
                     w.owed.is_empty(),
@@ -461,4 +482,26 @@ fn an_early_railway_covers_its_costs_on_the_ridge() {
         "first freight fare in month {}, after the opening loan matured",
         e.first_rail
     );
+}
+
+#[test]
+fn at_four_times_speed_open_the_railway_before_its_debt_falls_due() {
+    let (e, w) = play_at_speed(Market::LongHaul, 9, AiDifficulty::Easy, 4);
+    assert_eq!(e.minimum, 0, "bank charged before delivery");
+    assert!((1..=48).contains(&e.first_rail));
+    assert!(e.late_rail_net > 0 && w.owed.is_empty() && w.money > e.at_45);
+}
+
+#[test]
+fn at_four_times_speed_fund_the_last_bus_instalment() {
+    let (e, w) = play_at_speed(Market::Passenger, 7, AiDifficulty::Easy, 4);
+    assert_eq!(e.minimum, 0);
+    assert!(e.receipts > 0 && w.owed.is_empty() && w.money > e.at_45);
+}
+
+#[test]
+fn at_four_times_speed_pay_for_buses_while_the_ridge_railway_waits() {
+    let (e, w) = play_at_speed(Market::EarlyRail, 7, AiDifficulty::Easy, 4);
+    assert_eq!(e.minimum, 0);
+    assert!(e.late_rail_net > 0 && w.owed.is_empty() && w.money > e.at_45);
 }

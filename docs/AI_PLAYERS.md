@@ -243,6 +243,17 @@ Before building a freight terminal the planner prices the truck model
 for the cargo and any depot it needs. It can start with fewer trucks
 if they still pay and meet the delivery deadline.
 
+**Fast rooms.** If the company earns less than the bank charges and
+two orders take at least one loan month, it reserves up to a year of
+payments, or more for a longer freight round. The planner ranks intercity
+bus routes by their eventual service and checks that one bus can open a
+paying service. It keeps railways built under that pressure single-track
+without passing loops. This limits them to one train. On straight level
+ground it can lay three roughly 100 m edges as two of up to 160 m,
+preserving the alignment and normal proposal checks. A build forecast
+of a year or more with outstanding debt allows 50% longer for deliveries
+without assuming any additional fares.
+
 **Expanding a fleet.** A queue can persist through several planning cycles.
 The AI lets the scheduled vehicles depart first. Where the timetable and
 accounts are available it waits until the newest vehicle has had time for
@@ -642,9 +653,10 @@ or one fewer shows in a line's load and money only over the next weeks.
   Unwired track rules out electric engines. A line's first station
   ending within 400 m of a rail depot of its own shares that depot, its
   free end joined to the depot's track (the verdict deciding), rather
-  than building another for about a million. A line of 2 km or more
-  gets a passing loop for every 2.5 km of it, spaced along it, once its
-  depot is joined: each a second track 5 m beside about 300 m of
+  than building another for about a million. Unless the fast-room cash
+  limits above apply, a line of 2 km or more gets a passing loop for
+  every 2.5 km, spaced along it after the depot is connected. Each loop
+  puts a second track 5 m beside about 300 m of
   straight line on the ground (400 m for a train of twelve),
   crossing no street, on whichever side the land is free, leaving and
   rejoining the line at two of its nodes as switches; then two one-way
@@ -803,11 +815,11 @@ for Part 3's lines, vehicles and stations where they need them.
 
 ## Testing
 
-Run `cargo test -p tpf3mp-ai` for the focused suite, including three
-50-year regression scenarios. The full offline matrix is reproducible with
+Run `cargo test -p tpf3mp-ai` for the focused suite, including six
+50-year regression scenarios. Run the full offline matrix at 1× and 4× with
 
 ```sh
-cargo test -p tpf3mp-ai --test brain fifty_years_from_empty_company -- --ignored --nocapture
+cargo test -p tpf3mp-ai --test brain fifty_years_ -- --ignored --nocapture --test-threads=1
 ```
 
 [The offline test report](../investigation/AI_ECONOMY_1.7.0.md) describes

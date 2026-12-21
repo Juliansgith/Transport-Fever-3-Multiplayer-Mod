@@ -1150,6 +1150,28 @@ impl Brain {
         self.company.as_ref().map_or(0, |c| c.money)
     }
 
+    /// If even two orders take a full loan month, avoid optional work
+    /// before the first receipts. The room clock speeds up, hands do not.
+    fn debt_pressure(&self) -> bool {
+        self.company.as_ref().is_some_and(|c| {
+            c.month > 0
+                && !c.owed.is_empty()
+                && 2 * self.profile.action_gap.as_millis() * u128::from(self.speed.max(100))
+                    >= u128::from(c.month) * 100
+                && !money::Books::of(c).covered()
+        })
+    }
+
+    /// In a fast room, prove the first bus earns before committing
+    /// further purchases. The normal load checks can still add buses.
+    fn opening_bus_limit(&self) -> u32 {
+        if self.debt_pressure() {
+            1
+        } else {
+            u32::from(self.profile.buses_most)
+        }
+    }
+
     /// Money it may spend now: what it has over its reserve, and over its
     /// loans' next payments ([`money::Books::cushion`]).
     fn spendable(&self) -> i64 {
@@ -1166,6 +1188,13 @@ impl Brain {
                 .max()
                 .unwrap_or(0);
             let months = (u64::from(longest) * 1000).div_ceil(u64::from(c.month.max(1))) + 1;
+            // Leave up to a year of instalments where a handful of
+            // construction orders can consume most of that year.
+            let months = if self.debt_pressure() {
+                months.max(12)
+            } else {
+                months
+            };
             let debt = c
                 .owed
                 .iter()
@@ -2790,7 +2819,7 @@ impl Brain {
                     speed: bus.speed * d / timed,
                     ..bus
                 },
-                u32::from(self.profile.buses_most),
+                self.opening_bus_limit(),
                 built,
             );
             let longest = d.max(f64::from(first.max(route.length)) * econ::ROAD_DRIVEN);
@@ -2891,6 +2920,9 @@ impl Brain {
         towns: &'a [AiTown],
     ) -> Vec<(econ::Estimate, u32, &'a AiTown, &'a AiTown)> {
         let runs = self.seen_bus.unwrap_or(BUS_RECKONED);
+        // Rank the viable service over its life. A small opening fleet
+        // changes what is bought today, not the market it can grow into.
+        let limit = u32::from(self.profile.buses_most);
         let mut lines = Vec::new();
         for (i, a) in towns.iter().enumerate() {
             for b in &towns[i + 1..] {
@@ -2914,14 +2946,8 @@ impl Brain {
                 }
                 let (depot_a, depot_b) = (self.road_depot_by(a.pos), self.road_depot_by(b.pos));
                 let built = STOPS_BUILT + if depot_a || depot_b { 0.0 } else { DEPOT_BUILT };
-                let estimate = econ::passengers(
-                    f64::from(people),
-                    BUS_SHARE,
-                    d,
-                    runs,
-                    u32::from(self.profile.buses_most),
-                    built,
-                );
+                let estimate =
+                    econ::passengers(f64::from(people), BUS_SHARE, d, runs, limit, built);
                 if estimate.profit() < LINE_PROFIT_LEAST
                     || estimate.payback().is_none_or(|years| years > PAYBACK_MOST)
                 {

@@ -462,7 +462,21 @@ impl RailProject {
                         vehicles: 1,
                         departure_gap: 0.0,
                     };
-                    let reserve = opening.reserve(company);
+                    // A loaded route can take longer than the timetable.
+                    // If construction itself occupies a year, allow half a
+                    // round more for each delivery without crediting extra
+                    // fares for a longer trip.
+                    let reserve = if build_seconds >= econ::YEAR && !company.owed.is_empty() {
+                        money::Opening {
+                            first_seconds: opening.first_seconds * 1.5,
+                            round_seconds: opening.round_seconds * 1.5,
+                            annual_fares: opening.annual_fares / 1.5,
+                            ..opening
+                        }
+                        .reserve(company)
+                    } else {
+                        opening.reserve(company)
+                    };
                     if capital + reserve > uncommitted as f64 {
                         reason =
                             "cannot cover payments before its first fare and the next delivery";
@@ -1192,6 +1206,7 @@ impl Brain {
     /// meets it is gone round, routing again.
     fn lay_out(&mut self) -> bool {
         let year = self.year();
+        let opening_on_credit = self.debt_pressure();
         let Some(project) = self.rail.as_mut() else {
             return false;
         };
@@ -1208,6 +1223,11 @@ impl Brain {
             self.say("found no heights for its track within its grade".into());
             return false;
         };
+        let nodes = if opening_on_credit {
+            rail::compact_straights(&nodes)
+        } else {
+            nodes
+        };
         project.pieces = rail::pieces(&nodes, year, &project.prices);
         project.piece = 0;
         let crossings = nodes.iter().filter(|n| n.crossing.is_some()).count();
@@ -1222,7 +1242,11 @@ impl Brain {
                 .count(),
         );
         // Passing loops on a long line, for more trains.
-        project.looped = rail::loop_sites(&project.land, &nodes, project.loop_edges());
+        project.looped = if opening_on_credit {
+            Vec::new()
+        } else {
+            rail::loop_sites(&project.land, &nodes, project.loop_edges())
+        };
         let said = format!(
             "lays its track in {} pieces for about {:.0}: {crossings} level crossings, {bridges} bridge and {tunnels} tunnel edges{}",
             project.pieces.len(),

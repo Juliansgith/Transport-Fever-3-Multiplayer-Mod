@@ -1,7 +1,7 @@
 # AI company finances for v1.7.0
 
 Offline Windows run on 2026-12-21. The candidate kept cash nonnegative
-in **90 of 90** starts. The comparison build did so in **84 of 90**.
+in **90 of 90** starts at 1×. The comparison build did so in **84 of 90**.
 We used the same synthetic economy on both builds. This tests the AI's
 decisions. Profitability in an ordinary game on Steam 40464 remains open.
 
@@ -25,7 +25,7 @@ decisions. Profitability in an ordinary game on Steam 40464 remains open.
 
 ## Cash and service
 
-Each row represents ten independent 50-year runs. Balances are medians
+Each row represents ten independent 50-year runs at 1×. Balances are medians
 in millions of game currency. Solvency requires a fare and no negative
 balance after purchases, loan debits or monthly settlements.
 
@@ -59,15 +59,38 @@ median long-haul cash for Hard was slightly lower than Normal. The
 [ladder](../docs/AI_PLAYERS.md#testing) measures company value in shared
 games with real competition. Its result remains unknown.
 
+## Faster games
+
+At 4× the clock gives Easy just over 30 real seconds between monthly
+debits while orders are still 20 seconds apart. The first candidate
+(`cacdaa34`) went into overdraft on 14 of 90 starts, all on Easy.
+Three were on the passenger network, ten on the long haul and one on the
+ridge. The worst shortfall was 1,510,973 before the second freight payment.
+
+The revised planner kept all 90 solvent at 4×. All paid off their loans,
+grew cash in the final five years and retained profitable rail service
+where freight was available. Easy's first long-haul receipt moved from
+months 23–26 to months 17–20. The long-haul model charges 100,000 per
+piece of track. In a separate sensitivity run, charging 170 per metre
+instead also kept all ten Easy long-haul starts solvent.
+
+There is a trade-off. A railway built under early debt pressure has no
+passing loops and cannot add a second train. On the long haul Easy's
+median cash after 25 years fell from 121.3 million to 100.0 million.
+The higher figure included companies that had already gone overdrawn.
+On the ridge at 4×, Easy started with buses and received its first rail
+fare in months 133–163. An upgrade path for single-track lines and a
+faster transition to rail on difficult terrain remain worth testing.
+
 ## Reproducing the candidate
 
 ```sh
 cargo test --locked -p tpf3mp-ai
-cargo test --locked -p tpf3mp-ai --test brain fifty_years_from_empty_company -- --ignored --nocapture
+cargo test --locked -p tpf3mp-ai --test brain fifty_years_ -- --ignored --nocapture --test-threads=1
 ```
 
-The first command includes one long regression per scenario. The second
-runs all 90 cases. A `sample` row records scenario, difficulty, seed,
+The first command includes six long regressions. The second runs the
+90 cases at each speed. A `sample` row records scenario, difficulty, seed,
 first fare month, minimum cash, cash at years 25 and 50, lines, vehicles,
 first rail fare month, final five-year rail operating income and final
 five-year cash change. A first fare month of zero means none. Set
@@ -89,7 +112,7 @@ after a delivery, on both builds.
 
 - Each AI seat starts with zero cash, no company and no assets. It must
   found, borrow, build and run its own lines. The test drives the Rust
-  brain at 1x for 600 months of a 1,461-second year. Loan instalments
+  brain at 1× or 4× for 600 months of a 1,461-second year. Loan instalments
   precede delivery receipts. The last instalment settles rounding.
 - Four towns share a synthetic road network. Ten seeds change trip demand,
   traffic timing, market share and the seat's preference. Each difficulty
