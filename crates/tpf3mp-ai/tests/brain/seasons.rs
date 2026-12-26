@@ -124,7 +124,9 @@ impl Economy {
             Action::BuildConstruction(c) if c.file.as_str() == tpf3mp_ai::rail::DEPOT => {
                 Some(1_030_000)
             }
-            Action::BuildConstruction(_) | Action::BuildTrack(_) => Some(w.verdict(&action).cost),
+            Action::BuildConstruction(_) | Action::BuildTrack(_) | Action::PlaceSignals(_) => {
+                Some(w.verdict(&action).cost)
+            }
             Action::ReplaceVehicle(replace) => {
                 if let Some(v) = w.vehicles.iter_mut().find(|v| v.id == replace.vehicle) {
                     v.age = 0;
@@ -252,6 +254,13 @@ impl Economy {
                             60_000 * n + 5_000 * cars,
                         )
                     };
+                    // Separate sensitivity run: pay for the two path signals
+                    // and lose a quarter of a round waiting at the loop.
+                    let (round, upkeep) = if w.track_per_metre.is_some() && n > 1 {
+                        (round * 5 / 4, upkeep + 3_000)
+                    } else {
+                        (round, upkeep)
+                    };
                     (round, 180 + u32::from(seed) * 6, capacity, upkeep, 3.8, 1)
                 }
                 4 => (
@@ -327,12 +336,36 @@ fn play_at_speed(
     difficulty: AiDifficulty,
     speed: u16,
 ) -> (Economy, World) {
+    run(
+        scenario(market, seed),
+        seed,
+        difficulty,
+        speed,
+        Upgrade::Ordinary,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Upgrade {
+    Ordinary,
+    Handover,
+    StaleHandover,
+    DropSignals,
+}
+
+fn run(
+    mut w: World,
+    seed: u8,
+    difficulty: AiDifficulty,
+    speed: u16,
+    upgrade: Upgrade,
+) -> (Economy, World) {
     let trace = std::env::var_os("TPF3MP_AI_TRACE").is_some();
-    let mut w = scenario(market, seed);
     let id = PlayerId::ai_seat(&RoomId(FixedBytes([seed; 16])), 0);
     let mut brain = Brain::new(id, "Operator", difficulty, None);
     let mut economy = Economy::default();
     let start = Instant::now();
+    let mut previous = brain.memo();
     for second in 0..MONTHS * YEAR / 12 {
         // The bank and timetable run in game time. The AI's hands
         // still have to wait real seconds between two actions.
@@ -343,7 +376,39 @@ fn play_at_speed(
                 a @ Out::Act(_) => Some(a),
             };
             if let Some(Out::Act(payload)) = next {
-                economy.apply(&mut w, now, Action::from_payload(&payload).unwrap());
+                let action = Action::from_payload(&payload).unwrap();
+                let pair = matches!(action, Action::PlaceSignals(_));
+                let siding = matches!(&action, Action::BuildTrack(t)
+                    if !w.lines.is_empty() && t.polyline.links.len() >= 3);
+                if pair {
+                    assert!(w.owed.is_empty(), "upgraded while in debt");
+                    assert!(
+                        w.lines
+                            .iter()
+                            .any(|l| w.line_modes.contains(&(l.id, 7)) && l.vehicles.len() == 1),
+                        "expected a working single-track line"
+                    );
+                }
+                if pair && upgrade == Upgrade::DropSignals {
+                    w.actions.push((now, action));
+                    continue;
+                }
+                let change_driver = (siding || pair)
+                    && matches!(upgrade, Upgrade::Handover | Upgrade::StaleHandover);
+                economy.apply(&mut w, now, action);
+                if change_driver {
+                    let memo = if upgrade == Upgrade::StaleHandover {
+                        // The last memo the room received, before this order.
+                        previous.clone()
+                    } else {
+                        brain.memo()
+                    };
+                    brain = Brain::new(id, "Operator", difficulty, Some(&memo));
+                    brain.hold(now + Duration::from_secs(5));
+                }
+                if upgrade == Upgrade::StaleHandover {
+                    previous = brain.memo();
+                }
             }
         }
         let month = (second + 1) * 12 / YEAR;
@@ -364,18 +429,25 @@ fn play_at_speed(
                     .take_said()
                     .iter()
                     .filter(|l| {
-                        l.contains("plans ")
-                            || l.contains("runs ")
-                            || l.contains("annual")
-                            || l.contains("buys ")
-                            || l.contains("closed ")
-                            || l.contains("expects")
-                            || l.contains("sells ")
-                            || l.contains("loan of")
-                            || l.contains("waiting")
-                            || l.contains("holds back")
+                        [
+                            "plans ",
+                            "runs ",
+                            "annual",
+                            "buys ",
+                            "closed ",
+                            "expects",
+                            "sells ",
+                            "loan of",
+                            "waiting",
+                            "holds back",
+                            "lays its track",
+                            "priced its track",
+                            "passing loop",
+                        ]
+                        .iter()
+                        .any(|key| l.contains(key))
                     })
-                    .take(10)
+                    .take(24)
                 {
                     println!("    {line}");
                 }
@@ -395,6 +467,31 @@ fn fifty_years_from_empty_company() {
 #[ignore = "50-year offline cash-flow matrix in faster rooms"]
 fn fifty_years_at_four_times_speed() {
     check_matrix(4);
+}
+
+#[test]
+#[ignore = "Distance pricing, signal costs and slower running with two trains"]
+fn fast_freight_with_distance_pricing() {
+    for market in [Market::LongHaul, Market::EarlyRail] {
+        for seed in 0..10 {
+            let mut w = scenario(market, seed);
+            w.track_per_metre = Some(170.0);
+            let (e, w) = run(w, seed, AiDifficulty::Easy, 4, Upgrade::Ordinary);
+            assert!(
+                w.actions
+                    .windows(2)
+                    .all(|a| a[1].0.duration_since(a[0].0) >= Duration::from_secs(20))
+            );
+            println!(
+                "metres {market:?} {seed} first={} min={} y25={} y50={}",
+                e.first_rail, e.minimum, e.at_25, w.money
+            );
+            assert!(
+                w.owed.is_empty() && e.minimum == 0 && e.late_rail_net > 0 && w.money > e.at_45
+            );
+            assert!((1..=48).contains(&e.first_rail));
+        }
+    }
 }
 
 fn check_matrix(speed: u16) {
@@ -425,6 +522,14 @@ fn check_matrix(speed: u16) {
                 }
                 if e.at_25 > 0 && w.money > e.at_25 {
                     positive += 1;
+                }
+                if market != Market::Passenger && difficulty == AiDifficulty::Easy && speed == 4 {
+                    assert!(
+                        (1..=48).contains(&e.first_rail),
+                        "{market:?} {seed}: month {}",
+                        e.first_rail
+                    );
+                    println!("expansion {market:?} {seed} pairs={}", w.signal_pairs.len());
                 }
                 println!(
                     "sample {market:?} {difficulty:?} {seed} {} {} {} {} {} {} {} {} {}",
@@ -488,6 +593,13 @@ fn an_early_railway_covers_its_costs_on_the_ridge() {
 fn at_four_times_speed_open_the_railway_before_its_debt_falls_due() {
     let (e, w) = play_at_speed(Market::LongHaul, 9, AiDifficulty::Easy, 4);
     assert_eq!(e.minimum, 0, "bank charged before delivery");
+    assert!(
+        w.lines
+            .iter()
+            .any(|l| w.line_modes.contains(&(l.id, 7)) && l.vehicles.len() > 1),
+        "busy single track never expanded"
+    );
+    assert_eq!(w.signal_pairs.len(), 1);
     assert!((1..=48).contains(&e.first_rail));
     assert!(e.late_rail_net > 0 && w.owed.is_empty() && w.money > e.at_45);
 }
@@ -500,8 +612,85 @@ fn at_four_times_speed_fund_the_last_bus_instalment() {
 }
 
 #[test]
-fn at_four_times_speed_pay_for_buses_while_the_ridge_railway_waits() {
+fn at_four_times_speed_earn_on_the_ridge_before_the_loan_matures() {
     let (e, w) = play_at_speed(Market::EarlyRail, 7, AiDifficulty::Easy, 4);
+    assert!(
+        (1..=48).contains(&e.first_rail),
+        "first rail fare in month {}",
+        e.first_rail
+    );
     assert_eq!(e.minimum, 0);
     assert!(e.late_rail_net > 0 && w.owed.is_empty() && w.money > e.at_45);
+}
+
+#[test]
+fn a_new_driver_confirms_the_siding_and_both_signals_without_repeating_either() {
+    let (e, w) = run(
+        scenario(Market::LongHaul, 9),
+        9,
+        AiDifficulty::Easy,
+        4,
+        Upgrade::Handover,
+    );
+    assert_eq!(e.minimum, 0);
+    assert_eq!(w.signal_pairs.len(), 1);
+    assert!(
+        w.lines
+            .iter()
+            .any(|l| w.line_modes.contains(&(l.id, 7)) && l.vehicles.len() == 2)
+    );
+}
+
+#[test]
+fn a_driver_with_an_older_memo_does_not_repeat_a_build() {
+    let (e, w) = run(
+        scenario(Market::LongHaul, 9),
+        9,
+        AiDifficulty::Easy,
+        4,
+        Upgrade::StaleHandover,
+    );
+    assert_eq!(e.minimum, 0);
+    assert_eq!(w.signal_pairs.len(), 1);
+    assert!(
+        w.lines
+            .iter()
+            .any(|l| w.line_modes.contains(&(l.id, 7)) && l.vehicles.len() == 2)
+    );
+    assert!(
+        w.actions
+            .windows(2)
+            .all(|a| a[1].0.duration_since(a[0].0) >= Duration::from_secs(20))
+    );
+}
+
+#[test]
+fn a_missing_signal_order_never_releases_another_train() {
+    let (e, w) = run(
+        scenario(Market::LongHaul, 9),
+        9,
+        AiDifficulty::Easy,
+        4,
+        Upgrade::DropSignals,
+    );
+    assert_eq!(e.minimum, 0);
+    assert_eq!(
+        w.actions
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::PlaceSignals(_)))
+            .count(),
+        1
+    );
+    assert!(
+        w.lines
+            .iter()
+            .any(|l| w.line_modes.contains(&(l.id, 7)) && l.vehicles.len() == 1)
+    );
+    assert_eq!(
+        w.actions
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::BuyVehicle(b) if b.consist.len() > 1))
+            .count(),
+        1
+    );
 }

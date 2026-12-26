@@ -107,7 +107,9 @@ pub use session::{Begin, Game, Load, Notice, SaveOrder, Session, SessionError, S
 /// ([`ai::AiLine::round`], [`ai::AiVehicle::age`]), and what is carried
 /// away from each industry already ([`ai::AiIndustry::shipped`]).
 /// 44 adds directional bus path queries ([`ai::AiQuestion::BusRoute`]).
-pub const BRIDGE_VERSION: u32 = 44;
+/// 45 checks short stretches of a railway and their exit signals
+/// ([`ai::AiQuestion::RailPath`]).
+pub const BRIDGE_VERSION: u32 = 45;
 /// Most servers the room list names ([`LobbyRoomList::servers`]).
 pub const MAX_LOBBY_SERVERS: usize = 8;
 /// The link name the agent creates and the hook opens, unless told

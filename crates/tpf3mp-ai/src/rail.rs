@@ -1979,11 +1979,38 @@ pub struct Piece {
 /// [`Resolve::Split`]s the street edge). Each edge's tangents follow the
 /// track's heading, their length the edge's; a bridge is `prices`'s bridge.
 pub fn pieces(nodes: &[Node], year: i32, prices: &Prices) -> Vec<Piece> {
+    split_pieces(nodes, year, prices, false)
+}
+
+/// In a fast room, group a little more plain track into each order.
+/// The alignment, price estimate and all vertices are unchanged. Keep
+/// short trials over structures and crossings so refusals stay local.
+pub(crate) fn split_pieces(
+    nodes: &[Node],
+    year: i32,
+    prices: &Prices,
+    group_ground: bool,
+) -> Vec<Piece> {
     let mut out = Vec::new();
     let last = nodes.len().saturating_sub(1);
     let mut k = 0;
     while k < last {
         let mut end = (k + PIECE_EDGES).min(last);
+        if group_ground {
+            let mut metres = 0.0;
+            for (i, pair) in nodes[k..].windows(2).take(9).enumerate() {
+                let (a, b) = (pair[0], pair[1]);
+                metres += a.at.flat_distance(b.at);
+                if a.kind != Kind::Ground
+                    || a.crossing.is_some()
+                    || b.crossing.is_some()
+                    || metres > 1_000.0
+                {
+                    break;
+                }
+                end = end.max(k + i + 1);
+            }
+        }
         while end < last && nodes[end].crossing.is_some() {
             end += 1;
         }
@@ -2105,6 +2132,21 @@ fn beside(node: &Node, side: f64) -> P {
 /// twice as long gets two, and room for three trains.
 pub const LOOP_SPACING: f64 = 2_500.0;
 
+/// Keep a loop straight, on ordinary lengths of track. Check this
+/// again when recovering the site from a previous driver.
+pub(crate) fn suitable_span(span: &[Node]) -> bool {
+    span.windows(2).all(|w| {
+        let (a, b) = (w[0], w[1]);
+        let length = a.at.flat_distance(b.at);
+        let direction = (b.at.y - a.at.y).atan2(b.at.x - a.at.x);
+        (80.0..=165.0).contains(&length)
+            && (b.at.z - a.at.z).abs() <= length * MAX_GRADE + 0.002
+            && angle_between(a.heading, b.heading) <= LOOP_TURN
+            && angle_between(a.heading, direction) <= LOOP_TURN
+            && angle_between(b.heading, direction) <= LOOP_TURN
+    })
+}
+
 /// The side a passing loop beside the line's nodes from `k` may take, if
 /// it fits there: [`LOOP_EDGES`] edges on the ground, straight (each node
 /// turned [`LOOP_TURN`] at most), crossing no street, clear of the
@@ -2116,10 +2158,7 @@ fn loop_fits(land: &Land, nodes: &[Node], k: usize, edges: usize) -> Option<f64>
     let span = &nodes[k..=k + edges];
     let ground = span[..edges].iter().all(|n| n.kind == Kind::Ground)
         && span.iter().all(|n| n.crossing.is_none());
-    let straight = span
-        .windows(2)
-        .all(|w| angle_between(w[0].heading, w[1].heading) <= LOOP_TURN);
-    if !ground || !straight {
+    if !ground || !suitable_span(span) {
         return None;
     }
     [1.0, -1.0].into_iter().find(|side| {
@@ -2135,12 +2174,22 @@ fn loop_fits(land: &Land, nodes: &[Node], k: usize, edges: usize) -> Option<f64>
 /// [`LOOP_FROM`], else one for each [`LOOP_SPACING`] of it (one at least),
 /// each as near its even share of the line as one fits ([`loop_fits`]), no
 /// two touching. Each loop's first node and side, along the line.
+pub fn loop_sites(land: &Land, nodes: &[Node], edges: usize) -> Vec<(usize, f64)> {
+    select_loops(land, nodes, edges, false)
+}
+
+/// A single loop serves two trains best near the middle, even on a
+/// line long enough for more than one loop.
+pub(crate) fn middle_loop(land: &Land, nodes: &[Node], edges: usize) -> Option<(usize, f64)> {
+    select_loops(land, nodes, edges, true).into_iter().next()
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-pub fn loop_sites(land: &Land, nodes: &[Node], edges: usize) -> Vec<(usize, f64)> {
+fn select_loops(land: &Land, nodes: &[Node], edges: usize, single: bool) -> Vec<(usize, f64)> {
     let mut along = vec![0.0];
     for w in nodes.windows(2) {
         along.push(along.last().copied().unwrap_or(0.0) + w[0].at.flat_distance(w[1].at));
@@ -2149,7 +2198,11 @@ pub fn loop_sites(land: &Land, nodes: &[Node], edges: usize) -> Vec<(usize, f64)
     if nodes.len() < edges + 3 || length < LOOP_FROM {
         return Vec::new();
     }
-    let count = ((length / LOOP_SPACING).floor() as usize).max(1);
+    let count = if single {
+        1
+    } else {
+        ((length / LOOP_SPACING).floor() as usize).max(1)
+    };
     let mut out: Vec<(usize, f64)> = Vec::new();
     for i in 1..=count {
         let target = length * i as f64 / (count + 1) as f64;
@@ -3379,6 +3432,48 @@ mod tests {
             let span = [nodes[0], change, nodes[2], nodes[3]];
             assert_eq!(compact_straights(&span), span);
         }
+    }
+
+    #[test]
+    fn fast_orders_keep_the_profile_and_limit_complex_pieces() {
+        let mut nodes: Vec<_> = (0..=27)
+            .map(|k| Node {
+                cost: 5_000.0,
+                ..Node::on(
+                    P {
+                        x: f64::from(k) * 100.0,
+                        y: 0.0,
+                        z: 10.0 + f64::from(k),
+                    },
+                    0.0,
+                )
+            })
+            .collect();
+        // The last node has no outgoing edge.
+        nodes.last_mut().unwrap().cost = 0.0;
+        let grouped = split_pieces(&nodes, 1923, &PRICES, true);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped.iter().map(|p| p.cost).sum::<f64>(), cost(&nodes));
+        for p in &grouped {
+            assert_eq!(p.last - p.first, 9);
+            assert!(
+                p.build
+                    .polyline
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos)
+                    .eq(nodes[p.first..=p.last].iter().map(|n| n.at.pos()))
+            );
+        }
+        nodes[2].kind = Kind::Bridge;
+        nodes[12].crossing = Some(EdgeEnds {
+            a: p(1200.0, -50.0).pos(),
+            b: p(1200.0, 50.0).pos(),
+        });
+        let mixed = split_pieces(&nodes, 1923, &PRICES, true);
+        assert_eq!(mixed[0].last, PIECE_EDGES);
+        assert_eq!(mixed[1].last, 13);
+        assert!(mixed.iter().all(|p| nodes[p.last].crossing.is_none()));
     }
 
     #[test]

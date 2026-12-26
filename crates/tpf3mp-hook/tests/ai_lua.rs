@@ -768,7 +768,10 @@ fn verdicts_are_answered_alone_in_their_frame_and_spaced_apart() {
             local asks = { { id = 1, seat = SEAT, question = "Towns" },
                            { id = 2, seat = SEAT, question = { Verdict = {} } },
                            { id = 3, seat = SEAT, question = { Verdict = {} } },
-                           { id = 4, seat = SEAT, question = "Towns" } }
+                           { id = 4, seat = SEAT, question = "Towns" },
+                           { id = 5, seat = SEAT, question = { RailPath = { nodes = {} } } },
+                           { id = 6, seat = SEAT, question = { RailPath = { nodes = {} } } },
+                           { id = 7, seat = SEAT, question = "Towns" } }
             local answered = {}
             local link = {
                 aiAsk = function(self) return table.remove(asks, 1) end,
@@ -784,12 +787,18 @@ fn verdicts_are_answered_alone_in_their_frame_and_spaced_apart() {
             CLOCK = CLOCK + 0.2
             frame()              -- the second verdict, alone
             frame()              -- then the towns behind it
+            frame()              -- the two sides of the loop, each alone
+            frame()
+            frame()              -- finally the towns
             return table.concat(frames, " | ")
             "#,
         )
         .eval()
         .unwrap();
-    assert_eq!(answered, "1 | 1,2 | 1,2 | 1,2,3 | 1,2,3,4");
+    assert_eq!(
+        answered,
+        "1 | 1,2 | 1,2 | 1,2,3 | 1,2,3,4 | 1,2,3,4,5 | 1,2,3,4,5,6 | 1,2,3,4,5,6,7"
+    );
 }
 
 /// The land on a grid: each cell's height in centimetres, water where the
@@ -981,4 +990,90 @@ fn a_verdict_counts_what_stands_in_the_way_not_what_the_build_makes() {
     assert_eq!(verdict.cost, 212_997);
     assert_eq!(verdict.collisions, 2, "the street and the industry");
     assert_eq!(verdict.messages[0].as_str(), "Collision");
+}
+
+#[test]
+fn passing_tracks_require_unique_owned_edges_and_the_exact_exit() {
+    let lua = lua();
+    lua.load(r#"
+        local C = api.type.ComponentType
+        C.BASE_NODE, C.SIGNAL_LIST, C.TRANSPORT_NETWORK = 901, 902, 903
+        api.type.Vec3f = { new = function(x,y,z) return {x,y,z} end }
+        api.type.Box3 = { new = function(a,b) return {a,b} end }
+        api.type.enum.EdgeObjectType = { SIGNAL = 5 }
+        api.type.enum.BaseEdgeType = { NORMAL = 0 }
+        api.type.Signal = { Type = { SIGNAL=0, ONE_WAY_SIGNAL=1, WAYPOINT=2 } }
+        tangent = {-1, 0, 0}
+        api.type.EdgeGeometry = { calcPos = function() return {{},tangent,{}} end }
+        governsReverse = true
+        api.engine.system.signalSystem = { getSignal = function(edge, reversed)
+            if edge.entity == 102 and edge.index == 0 and reversed == governsReverse then
+                return {entity=201,index=0}
+            end
+        end }
+        api.engine.system.octreeSystem = { findIntersectingEntities = function(_, f)
+            f(101) f(102)
+        end }
+        api.engine.system.streetSystem = { getNodeTrackSegments = function(n)
+            if duplicate then return {101,102,103} end
+            if n==1 and joined then return {101,104,105} end
+            if n==3 and joined and not broken then return {102,106,107} end
+            return {101,102}
+        end }
+        local t = { 100,0,0 }
+        local a = { node0=1, node1=2, tangent0=t, tangent1=t, type=0, objects={} }
+        -- The last edge runs against the query. Invert both side and position.
+        b = { node0=3, node1=2, tangent0=t, tangent1=t, type=0, objects={} }
+        owner = {player=77}
+        signal = { param=0.75, edgeObjectConstruction="::/path.con" }
+        kind = {type=1, edgePr={{entity=102,index=0}, true}}
+        local data = {
+            [C.BASE_EDGE] = { [101]=a, [102]=b, [103]=b },
+            [C.BASE_NODE] = { { position={0,0,0} }, { position={100,0,0} }, { position={200,0,0} } },
+            [C.PLAYER_OWNED] = { [101]={player=77}, [102]=owner, [201]={player=77} },
+            [C.EDGE_OBJECT] = { [201]=signal },
+            [C.SIGNAL_LIST] = { [201]={signals={kind}} },
+            [C.TRANSPORT_NETWORK] = { [102]={edges={{geometry={}}}} }
+        }
+        api.engine.getComponent = function(e,c) return data[c] and data[c][e] end
+        path = {nodes={{x=0,y=0,z=0},{x=100,y=0,z=0},{x=200,y=0,z=0}}}
+    "#).exec().unwrap();
+    use tpf3mp_bridge::ai::AiRailPath;
+    let state = || answer(&lua, "{ RailPath = path }");
+    let unknown = AiAnswer::RailPath(AiRailPath::Unknown);
+    assert_eq!(state(), AiAnswer::RailPath(AiRailPath::Single));
+    lua.load("joined=true").exec().unwrap();
+    assert_eq!(state(), AiAnswer::RailPath(AiRailPath::Joined));
+    for (change, restore) in [
+        ("broken=true", "broken=false"),
+        ("owner.player=88", "owner.player=77"),
+        ("b.type=1", "b.type=0"),
+        ("duplicate=true", "duplicate=false"),
+        ("path.nodes[3].z=5", "path.nodes[3].z=0"),
+    ] {
+        lua.load(change).exec().unwrap();
+        assert_eq!(state(), unknown, "{change}");
+        lua.load(restore).exec().unwrap();
+    }
+    lua.load("b.objects={{201,5}}").exec().unwrap();
+    assert_eq!(state(), unknown);
+    lua.load("path.exit={'path.con',{left=false,at=0.25}}")
+        .exec()
+        .unwrap();
+    assert_eq!(state(), AiAnswer::RailPath(AiRailPath::Signalled));
+    for (change, restore) in [
+        ("governsReverse=false", "governsReverse=true"),
+        ("kind.type=0", "kind.type=1"),
+        ("tangent={1,0,0}", "tangent={-1,0,0}"),
+        ("kind.type=2", "kind.type=1"),
+        ("signal.param=0.25", "signal.param=0.75"),
+        ("kind.edgePr=nil", "kind.edgePr={{entity=102,index=0},true}"),
+        ("path.exit[1]='other.con'", "path.exit[1]='path.con'"),
+        ("joined=false", "joined=true"),
+        ("api.engine.system.octreeSystem=nil", ""),
+    ] {
+        lua.load(change).exec().unwrap();
+        assert_eq!(state(), unknown, "{change}");
+        lua.load(restore).exec().unwrap();
+    }
 }

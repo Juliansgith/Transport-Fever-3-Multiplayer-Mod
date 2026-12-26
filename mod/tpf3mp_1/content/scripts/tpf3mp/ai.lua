@@ -10,6 +10,7 @@
 --   "Towns"                       the towns, largest first
 --   { Streets = { at, radius } }  the street edges near a place
 --   { Models = { mode } }         the vehicle models it may buy now
+--   { RailPath = { nodes, exit } } one side of an owned passing loop
 --   { Verdict = <action> }        the game's verdict on a build, as the
 --                                 seat's company would build it, nothing
 --                                 built (apply.proposalOf, makeProposalData)
@@ -1025,7 +1026,7 @@ function ai.verdict(seat, action, roster)
 		nodeCache, nodeCacheAt = {}, t0
 	end
 	local proposal, context = apply.proposalOf(action, { company = c and c.entity, roster = roster,
-		nodeCache = nodeCache })
+		nodeCache = nodeCache, aiVerdict = true })
 	local t1 = os.clock()
 	local made = { make = t1 - t0, parts = apply.costText and apply.costText(apply.lastCost) or "" }
 	ai.lastVerdict = made
@@ -1074,6 +1075,11 @@ function ai.answer(ask, roster, registry)
 	if type(q) == "table" and q.Route then return ai.route(q.Route.from, q.Route.to, api.type.enum.TransportMode.TRUCK) end
 	if type(q) == "table" and q.BusRoute then return ai.route(q.BusRoute.from, q.BusRoute.to, api.type.enum.TransportMode.BUS) end
 	if type(q) == "table" and q.Land then return ai.land(q.Land.at, q.Land.cells, q.Land.step) end
+	if type(q) == "table" and q.RailPath then
+		local c = companyOf(roster, ask.seat)
+		local ok, matches = pcall(module("apply").aiRailPath, q.RailPath, c and c.entity)
+		return { RailPath = ok and matches or "Unknown" }
+	end
 	if type(q) == "table" and q.Verdict then return ai.verdict(ask.seat, q.Verdict, roster) end
 	error("a question of no kind", 0)
 end
@@ -1142,7 +1148,11 @@ function ai.serve(link, room, budget)
 		if ask == nil then break end
 		local q = ask.question
 		local isVerdict = type(q) == "table" and q.Verdict ~= nil
-		if isVerdict and (served > 0 or (lastVerdictAt and os.clock() - lastVerdictAt < ai.VERDICT_GAP)) then
+		-- A loop check reads up to five local node sets. Give each side
+		-- a frame to itself, without consuming the game's verdict quota.
+		local isPath = type(q) == "table" and q.RailPath ~= nil
+		if ((isVerdict or isPath) and served > 0)
+			or (isVerdict and lastVerdictAt and os.clock() - lastVerdictAt < ai.VERDICT_GAP) then
 			heldAsk = ask
 			break
 		end
@@ -1160,7 +1170,8 @@ function ai.serve(link, room, budget)
 			link:aiAnswer(ask.id, false, text(answer, 250))
 		end
 		served = served + 1
-		if isVerdict then lastVerdictAt = os.clock() break end
+		if isVerdict then lastVerdictAt = os.clock() end
+		if isVerdict or isPath then break end
 	end
 	local now = os.clock()
 	if served > 0 then

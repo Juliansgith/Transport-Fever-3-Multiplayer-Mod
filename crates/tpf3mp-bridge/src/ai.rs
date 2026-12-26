@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use tpf3mp_proto::{
     BoundedVec, Payload, PlayerId, Text,
-    action::{LineId, LoanTerms, Pos, ResName, StationId, TownId, VehicleId},
+    action::{LineId, LoanTerms, NewSignal, Pos, ResName, StationId, TownId, VehicleId},
 };
 
 /// Most towns a [`AiAnswer::Towns`] lists: the largest.
@@ -107,6 +107,25 @@ pub enum AiQuestion {
     /// A directional road path for a passenger bus. A truck path need
     /// not be legal for buses, and one-way streets can break the return.
     BusRoute { from: Pos, to: Pos },
+    /// One side of a possible passing loop, in travel order, and the
+    /// expected signal at its exit. The world may be ahead of the memo.
+    RailPath {
+        nodes: BoundedVec<Pos, 5>,
+        exit: (ResName, NewSignal),
+    },
+}
+
+/// A local observation of the company's own ground track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiRailPath {
+    /// Missing, changed, ambiguous or unreadable.
+    Unknown,
+    /// Bare track, no switches.
+    Single,
+    /// Bare track with a switch at each end.
+    Joined,
+    /// Both switches and exactly the requested one-way exit signal.
+    Signalled,
 }
 
 /// What the game answers.
@@ -120,6 +139,7 @@ pub enum AiAnswer {
     Industries(BoundedVec<AiIndustry, MAX_AI_INDUSTRIES>),
     Route(AiRoute),
     Land(AiLand),
+    RailPath(AiRailPath),
 }
 
 /// An AI seat's company as its game sees it.

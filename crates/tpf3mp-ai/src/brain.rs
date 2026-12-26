@@ -39,6 +39,9 @@ use crate::{
     profile::{Profile, Strategy},
 };
 
+#[path = "expansion.rs"]
+mod expansion;
+pub use expansion::LoopSite;
 #[path = "train.rs"]
 mod train;
 pub use train::passenger_key;
@@ -252,6 +255,8 @@ pub struct Memo {
     /// Its rail lines with long stations, for trains of
     /// [`crate::train::WAGONS_LONG`] wagons: a train more on one is as long.
     pub long: Vec<u32>,
+    /// Freight loops postponed until their single-track start pays for itself.
+    pub deferred: Vec<LoopSite>,
 }
 
 /// A memo as drivers before the long stations kept it.
@@ -294,7 +299,14 @@ impl Memo {
         if let Ok(memo) = postcard::from_bytes::<Self>(bytes) {
             return Some(memo);
         }
-        if let Ok(m) = postcard::from_bytes::<MemoChains>(bytes) {
+        // The last layout ended with `long`. Postcard encodes struct
+        // fields consecutively, so read that suffix when present.
+        if let Ok((m, tail)) = postcard::take_from_bytes::<MemoChains>(bytes) {
+            let long = if tail.is_empty() {
+                Vec::new()
+            } else {
+                postcard::from_bytes(tail).ok()?
+            };
             return Some(Self {
                 served: m.served,
                 given_up: m.given_up,
@@ -303,7 +315,8 @@ impl Memo {
                 looped: m.looped,
                 closed: m.closed,
                 chains: m.chains,
-                long: Vec::new(),
+                long,
+                deferred: Vec::new(),
             });
         }
         if let Ok(m) = postcard::from_bytes::<MemoClosed>(bytes) {
@@ -316,6 +329,7 @@ impl Memo {
                 closed: m.closed,
                 chains: Vec::new(),
                 long: Vec::new(),
+                deferred: Vec::new(),
             });
         }
         let m = postcard::from_bytes::<MemoBefore>(bytes).ok()?;
@@ -328,6 +342,7 @@ impl Memo {
             closed: Vec::new(),
             chains: Vec::new(),
             long: Vec::new(),
+            deferred: Vec::new(),
         })
     }
 }
@@ -625,6 +640,8 @@ struct Priced {
 enum Stage {
     /// Building a rail line ([`train::RailStage`]).
     Rail(train::RailStage),
+    /// An existing railway, still running, adding one passing loop.
+    Expand(expansion::Check),
     /// Caring for its lines ([`upkeep::Upkeep`]).
     Upkeep(upkeep::Upkeep),
     /// Reading its company.
@@ -1003,8 +1020,16 @@ impl Brain {
             return None;
         }
         self.wake = None;
+        // A new driver cannot know when its predecessor last sent a
+        // loop order. Leave a full gap for the order to reach the world.
+        if self.company.is_none() && self.acted.is_none() && !self.memo.deferred.is_empty() {
+            self.acted = Some(now);
+            self.wake = Some(now + self.profile.action_gap);
+            return None;
+        }
         match self.stage.clone() {
             Stage::Rail(stage) => self.rail_poll(stage, now),
+            Stage::Expand(check) => self.check_loop(check, now),
             Stage::Upkeep(stage) => self.upkeep_poll(stage, now),
             // Its rest over, a look: what the look leads to waits no more
             // than its hands do. Run 57's Normal AI, a look's wait also put
@@ -1494,6 +1519,9 @@ impl Brain {
     /// The driving game's answer to its question, or why it has none.
     pub fn answered(&mut self, answer: Result<AiAnswer, String>, now: Instant) -> Option<Out> {
         let (question, _) = self.asked.take()?;
+        if let Stage::Expand(check) = self.stage {
+            return self.loop_answer(check, question, answer, now);
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(why) => {
@@ -2043,6 +2071,10 @@ impl Brain {
         // more, empty ones one fewer.
         if let Some(out) = self.upkeep(company, now) {
             return out;
+        }
+        if let Some(check) = self.ready_loop(company, now) {
+            self.stage = Stage::Expand(check);
+            return None;
         }
         // Nothing new while its settled lines lose money together and its
         // lines do not cover its loans: it waits, its upkeep selling what

@@ -67,30 +67,67 @@ debits while orders are still 20 seconds apart. The first candidate
 Three were on the passenger network, ten on the long haul and one on the
 ridge. The worst shortfall was 1,510,973 before the second freight payment.
 
-The revised planner kept all 90 solvent at 4×. All paid off their loans,
+The first revision (`9b327724`) kept all 90 solvent at 4×. All paid off their loans,
 grew cash in the final five years and retained profitable rail service
 where freight was available. Easy's first long-haul receipt moved from
 months 23–26 to months 17–20. The long-haul model charges 100,000 per
 piece of track. In a separate sensitivity run, charging 170 per metre
 instead also kept all ten Easy long-haul starts solvent.
 
-There is a trade-off. A railway built under early debt pressure has no
-passing loops and cannot add a second train. On the long haul Easy's
-median cash after 25 years fell from 121.3 million to 100.0 million.
-The higher figure included companies that had already gone overdrawn.
-On the ridge at 4×, Easy started with buses and received its first rail
-fare in months 133–163. An upgrade path for single-track lines and a
-faster transition to rail on difficult terrain remain worth testing.
+That revision postponed loops with no way to add them later. Median
+long-haul cash for Easy at year 25 fell from 121.3 million (including
+starts with overdrafts) to 100.0 million. On the ridge Easy fell back
+to buses and did not receive rail income until months 133–163.
+
+## Follow-up on 2026-12-26
+
+With the same 20-second action gap, Easy can put more plain track in a
+single order while retaining each node on its planned elevation profile.
+On ridge seed 7 the first route fell from 11 orders to 8. The previous
+planner rejected three routes because it could not fund two deliveries,
+then had its first rail receipt in month 163. The grouped route paid in
+month 16. The cash reserve and loan terms stayed the same.
+
+The table compares the ten matched Easy starts per market at 4× with
+`9b327724`. Cash is the median in millions of game currency. Each
+completed upgrade added a siding and two one-way signals after the
+opening debt was gone.
+
+| Market | First rail fare before | First rail fare now | Cash at 25 before | Cash at 25 now | Cash at 50 before | Cash at 50 now | Upgrades |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Long haul | 17–20 months | 16–20 months | 100.0 | 128.3 | 217.6 | 280.1 | 10/10 |
+| Ridge | 133–163 months | 15–16 months | 72.3 | 121.0 | 207.7 | 259.2 | 5/10 |
+
+All 20 had more cash at year 25. The other 160 runs gave identical
+sample rows. All 180 paid off their debt without overdrafts and grew
+cash over the last five years. All 120 freight companies still ran
+trains and made a positive rail operating profit over those five years.
+The model aggregates train capacity on a timetable. It cannot show
+whether trains actually pass each other without blocking.
+
+A separate check priced track at 170 per metre to remove the discount
+from grouping orders. It charged 18,000 for the signal pair, 3,000
+annual upkeep with two trains and a 25% longer round with two trains.
+All 20 starts stayed solvent with first receipts in the same month
+ranges. Median cash at year 25 was 122.7 million for long haul and
+120.0 million on the ridge. The extra time is a sensitivity assumption.
+
+Two regressions replace the driver after each order, once using the
+new memo and once with a memo from before the order. The driver
+recognizes the completed work in both cases. Dropping the signal order
+instead leaves one train on the line. Lua tests separately exercise the
+read and proposal against mocked components. These fixtures cannot
+confirm native signal behavior or the frame budget.
 
 ## Reproducing the candidate
 
 ```sh
 cargo test --locked -p tpf3mp-ai
-cargo test --locked -p tpf3mp-ai --test brain fifty_years_ -- --ignored --nocapture --test-threads=1
+cargo test --locked -p tpf3mp-ai --test brain seasons:: -- --ignored --nocapture --test-threads=1
 ```
 
-The first command includes six long regressions. The second runs the
-90 cases at each speed. A `sample` row records scenario, difficulty, seed,
+The first command includes the long regressions. The second runs the
+90 cases at each speed and the 20 distance-priced starts. A `sample` row records scenario, difficulty, seed,
 first fare month, minimum cash, cash at years 25 and 50, lines, vehicles,
 first rail fare month, final five-year rail operating income and final
 five-year cash change. A first fare month of zero means none. Set
@@ -142,6 +179,9 @@ Record monthly cash, debt, delivered freight, actual round times and
 running costs. Inspect both directions at bus stops, walking access,
 cargo catchments, slopes, junctions and failed construction. Check
 driver handover, replica agreement and the 1.5 ms world-read budget.
+On a fast-room freight start, watch both trains pass at the new loop,
+check that a missing exit holds the second purchase and compare the
+signal direction with the driver's network lookup.
 Run the multiplayer company-value ladder over ten seeds on each of two
 maps and follow the services through fleet replacement. Keep AI servers
 opt-in pending those results.

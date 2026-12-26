@@ -247,12 +247,31 @@ if they still pay and meet the delivery deadline.
 two orders take at least one loan month, it reserves up to a year of
 payments, or more for a longer freight round. The planner ranks intercity
 bus routes by their eventual service and checks that one bus can open a
-paying service. It keeps railways built under that pressure single-track
-without passing loops. This limits them to one train. On straight level
-ground it can lay three roughly 100 m edges as two of up to 160 m,
-preserving the alignment and normal proposal checks. A build forecast
-of a year or more with outstanding debt allows 50% longer for deliveries
-without assuming any additional fares.
+paying service. A railway opened under this pressure starts with one
+track. On level straights it can lay three roughly 100 m edges as two of
+up to 160 m. On ordinary ground it can group up to nine edges in a
+kilometre into one order. The grouping preserves every planned height and
+bend. Bridges, tunnels and crossings keep their shorter builds. Every
+piece still goes through the game's price and collision checks. A build
+forecast of a year or more with outstanding debt allows 50% longer for
+deliveries without assuming any additional fares.
+
+**Adding a passing loop later.** The company remembers a suitable stretch
+near the middle of a new single-track freight line. It waits until the
+loan is paid, the train has had time for a round, the line has earned
+a profit and at least a trainload of freight (60 units minimum) is
+waiting. It keeps enough money for the opening train's price or two
+million, whichever is more, beyond its normal reserves. It checks the
+stops, ownership and existing track before building the siding. Once it
+sees both routes through the switches, it submits both one-way exit
+signals in one order. Only seeing both exits working in the intended
+directions lets upkeep add a train. Missing or ambiguous track, a refused
+proposal or an unconfirmed signal leaves one train in service.
+
+The driver saves up to 32 sites with the company. A replacement driver
+waits out an action interval and checks the actual switches and signals
+again. It can pick up an upgrade even when the previous driver's last
+order reached the game ahead of its memo.
 
 **Expanding a fleet.** A queue can persist through several planning cycles.
 The AI lets the scheduled vehicles depart first. Where the timetable and
@@ -613,7 +632,7 @@ or one fewer shows in a line's load and money only over the next weeks.
   20 m of a street takes the crossing's place, so no edge is too short
   for its grade. Before 1970, for a train no faster than 65 km/h, its
   bridges are trestles, cheaper and as fast as its train. Then it puts
-  every piece of the planned track (about six edges each) to the game's
+  every piece of the planned track (normally six edges) to the game's
   verdict, still before building anything, its joins as new nodes; a
   piece the game would refuse it routes round and lays the line out
   again, and a line it cannot lay out between one pair of placements it
@@ -815,11 +834,12 @@ for Part 3's lines, vehicles and stations where they need them.
 
 ## Testing
 
-Run `cargo test -p tpf3mp-ai` for the focused suite, including six
-50-year regression scenarios. Run the full offline matrix at 1× and 4× with
+Run `cargo test -p tpf3mp-ai` for the focused suite, including
+50-year regression scenarios, missing signals and driver changes. Run
+the offline matrix at 1× and 4× and the separate distance pricing test with
 
 ```sh
-cargo test -p tpf3mp-ai --test brain fifty_years_ -- --ignored --nocapture --test-threads=1
+cargo test -p tpf3mp-ai --test brain seasons:: -- --ignored --nocapture --test-threads=1
 ```
 
 [The offline test report](../investigation/AI_ECONOMY_1.7.0.md) describes

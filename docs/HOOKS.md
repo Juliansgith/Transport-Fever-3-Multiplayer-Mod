@@ -4047,7 +4047,23 @@ see (sent before the click, without the type); the cost of a type (the
 replay builds at the game's cost for its proposal).
 ### AI players' questions
 
-Bridge 44 adds `AiQuestion::BusRoute`. Each direction is a separate
+Bridge 45 adds `AiQuestion::RailPath`. The driver supplies up to five
+positions in travel order and the expected exit signal. The mod checks
+nearby track through the octree, including ownership, objects and the
+number of tracks meeting each node. A clear path can be single or have
+a switch at each end. A signalled path also needs the right model and
+position, a one-way `SIGNAL_LIST` entry and a matching directional
+`signalSystem.getSignal` lookup on the transport network. Missing or
+ambiguous data returns `Unknown`. Each side of the loop gets a separate
+frame, with no other AI queries in that frame.
+
+An AI verdict can price a pair of one-way exits together using the
+existing `PlaceSignals` action. It checks both local edges are still
+clear and owned by the company. The normal acceptance switch still
+applies. Player previews and ordered replay keep their existing behavior.
+Only the agent-to-hook bridge version changes.
+
+Bridge 44 added `AiQuestion::BusRoute`. Each direction is a separate
 pathfinder request in bus mode with the existing `AiAnswer::Route`
 reply. The agent checks both before placing intercity stops. Truck
 queries still use `AiQuestion::Route` in truck mode. The agent and hook

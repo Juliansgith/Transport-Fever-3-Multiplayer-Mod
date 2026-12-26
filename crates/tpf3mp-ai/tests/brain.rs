@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use tpf3mp_ai::{Brain, Out, place::P};
 use tpf3mp_bridge::ai::{
     AiAnswer, AiCompany, AiDepot, AiEnd, AiIndustry, AiLand, AiLine, AiLoan, AiModel, AiNeed,
-    AiOutput, AiQuestion, AiRoute, AiStation, AiStreet, AiTown, AiTravel, AiVehicle, AiVerdict,
-    land,
+    AiOutput, AiQuestion, AiRailPath, AiRoute, AiStation, AiStreet, AiTown, AiTravel, AiVehicle,
+    AiVerdict, land,
 };
 use tpf3mp_proto::{
     AiDifficulty, BoundedVec, FixedBytes, PlayerId, RoomId, Text,
@@ -87,6 +87,8 @@ struct World {
     /// depots' joins among them), and the track's length laid, in metres.
     rail_stations: Vec<StationId>,
     track_nodes: Vec<Pos>,
+    ground_track: Vec<EdgeEnds>,
+    signal_pairs: Vec<tpf3mp_proto::action::PlaceSignals>,
     track_laid: f64,
     /// Rail stations refused within 600 m of here; no wagon for any cargo.
     refuse_rail_near: Option<Pos>,
@@ -122,6 +124,7 @@ struct World {
     station_cost: Option<fn(Pos) -> i64>,
     /// What the game charges for a piece of track (none: 10,000).
     track_cost: Option<i64>,
+    track_per_metre: Option<f64>,
     /// How many industries a rail station it builds reaches (none: not
     /// said).
     rail_reach: Option<u16>,
@@ -219,6 +222,8 @@ impl World {
             truck_stations: Vec::new(),
             rail_stations: Vec::new(),
             track_nodes: Vec::new(),
+            ground_track: Vec::new(),
+            signal_pairs: Vec::new(),
             track_laid: 0.0,
             refuse_rail_near: None,
             no_wagons: false,
@@ -238,6 +243,7 @@ impl World {
             depot_quotes: Vec::new(),
             station_cost: None,
             track_cost: None,
+            track_per_metre: None,
             rail_reach: None,
             station_quotes: Vec::new(),
             touches: None,
@@ -522,6 +528,7 @@ impl World {
                 ])
                 .unwrap(),
             ),
+            AiQuestion::RailPath { nodes, exit } => AiAnswer::RailPath(self.rail_path(nodes, exit)),
             AiQuestion::Verdict(payload) => {
                 let action = Action::from_payload(payload).unwrap();
                 if self.rival_depots > 0
@@ -573,8 +580,75 @@ impl World {
         }
     }
 
+    // Only the links actually laid and the signals actually seen count.
+    fn rail_path(
+        &self,
+        nodes: &[Pos],
+        exit: &(
+            tpf3mp_proto::action::ResName,
+            tpf3mp_proto::action::NewSignal,
+        ),
+    ) -> AiRailPath {
+        let degree = |p| {
+            self.ground_track
+                .iter()
+                .filter(|e| e.a == p || e.b == p)
+                .count()
+        };
+        let ends = degree(nodes[0]);
+        if !(2..=3).contains(&ends)
+            || degree(*nodes.last().unwrap()) != ends
+            || nodes[1..nodes.len() - 1].iter().any(|&p| degree(p) != 2)
+        {
+            return AiRailPath::Unknown;
+        }
+        let mut state = if ends == 2 {
+            AiRailPath::Single
+        } else {
+            AiRailPath::Joined
+        };
+        for (i, w) in nodes.windows(2).enumerate() {
+            let edge = EdgeEnds { a: w[0], b: w[1] };
+            if !self.clear_ground(edge) {
+                return AiRailPath::Unknown;
+            }
+            for pair in &self.signal_pairs {
+                for e in pair
+                    .edges
+                    .iter()
+                    .filter(|e| e.edge == edge || (e.edge.a == edge.b && e.edge.b == edge.a))
+                {
+                    if state != AiRailPath::Joined
+                        || i + 2 != nodes.len()
+                        || !pair.one_way
+                        || pair.model != exit.0
+                        || e.edge != edge
+                        || e.add[..] != [exit.1]
+                    {
+                        return AiRailPath::Unknown;
+                    }
+                    state = AiRailPath::Signalled;
+                }
+            }
+        }
+        state
+    }
+
+    fn clear_ground(&self, edge: EdgeEnds) -> bool {
+        let same = |e: &EdgeEnds| *e == edge || (e.a == edge.b && e.b == edge.a);
+        self.ground_track.iter().filter(|e| same(e)).count() == 1
+            && !self.signals.iter().any(|s| same(&s.edge.ends))
+    }
+
     fn verdict(&self, action: &Action) -> AiVerdict {
         let ok = match action {
+            Action::PlaceSignals(p) => {
+                p.one_way
+                    && p.edges.len() == 2
+                    && p.edges.iter().all(|e| {
+                        self.clear_ground(e.edge) && e.remove.is_empty() && e.add.len() == 1
+                    })
+            }
             // A signal on a track of the world's: both its ends nodes laid.
             Action::PlaceStop(stop) if stop.object == EdgeObjectKind::Signal => {
                 self.track_node(stop.edge.ends.a).is_some()
@@ -649,6 +723,22 @@ impl World {
             }
             Action::BuildConstruction(b) if b.file.as_str().contains("modular_terminal") => {
                 self.station_cost.map_or(10_000, |f| f(b.transform.origin))
+            }
+            Action::PlaceSignals(_) if self.track_per_metre.is_some() => 18_000,
+            Action::BuildTrack(track) if self.track_per_metre.is_some() => {
+                let v = &track.polyline.vertices;
+                let length = track
+                    .polyline
+                    .links
+                    .iter()
+                    .map(|l| {
+                        let at = |i| P::of(v[usize::from(i)].pos);
+                        at(l.from).flat_distance(at(l.to))
+                    })
+                    .sum::<f64>();
+                #[allow(clippy::cast_possible_truncation)]
+                let quote = (length * self.track_per_metre.unwrap()).round() as i64;
+                quote
             }
             Action::BuildTrack(_) => self.track_cost.unwrap_or(10_000),
             _ => 10_000,
@@ -737,6 +827,10 @@ impl World {
                     self.loans -= 1;
                 }
             },
+            Action::PlaceSignals(pair) => {
+                assert!(pair.one_way && pair.edges.len() == 2);
+                self.signal_pairs.push(pair);
+            }
             Action::PlaceStop(stop) if stop.object == EdgeObjectKind::Signal => {
                 assert!(stop.one_way);
                 self.signals.push(stop);
@@ -896,6 +990,9 @@ impl World {
                     let (a, b) = (v[usize::from(link.from)].pos, v[usize::from(link.to)].pos);
                     let len = f64::from(b.x - a.x).hypot(f64::from(b.y - a.y)) / 1000.0;
                     assert!(len <= 200.0, "an edge of {len} m");
+                    if link.owned && link.structure == Structure::Ground {
+                        self.ground_track.push(EdgeEnds { a, b });
+                    }
                     self.track_laid += len;
                 }
                 #[allow(clippy::cast_possible_truncation)]
@@ -3959,6 +4056,20 @@ fn a_passenger_train_that_lost_money_is_not_followed_by_another() {
             .iter()
             .any(|(_, kind, made)| *kind == 3 && *made < 0)
     );
+}
+
+#[test]
+fn the_previous_memo_keeps_long_platforms_and_never_invents_a_loop() {
+    let saved = tpf3mp_ai::Memo {
+        rail_lines: vec![4, 8],
+        long: vec![4, 8],
+        looped: vec![(4, 1)],
+        ..tpf3mp_ai::Memo::default()
+    };
+    let mut bytes = postcard::to_allocvec(&saved).unwrap();
+    // Drop the newest field, an empty vector, to match the old wire layout.
+    assert_eq!(bytes.pop(), Some(0));
+    assert_eq!(tpf3mp_ai::Memo::read(&bytes), Some(saved));
 }
 
 #[test]

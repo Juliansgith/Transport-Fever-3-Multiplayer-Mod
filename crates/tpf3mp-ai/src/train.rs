@@ -306,6 +306,8 @@ pub(super) struct RailProject {
     /// Its passing loops: each one's first node of the line it runs beside,
     /// and its side.
     pub looped: Vec<(usize, f64)>,
+    /// One site kept for later when opening under debt pressure.
+    pub deferred: Option<(usize, f64)>,
     /// How many of them have both their signals.
     pub signalled: u8,
     /// It carries passengers between two towns, not a cargo: `from` stands
@@ -503,7 +505,7 @@ impl RailProject {
     /// The edges of line each of its passing loops runs beside: room for
     /// its train.
     pub fn loop_edges(&self) -> usize {
-        if self.wagons_most > WAGONS_MOST {
+        if self.modules == STATION_MODULES_LONG {
             rail::LOOP_EDGES_LONG
         } else {
             rail::LOOP_EDGES
@@ -760,6 +762,7 @@ impl Brain {
             engines: Vec::new(),
             train: None,
             looped: Vec::new(),
+            deferred: None,
             signalled: 0,
             share: None,
             passengers,
@@ -1228,7 +1231,7 @@ impl Brain {
         } else {
             nodes
         };
-        project.pieces = rail::pieces(&nodes, year, &project.prices);
+        project.pieces = rail::split_pieces(&nodes, year, &project.prices, opening_on_credit);
         project.piece = 0;
         let crossings = nodes.iter().filter(|n| n.crossing.is_some()).count();
         let (bridges, tunnels) = (
@@ -1242,7 +1245,11 @@ impl Brain {
                 .count(),
         );
         // Passing loops on a long line, for more trains.
+        project.deferred = None;
         project.looped = if opening_on_credit {
+            if !project.passengers {
+                project.deferred = rail::middle_loop(&project.land, &nodes, project.loop_edges());
+            }
             Vec::new()
         } else {
             rail::loop_sites(&project.land, &nodes, project.loop_edges())
@@ -1954,7 +1961,12 @@ impl Brain {
                     {
                         self.memo.looped.push((line.id.0, project.signalled));
                     }
-                    if project.wagons_most > WAGONS_MOST && !self.memo.long.contains(&line.id.0) {
+                    if let Some(site) = super::LoopSite::planned(project, line.id, stops) {
+                        self.memo.keep_loop(site);
+                    }
+                    if project.modules == STATION_MODULES_LONG
+                        && !self.memo.long.contains(&line.id.0)
+                    {
                         self.memo.long.push(line.id.0);
                     }
                     if !self.memo.rail_lines.contains(&line.id.0) {

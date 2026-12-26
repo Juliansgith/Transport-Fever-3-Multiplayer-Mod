@@ -19092,6 +19092,39 @@ fn a_signal_keeps_the_settings_the_tool_built_it_with_in_every_game() {
     assert_eq!(built, "4 1 2 18 nil");
 }
 
+#[test]
+fn an_ai_prices_both_loop_exits_together_without_building_or_scanning_the_map() {
+    let (lua, _script) = engine();
+    lua.load(FAKE_NETWORK).exec().unwrap();
+    lua.load(FAKE_STOPS).exec().unwrap();
+    lua.load(FAKE_TRACKS).exec().unwrap();
+    lua.load(r#"
+        EDGES[200].objects = {}
+        local apply = ug_require("tpf3mp_1::/scripts/tpf3mp/apply.lua")
+        api.type.Box3 = { new = function(a,b) return {a,b} end }
+        api.engine.system.octreeSystem = { findIntersectingEntities = function(_, visit)
+            visit(200) visit(201)
+        end }
+        api.engine.system.streetSystem.getNode2TrackEdgeMap = function() error("read every track") end
+        local function edge(a,b)
+            return { edge={a=NODES[a], b=NODES[b]}, add={{at=0.25, left=false}}, remove={} }
+        end
+        local pair = { PlaceSignals = {
+            model="infrastructure/signal/signal_path_c.con", one_way=true,
+            edges={ edge(20,21), edge(21,22) }, params={} } }
+        assert(not apply.proposalOf(pair, { company=25 }))
+        local p,c = apply.proposalOf(pair, { company=25, aiVerdict=true })
+        assert(p, c)
+        local signals = p.streetProposal.edgeObjectsToAdd
+        assert(#signals == 2 and signals[1].oneWay and signals[2].oneWay)
+        assert(signals[1].param == 0.25 and not signals[1].left)
+        assert(signals[2].param == 0.75 and signals[2].left)
+        assert(#SENT == 0 and #EDGES[200].objects == 0 and #EDGES[201].objects == 0)
+        api.engine.system.octreeSystem = nil
+        assert(not apply.proposalOf(pair, { company=25, aiVerdict=true }))
+    "#).exec().unwrap();
+}
+
 /// Auto Signals after its player's signal (D27; docs/MODS.md): the script's
 /// build, both tracks rebuilt with signals added and one replaced, goes to
 /// the room from the player's game as a PlaceSignals, once its acceptance
