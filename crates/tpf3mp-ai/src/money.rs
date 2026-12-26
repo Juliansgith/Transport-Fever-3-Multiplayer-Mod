@@ -12,6 +12,66 @@
 use tpf3mp_bridge::ai::AiCompany;
 use tpf3mp_proto::action::LoanTerms;
 
+use crate::econ;
+
+/// Cash required *in addition to* construction and vehicle purchases.
+/// A freight train pays in lumps. Cover construction, the first trip and
+/// the interval to the next load, including the month in which the bank
+/// can debit the account before the train arrives. Credit no future
+/// orders or extra loans. Positive earnings from existing lines get only
+/// half credit until the new service has proved itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Opening {
+    pub build_seconds: f64,
+    pub first_seconds: f64,
+    pub round_seconds: f64,
+    pub annual_fares: f64,
+    pub annual_running: f64,
+    pub vehicles: u32,
+    pub departure_gap: f64,
+}
+
+impl Opening {
+    #[allow(clippy::cast_precision_loss)]
+    pub fn reserve(self, company: &AiCompany) -> f64 {
+        let books = Books::of(company);
+        let month = if company.month > 0 {
+            f64::from(company.month) / 1000.0
+        } else {
+            econ::YEAR / 12.0
+        };
+        let existing = books.earning as f64;
+        let shortfall = |seconds: f64| {
+            let months = ((self.build_seconds + seconds) / month).ceil() + 1.0;
+            let debt = company
+                .owed
+                .iter()
+                .map(|loan| {
+                    let due = if loan.months_left == 0 {
+                        months
+                    } else {
+                        months.min(f64::from(loan.months_left))
+                    };
+                    due * loan.payment as f64
+                })
+                .sum::<f64>();
+            // The first vehicle runs now, the others are bought as
+            // they depart. Set aside every purchase price in full but
+            // charge running costs only for time in service.
+            let fleet = self.vehicles.max(1);
+            let active = (0..fleet)
+                .map(|i| (seconds - f64::from(i) * self.departure_gap).max(0.0))
+                .sum::<f64>();
+            debt - months * existing.min(0.0) - (months - 1.0) * existing.max(0.0) * 0.5
+                + self.annual_running * active / f64::from(fleet) / econ::YEAR
+        };
+        let first = self.annual_fares * self.round_seconds / econ::YEAR;
+        (books.cushion() as f64)
+            .max(shortfall(self.first_seconds))
+            .max(shortfall(self.first_seconds + self.round_seconds) - first * 0.75)
+    }
+}
+
 /// How many months of loan payments it keeps in hand before it spends: the
 /// payments fall due whatever its lines earn.
 pub const CUSHION_MONTHS: i64 = 4;
@@ -101,6 +161,9 @@ pub fn offer_to_take(
 /// What its first lines need, at least: bus and truck lines of half a
 /// million or so each, its railways waiting on its lines' earnings.
 pub const START_NEED: i64 = 5_000_000;
+/// The most it starts on where an offer within it lends what it needs:
+/// what it does not build on in its first years it pays interest on.
+pub const START_MOST: i64 = 15_000_000;
 /// The fewest of the game's months a loan to start with is paid back over:
 /// one paid back within the year takes so much a month no new line carries
 /// it (the long run's 5 million over 12 months, 425,750 a month).
@@ -129,7 +192,22 @@ fn start_loan(company: &AiCompany) -> Option<LoanTerms> {
         list.min_by_key(|o| (o.percentage, o.amount))
             .map(|o| (*o).clone())
     };
-    cheapest(&mut long.iter().filter(|o| o.amount >= START_NEED))
+    // Of those that lend what it needs and no more than it can put to
+    // work, the one that takes least a month for what it lends: its first
+    // lines earn little, and a loan paid back over many years leaves them
+    // room (a line between two towns takes a year to show what it earns).
+    #[allow(clippy::cast_precision_loss)]
+    let lightest = long
+        .iter()
+        .filter(|o| (START_NEED..=START_MOST).contains(&o.amount))
+        .filter_map(|o| {
+            let pays = payment(o, company.month)?;
+            Some((pays as f64 / o.amount as f64, *o))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.amount.cmp(&b.1.amount)))
+        .map(|(_, o)| o.clone());
+    lightest
+        .or_else(|| cheapest(&mut long.iter().filter(|o| o.amount >= START_NEED)))
         .or_else(|| cheapest(&mut long.iter()))
 }
 
@@ -191,6 +269,7 @@ mod tests {
                         income: None,
                         recent: None,
                         problems: 0,
+                        round: 0,
                     })
                     .collect(),
             )
@@ -274,7 +353,7 @@ mod tests {
         .unwrap();
         let books = Books::of(&start);
         // Every difficulty: what its first lines need at the least interest,
-        // 6 million over three years at 3 %, never the year's 425,750 a
+        // 6 million over three years at 3 %, never the year's 433,334 a
         // month nor 27 million at 10 % it would not build on.
         for big in [true, false] {
             let offer = offer_to_take(&start, &books, big, 1.25).unwrap();

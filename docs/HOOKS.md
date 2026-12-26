@@ -4047,6 +4047,29 @@ see (sent before the click, without the type); the cost of a type (the
 replay builds at the game's cost for its proposal).
 ### AI players' questions
 
+Bridge 45 adds `AiQuestion::RailPath`. The driver supplies up to five
+positions in travel order and the expected exit signal. The mod checks
+nearby track through the octree, including ownership, objects and the
+number of tracks meeting each node. A clear path can be single or have
+a switch at each end. A signalled path also needs the right model and
+position, a one-way `SIGNAL_LIST` entry and a matching directional
+`signalSystem.getSignal` lookup on the transport network. Missing or
+ambiguous data returns `Unknown`. Each side of the loop gets a separate
+frame, with no other AI queries in that frame.
+
+An AI verdict can price a pair of one-way exits together using the
+existing `PlaceSignals` action. It checks both local edges are still
+clear and owned by the company. The normal acceptance switch still
+applies. Player previews and ordered replay keep their existing behavior.
+Only the agent-to-hook bridge version changes.
+
+Bridge 44 added `AiQuestion::BusRoute`. Each direction is a separate
+pathfinder request in bus mode with the existing `AiAnswer::Route`
+reply. The agent checks both before placing intercity stops. Truck
+queries still use `AiQuestion::Route` in truck mode. The agent and hook
+must agree on bridge version. The room protocol and log format stay
+unchanged.
+
 Since bridge version 39 both rooms the agent hands the game, the main
 menu's lobby (`LobbyRoom`) and the running game's (`RoomInfo`), say whether
 its owner may seat AI players (`ai_seats`: the server seats them,
@@ -4055,7 +4078,7 @@ only where it is, and the game's Lua sees it as `room.ai_seats` and
 `status.ai_seats`.
 
 An AI player (docs/AI_PLAYERS.md, D32) thinks in the agent of the member
-whose game drives it, and asks that game about the world (bridge 40):
+whose game drives it, and asks that game about the world (bridge 41):
 the agent sends `ToHook::AiAsk { id, ask }` (`tpf3mp_bridge::ai`: the
 seat's company (its rail stations with their track ends since bridge
 version 33: where the world's track meets each, and whether any does
@@ -4085,7 +4108,12 @@ do; since bridge version 37 what other companies have at it: their
 stations held by a construction within 300 m, and their cargo lines that
 stop at its own station), the streets near a place (each edge's ends, its curve's middle,
 template, owner, objects and structure), whether trucks can drive
-between two places (the game's pathfinder), the vehicle models of a
+between two places (the game's pathfinder; since bridge version 42 with
+how long the road it found is, the lengths of its edges together, each
+path item naming an edge of a `TRANSPORT_NETWORK`; since bridge version
+43 the company answer says of each of its stations how many industries
+and other cargo takers stand in its catchment,
+`catchmentAreaSystem.getStationCatchables(station, true)`), the vehicle models of a
 transport mode (of a cargo: those whose loads take one of its classes,
 with their capacity for it; since bridge version 33 a land vehicle's
 engine power, tractive effort, empty weight, length and whether its
@@ -4095,8 +4123,14 @@ vehicle store reads them), the land on a grid of at most 24 by 24 cells
 within its half diagonal, water, a construction, a street or a track;
 since bridge version 40 whether its constructions are town houses alone,
 the town buildings' own (`TOWN_BUILDING.construction`);
-16 by 16 cells read in about 7 ms on the rig's big fixture), or the
-game's verdict on an action), the session
+16 by 16 cells read in about 7 ms on the rig's big fixture), the towns
+(since bridge version 41 with how many people each one's houses hold
+(`getLandUsePersonCapacities`), the share of them riding lines
+(`getTownLineUsage`) and, for the eight other towns most of them work
+and shop in, how many do and how many of those by a line
+(`getSourceToDestinationCount` for shops and workplaces, the town
+window's destinations; the whole answer 23 ms for the fixture's 55
+towns), or the game's verdict on an action), the session
 hands it on as `Notice::AiAsk`, and `crate::ai` keeps it until the GUI
 takes it. The mod's GUI state (`tpf3mp/ai.lua`, every frame within 1.5
 ms) calls `tpf3mp_native.aiAsk()` for the next question, a table

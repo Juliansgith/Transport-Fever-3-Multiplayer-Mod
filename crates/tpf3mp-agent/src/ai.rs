@@ -27,9 +27,9 @@ const MEMO_EVERY: Duration = Duration::from_secs(30);
 /// room hands seats to a game that keeps up with it, which may have loaded
 /// the room's world a moment ago and still be replaying turns.
 const SETTLE_IN: Duration = Duration::from_secs(5);
-/// How far apart the room's AI seats open their first lines, in the order
-/// the room lists them: about how long one takes to plan and build.
-const FIRST_LINES_APART: Duration = Duration::from_secs(180);
+/// Stagger opening surveys to spread the driver's work. Opponents
+/// observe only the published world, never one another's proposed lines.
+const FIRST_LINES_APART: Duration = Duration::from_secs(20);
 /// How often the minds' thread looks at them while nothing comes in.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
 
