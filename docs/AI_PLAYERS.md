@@ -5,7 +5,7 @@ enables `--ai-players`. The default remains off. The opponents use the same
 ordered actions, money, prices and visible information as human players
 ([D32](DECISIONS.md), [server setup](OPERATIONS.md#ai-players)).
 
-**v1.7.0 in development, 2026-12-26.** Companies operate town and intercity
+**v1.7.0 in development, 2026-12-27.** Companies operate town and intercity
 buses, trucks and trains. Each starts without cash, takes an offered loan
 and builds its own service. In [ordinary starts on Steam build 40464](../investigation/AI_NETWORKS_1.7.0.md)
 Normal and Hard expanded bus networks and paid off their loans. The tests
@@ -247,14 +247,23 @@ A direct road service normally needs 50,000 annual profit and a
 the buses must recover their purchase price in 3½ years after all new
 upkeep, and the complete project including reusable facilities within
 10½ years. Normal and Hard compare the available buses on each route
-and check the quoted model is still for sale before purchase. While
-earnings fall short of loan payments, they discount a bus's return
-for the trip from the depot and the time to its first fare. This can
-favour a slightly dearer, faster bus when margins are similar. The
-opening requires a 50% margin over the forecast cost (run 68's Hard AI opened a line its stops left
-it no bus for); a town's own line, with what its stops, a depot where it
-has none by and its first bus are reckoned at (it began one with
-150,000 until runs 72 and 73 each left a town's line without a bus).
+and check the quote again before purchase. If the year changes during
+construction, a company with a bus quote checks the new catalogue
+before continuing. Another model must offer at least the same seats and
+speed for no more purchase or running cost. Otherwise the company
+can reuse the completed stops on a later survey.
+
+When earnings fall short of loan payments, Normal and Hard also
+weigh the time from the depot to the first fare. This can favour a
+slightly dearer, faster bus when margins are similar. A new intercity
+bus line requires a 50% margin over the forecast cost. In run 68,
+Hard spent too much on stops to afford its first bus.
+
+For a town bus the company sets aside the cost of the stops, any
+new depot and the first bus. It also keeps the instalments due between
+orders at the current game speed, both before placing the first stop
+and again before committing to a depot. Missing repayment details
+put the local project on hold.
 
 **Cargo goes where it pays, to whoever takes it.** What a producer makes
 that no one carries away yet goes to the town short of it, or the works
@@ -510,13 +519,31 @@ district in each town. When both ends need a depot, potential later
 branches influence which town gets it. A subsequent service can use
 a connected road depot up to 3.5 km away, even if both towns are new
 to the network.
-The driver checks the dispatch route before the first build and
-requires a reported path length. The drive may take at most 40% of
-a game year. For a separate approach the road may be at most
-4.5 km. Within 400 m the game's street searches can overlap, so the
-driver checks the path from the entrance to the next stop. A blocked
-garage can give way to a second one at either end. Trucks check a
-second garage near the source. The build rechecks the chosen depot.
+
+Before building, the driver checks the road from the garage. The
+bus must be able to reach the route within 40% of a game year. When
+facility prices are known, Normal and Hard check each bus against
+both that drive and the service it would run. As on the passenger
+route, the time estimate uses the greater of the straight distance
+and 78% of the road length, since the assumed pace already allows
+for bends. Easy and estimates without facility prices use the full
+road length. The limit on this distance is 4.5 km.
+
+Within 400 m the game's street searches can overlap, so the driver
+checks the path from the entrance to the next stop. A blocked garage
+can give way to a second one at either end. With just one garage,
+Normal and Hard can also try dispatching to the farther terminus.
+That road can be shorter. Trucks check a second garage near the
+source and keep the full approach length. The build rechecks the
+chosen depot.
+
+When the usual routes do not pay, a profitable, debt-free Normal or
+Hard company can try one direct bus from a garage between 3.5 and
+4.5 km away. It needs known facility prices, positive annual and
+recent results on a working line, enough cash for two openings and
+a measured road in each direction. It cannot count extra passengers
+from past success or build another depot if the drive fails.
+
 Easy can extend a two-line network from a garage up to 3.5 km away
 to reach a new town. If it cannot get there on an uncovered loan,
 it leaves the route for later.
@@ -587,8 +614,11 @@ capacity. On an intercity line with two or more buses, they allow
 for the next arrival's spare seats before pricing an extra departure.
 They use the smallest known bus and the reported load. A single
 bus can still need help on a busy outward leg. They reserve costs
-for the existing fleet and the new bus through the next leg, including
-a debit on arrival, up to 12 months. Clearing the last loan leaves
+for the existing fleet and the new bus through the first fare,
+including a debit on arrival, up to 12 months. With facility costs
+available they include the straight drive from the dispatch garage
+to the first stop at the new bus's estimated pace. An addition is
+announced only after assignment. Clearing the last loan leaves
 running expenses in place. At high speed Easy can shorten its usual
 construction reserve to buy one bus for a profitable, full service.
 It needs at least a busload waiting, current accounts and cash for
@@ -608,6 +638,13 @@ give the last bus one more round if that same bus previously earned
 a profit. A competing departure can take all the passengers at once.
 A few tickets while still making a loss cannot restart the clock.
 A new driver has to see the profitable service for itself.
+
+When loan payments exceed earnings and the company knows its
+facility costs, a replacement bus or truck must fit the cash left
+at every loan maturity. The estimate uses current operating results,
+withholds the final month's average receipts and counts no resale or
+higher fares. If the larger bus no longer fits, the driver can still
+renew at the regular size.
 
 A bus or truck near retirement can also be the last vehicle on
 an unprofitable line. If the annual loss exceeds a quarter of its
@@ -654,10 +691,10 @@ less than a third. When the current lines still fall short of loan
 payments, a new branch competing for passengers uses an existing
 garage once the first line is open. An established operator without
 debt can try one direct bus when a multi-stop service would fail.
-It needs a proven garage, cash for another fare cycle and a real
-saving on stops. Strong fares elsewhere do not increase its assumed
-share of the remaining market. An operator can still build a
-new garage to reach an unserved corridor if it can cover the cost.
+It needs a checked garage, cash for two openings and a saving
+on stops or on a new garage. Strong fares elsewhere do not increase
+its assumed share of the remaining market. An operator can still
+build a new garage for an unserved corridor if it can cover the cost.
 
 **More than one buyer.** The planner indexes buyers by cargo and checks
 the outward and return roads. A failed road or an expensive terminal can

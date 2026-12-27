@@ -101,7 +101,7 @@ pub(crate) type Proceeds = [f64; MAX_AI_LOANS];
 #[derive(Debug, Clone, Copy, Default)]
 struct Due {
     years: f64,
-    balance: f64,
+    balance: i128,
 }
 
 /// All payment changes, not just the lowest balance in today's
@@ -130,33 +130,38 @@ impl Schedule {
 
     /// A growing operator can improve a projected shortfall, but
     /// cannot spend it as available cash.
+    #[allow(clippy::cast_precision_loss)]
     pub(crate) fn permits(&self, receipts: Proceeds) -> bool {
         self.due
             .iter()
             .zip(receipts)
-            .all(|(d, net)| d.balance.max(0.0) + net >= 0.0)
+            .all(|(d, net)| d.balance.max(0) as f64 + net >= 0.0)
     }
 
     /// A new business has no other lines to cover the fee.
+    #[allow(clippy::cast_precision_loss)]
     pub(crate) fn clears(&self, receipts: Proceeds) -> bool {
         self.due
             .iter()
             .zip(receipts)
-            .all(|(d, net)| d.balance + net >= 0.0)
+            .all(|(d, net)| d.balance as f64 + net >= 0.0)
     }
 }
 
 impl Books {
-    /// A missing payment record is a zero balance due now.
-    #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn maturity(self, c: &AiCompany, available: i64) -> Option<Schedule> {
-        if usize::from(c.loans) != c.owed.len()
-            || !c.owed.is_empty()
-                && (c.month == 0
-                    || c.owed
+    /// A count alone cannot say when the bank takes the money.
+    pub(crate) fn complete_terms(c: &AiCompany) -> bool {
+        usize::from(c.loans) == c.owed.len()
+            && (c.owed.is_empty()
+                || c.month > 0
+                    && c.owed
                         .iter()
-                        .any(|l| l.months_left == 0 || l.payment <= 0 || l.remaining <= 0))
-        {
+                        .all(|l| l.months_left > 0 && l.payment > 0 && l.remaining > 0))
+    }
+
+    /// A missing payment record is a zero balance due now.
+    pub(crate) fn maturity(self, c: &AiCompany, available: i64) -> Option<Schedule> {
+        if !Self::complete_terms(c) {
             return Some(Schedule {
                 due: vec![Due::default()],
             });
@@ -177,11 +182,36 @@ impl Books {
                     .sum::<i128>();
                 Due {
                     years: f64::from(months) * f64::from(c.month) / (1_000.0 * econ::YEAR),
-                    balance: (i128::from(available) + income - paid) as f64,
+                    balance: i128::from(available) + income - paid,
                 }
             })
             .collect();
         Some(Schedule { due })
+    }
+
+    /// A like-for-like replacement keeps the current service. Do
+    /// not count a sale credit, extra fares or savings on the new
+    /// vehicle. At each payment change the bank can collect before
+    /// the last month's receipts, even on an otherwise sound line.
+    pub(crate) fn renewal_limit(self, c: &AiCompany, available: i64) -> i64 {
+        let Some(schedule) = self.maturity(c, available) else {
+            return available;
+        };
+        let Some(annual) = c
+            .lines
+            .iter()
+            .try_fold(0_i64, |sum, l| Some(sum.saturating_add(l.income?.max(0))))
+        else {
+            return 0;
+        };
+        let receipts = annual / 12 + i64::from(annual % 12 != 0);
+        let limit = schedule
+            .due
+            .iter()
+            .fold(i128::from(available), |cash, due| {
+                cash.min(due.balance - i128::from(receipts))
+            });
+        i64::try_from(limit.max(0)).unwrap_or(0)
     }
 
     pub fn of(company: &AiCompany) -> Self {

@@ -259,7 +259,7 @@ impl Brain {
         if l.vehicles.len() != 1
             || l.load < 50
             || l.waiting == 0
-            || !self.price_relief(l)
+            || !self.price_relief(l, self.seen_bus)
             || self.kind_of(l) != super::Kind::Bus
         {
             return false;
@@ -458,7 +458,7 @@ impl Brain {
                 continue;
             }
             if self.kind_of(l) != super::Kind::Bus
-                || !self.price_relief(l)
+                || !self.price_relief(l, self.seen_bus)
                 || self.bus_models.is_empty()
             {
                 full.get_or_insert(l);
@@ -472,7 +472,9 @@ impl Brain {
                 full = Some(l);
             }
         }
-        if let Some(line) = full {
+        if let Some(line) = full
+            && (self.profile.difficulty == super::AiDifficulty::Easy || self.spendable() > 0)
+        {
             return Some(Task::Add { line: line.clone() });
         }
         // A cargo railway of its own with no train: one, once its money
@@ -684,13 +686,15 @@ impl Brain {
             } => {
                 // Every usable model costs at least one. With no
                 // spare cash we need no catalogue to know that.
-                if self.spendable() <= 0 {
+                let budget = self.renewal_budget();
+                if budget <= 0 {
                     self.wait_to_replace(vehicle, 1, now);
                     return Some(None);
                 }
-                if self.renewal.is_some_and(|r| {
-                    r.vehicle == vehicle && now < r.retry && self.spendable() < r.price
-                }) {
+                if self
+                    .renewal
+                    .is_some_and(|r| r.vehicle == vehicle && now < r.retry && budget < r.price)
+                {
                     self.rest(now);
                     return Some(None);
                 }
@@ -703,9 +707,8 @@ impl Brain {
             }
             Task::Add { line } => {
                 let depot = self.road_depot(company, &line)?.clone();
-                // Not said, nor tried, without a vehicle's price in hand:
-                // run 70's AI, out of money, said it of two lines every
-                // nine seconds.
+                // Reject a known unaffordable quote early. Prices can
+                // still change before we actually buy and assign it.
                 let cargo = self.memo.cargo_lines.iter().any(|(id, _)| *id == line.id.0);
                 let price = if cargo {
                     self.freight
@@ -713,7 +716,7 @@ impl Brain {
                         .and_then(|s| s.model())
                         .map(super::road_runs)
                         .or(self.seen_truck)
-                } else if self.price_relief(&line) {
+                } else if self.price_relief(&line, self.seen_bus) {
                     // Already checked the route-specific bid. Do not
                     // substitute the generic bus price here.
                     None
@@ -729,11 +732,11 @@ impl Brain {
                 } else {
                     "running full"
                 };
-                self.say(format!(
-                    "adds a vehicle to {}, {reason}",
-                    line.name.as_str()
-                ));
-                self.topping = Some((line.id, depot));
+                self.topping = Some(super::Dispatch {
+                    line: line.id,
+                    depot,
+                    reason: Some(reason),
+                });
                 self.stage = Stage::Models;
                 Some(None)
             }
@@ -843,6 +846,18 @@ impl Brain {
         }
     }
 
+    fn renewal_budget(&self) -> i64 {
+        let cash = self.spendable();
+        let Some(c) = self.company.as_ref() else {
+            return 0;
+        };
+        if cash <= 0 || c.infrastructure.is_none() || c.owed.is_empty() && c.loans == 0 {
+            return cash;
+        }
+        let available = c.money.saturating_sub(self.committed());
+        cash.min(crate::money::Books::of(c).renewal_limit(c, available))
+    }
+
     fn wait_to_replace(&mut self, vehicle: VehicleId, price: i64, now: Instant) {
         if self.renewal.is_none_or(|r| r.vehicle != vehicle) {
             self.say("waits for money to replace a vehicle".into());
@@ -932,10 +947,12 @@ impl Brain {
             self.rest(now);
             return None;
         };
+        let budget = self.renewal_budget();
         let model = bus
             .and_then(|l| self.larger_bus(l, usual, &models))
+            .filter(|m| m.price <= budget)
             .unwrap_or(usual);
-        if model.price > self.spendable() {
+        if model.price > budget {
             self.wait_to_replace(vehicle, model.price, now);
             return None;
         }

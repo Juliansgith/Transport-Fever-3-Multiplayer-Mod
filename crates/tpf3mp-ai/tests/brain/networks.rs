@@ -6442,3 +6442,628 @@ fn the_last_bus_on_a_formerly_profitable_corridor_gets_one_trip_to_recover() {
         }
     }
 }
+
+#[test]
+fn quote_a_bus_for_the_road_from_its_actual_garage() {
+    // Public travel counts and garage offsets in 1961 on RafterPine.
+    // Road lengths measured again in 1963. The streets here
+    // are synthetic and the existing freight services are represented
+    // by one line. The first garage is nearer but has a longer drive.
+    for d in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        for case in [
+            "standard",
+            "alternate",
+            "model",
+            "other_end",
+            "slow",
+            "long",
+            "unknown",
+            "due",
+            "cheap",
+            "thin",
+            "expensive",
+            "reverse",
+            "roundtrip",
+        ] {
+            let mut w = modern_buses();
+            w.year = 1961;
+            w.towns.truncate(1);
+            w.towns[0].name = Text::lossy("Prescot");
+            add_town(&mut w, 2119, 255, "Market Rasen");
+            for t in &mut w.towns {
+                t.centres = BoundedVec::new(vec![t.pos]).unwrap();
+            }
+            travel(&mut w, 0, 1, if case == "thin" { 30 } else { 65 });
+            travel(&mut w, 1, 0, 42);
+            w.offers.clear();
+            w.infrastructure = Some(AiInfrastructure {
+                annual: 359_200,
+                construction_scale: 3200,
+                maintenance_scale: 3200,
+            });
+            let light = bus("vehicle/bus/light.mdl", 226_386, 37_731, 8, 50);
+            w.buses = Some(match case {
+                "slow" => vec![bus("vehicle/bus/slow.mdl", 226_386, 37_731, 8, 35)],
+                "cheap" => vec![light],
+                "expensive" => vec![bus("vehicle/bus/express.mdl", 354_390, 59_065, 10, 70)],
+                _ => vec![
+                    light,
+                    bus("vehicle/bus/express.mdl", 354_390, 59_065, 10, 70),
+                ],
+            });
+            w.money = 24_700_000;
+            w.loans = 1;
+            let mut terms = offer("Large", 36_000_000, 132, 10);
+            terms.id = Some(27);
+            let months = if case == "due" { 48 } else { 119 };
+            w.owed.push(AiLoan {
+                terms,
+                payment: 300_000,
+                remaining: i64::from(months) * 272_727,
+                months_left: months,
+            });
+            if case == "due" {
+                w.money = 12_000_000;
+            }
+            an_earning_line(&mut w);
+            w.lines[0].name = Text::lossy("Clay Pit clay");
+            w.lines[0].round = 2998;
+            w.lines[0].profit = 100_000;
+            w.lines[0].income = Some(800_000);
+            w.vehicles[0].model = Text::lossy("vehicle/truck/large.mdl");
+            w.vehicles[0].age = 48;
+            let first = pos(2409.0, -2503.0);
+            let other = pos(-1974.0, -2759.0);
+            let single = matches!(case, "other_end" | "roundtrip");
+            for at in [first, other].into_iter().take(if single { 1 } else { 2 }) {
+                w.depots.push(AiDepot {
+                    at,
+                    entrance: Some(at),
+                    connected: true,
+                    file: Text::lossy(ROAD_DEPOT),
+                });
+            }
+            // Distances from each of the two garages to its nearest
+            // town and back out to the other end of the service.
+            fn road_to_market(a: Pos, b: Pos, first: u32, other: u32) -> Option<u32> {
+                Some(match (a.y, b.x) {
+                    (-2_503_000, 0) => 5_288,
+                    (-2_503_000, _) => first,
+                    (-2_759_000, 0) => other,
+                    (-2_759_000, _) => 6_557,
+                    _ if a.x < b.x => 2_342,
+                    _ => 2_325,
+                })
+            }
+            w.road_map = Some(match case {
+                "standard" => |a, b| road_to_market(a, b, 3_700, 4_741),
+                // The express can make the first drive, but only
+                // the light bus pays and it needs the other garage.
+                "model" => |a, b| road_to_market(a, b, 5_600, 4_741),
+                "roundtrip" => |a, b| {
+                    if a.x == 2_119_000 && b.x == 0 {
+                        None
+                    } else if a.y == -2_503_000 && b.x == 0 {
+                        Some(4_830)
+                    } else {
+                        road_to_market(a, b, 7_104, 4_741)
+                    }
+                },
+                "other_end" => |a, b| {
+                    if a.y == -2_503_000 && b.x == 0 {
+                        Some(4_830)
+                    } else {
+                        road_to_market(a, b, 7_104, 4_741)
+                    }
+                },
+                "unknown" => |a, b| road_to_market(a, b, 0, 0),
+                "long" => |a, b| road_to_market(a, b, 5_770, 5_770),
+                "reverse" => |a, b| {
+                    if a.x == 2_119_000 && b.x == 0 {
+                        None
+                    } else {
+                        road_to_market(a, b, 7_104, 4_741)
+                    }
+                },
+                _ => |a, b| road_to_market(a, b, 7_104, 4_741),
+            });
+            let mut b = Brain::new(seat(), "South", d, None);
+            b.set_ai_competition(true);
+            play_with_clock(
+                &mut b,
+                &mut w,
+                Instant::now(),
+                Duration::from_secs(156),
+                400,
+            );
+            let bought = w
+                .actions
+                .iter()
+                .filter_map(|(_, a)| match a {
+                    Action::BuyVehicle(p) => Some((p.depot.at, p.consist[0].model.as_str())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let outcome = match case {
+                "standard" | "other_end" => Some(first),
+                "alternate" | "cheap" | "model" => Some(other),
+                _ => None,
+            };
+            assert_eq!(
+                bought,
+                outcome
+                    .into_iter()
+                    .map(|at| (at, "vehicle/bus/light.mdl"))
+                    .collect::<Vec<_>>(),
+                "{d:?} {case} {:?}",
+                b.take_said()
+            );
+            assert_eq!(
+                (w.depots.len(), w.stations.len(), w.lines.len()),
+                (
+                    if single { 1 } else { 2 },
+                    1 + 2 * usize::from(outcome.is_some()),
+                    1 + usize::from(outcome.is_some())
+                ),
+                "{d:?} {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keep_cash_for_the_drive_to_a_full_bus_line() {
+    // Six payments. The 70 km/h bus needs about 216 s to
+    // cover 2,100 metres, then 277.5 s to deliver its first load.
+    // The usual four payments cover only the paid leg.
+    let price = 354_390;
+    let bills = 6 * ((59_065 + 120_000 + 11) / 12);
+    let extra = (6 * 59_065 + 11) / 12;
+    for level in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        let (_, mut w, now) = local_opening(level);
+        let first = w.lines[0].stops[0];
+        let mut at = w.stations.iter().find(|x| x.id == first).unwrap().pos;
+        at.x -= 2_100_000;
+        w.depots[0].at = at;
+        w.depots[0].entrance = Some(at);
+        w.money = price + bills + extra - 1;
+        w.infrastructure.as_mut().unwrap().annual = 120_000;
+        let l = &mut w.lines[0];
+        l.round = 555;
+        l.load = 100;
+        l.waiting = 13;
+        l.income = Some(294_065);
+        l.profit = 235_000;
+        l.recent = Some(51_000);
+        let mut mind = Brain::new(seat(), "South", level, None);
+        let now = play(&mut mind, &mut w, now, Duration::from_secs(240));
+        assert_eq!(
+            w.vehicles.len(),
+            1,
+            "{level:?} spent the money for the empty drive"
+        );
+        w.money += 1;
+        play(&mut mind, &mut w, now, Duration::from_secs(240));
+        assert_eq!(w.vehicles.len(), 2, "{level:?} {:?}", mind.take_said());
+        assert_eq!(w.depots.len(), 1);
+    }
+}
+
+#[test]
+fn the_next_truck_cannot_spend_the_money_for_the_last_instalments() {
+    // At 4.25 years remaining on RafterPine, Hard could pay for
+    // the first truck. The next one needed money that would be
+    // due before its last month's fares arrived. Model the seven
+    // lines' receipts and bills on a single working route.
+    for d in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        for (money, owed, months, income, profit, annual, replace) in [
+            (
+                7_042_884, 13_909_113, 51, 4_020_722, 2_881_339, 619_736, true,
+            ),
+            (
+                6_476_228, 13_636_386, 50, 4_030_518, 2_890_527, 618_286, false,
+            ),
+            (
+                5_382_045, 12_818_205, 47, 3_506_324, 2_406_849, 618_935, false,
+            ),
+            (
+                2_511_135, 9_818_208, 36, 4_446_623, 3_307_833, 617_689, false,
+            ),
+        ] {
+            let truck = bus("vehicle/truck/large.mdl", 779_658, 129_943, 22, 70);
+            let mut w = daventry(5_000_000, vec![truck], 3200, |_| 350_000);
+            let mut b = Brain::new(seat(), "South", d, None);
+            let now = play(&mut b, &mut w, Instant::now(), Duration::from_secs(650));
+            assert_eq!(w.lines.len(), 1);
+            let first = w.lines[0].vehicles[0];
+            let v = w.vehicles.iter_mut().find(|v| v.id == first).unwrap();
+            v.age = 95;
+            v.worn = if d == AiDifficulty::Hard { 90 } else { 100 };
+            let l = &mut w.lines[0];
+            l.income = Some(income);
+            l.profit = profit;
+            l.recent = Some(300_000);
+            l.waiting = 0;
+            l.load = 46;
+            l.round = 915;
+            w.money = money;
+            w.infrastructure.as_mut().unwrap().annual = annual;
+            w.offers.clear();
+            w.loans = 1;
+            let mut terms = offer("Large", 36_000_000, 132, 10);
+            terms.id = Some(27);
+            w.owed = vec![AiLoan {
+                terms,
+                payment: 300_000,
+                remaining: owed,
+                months_left: months,
+            }];
+            w.actions.clear();
+            let now = play_with_clock(&mut b, &mut w, now, Duration::from_secs(120), 1600);
+            let log = b.take_said();
+            assert_eq!(
+                w.replaced.contains(&first),
+                replace,
+                "{d:?} {months} {log:?}"
+            );
+            if !replace {
+                assert!(w.actions.is_empty());
+                assert!(
+                    log.iter()
+                        .any(|m| m.starts_with("waits for money to replace"))
+                );
+                w.loans = 0;
+                w.owed.clear();
+                play_with_clock(&mut b, &mut w, now, Duration::from_secs(110), 1600);
+                assert_eq!(w.replaced, [first], "{d:?} {months} {:?}", b.take_said());
+            }
+        }
+    }
+}
+
+#[test]
+fn report_relief_only_after_an_extra_bus_is_running() {
+    for d in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        let (mut mind, mut w, mut now) = local_opening(d);
+        let routes = w.lines[0].vehicles.len();
+        let l = &mut w.lines[0];
+        l.load = 100;
+        l.waiting = 13;
+        l.profit = 235_000;
+        l.income = Some(294_065);
+        l.recent = Some(51_000);
+        l.round = 555;
+        // A new year invalidates the last catalogue. On RafterPine
+        // Hard announced an extra bus here before even seeing a price.
+        w.year += 1;
+        w.money = 28_828;
+        w.loans = 1;
+        let mut terms = offer("Large", 36_000_000, 132, 10);
+        terms.id = Some(27);
+        w.owed = vec![AiLoan {
+            terms,
+            payment: 300_000,
+            remaining: 5_454_576,
+            months_left: 20,
+        }];
+        mind.take_said();
+        let end = now + Duration::from_secs(120);
+        let mut quotes = 0;
+        while now < end {
+            while let Some(out) = mind.poll(now, 1600) {
+                let Out::Ask(q) = out else {
+                    panic!("money due to the bank")
+                };
+                quotes += usize::from(matches!(q, AiQuestion::Models { .. }));
+                assert!(mind.answered(Ok(w.answer(&q)), now).is_none());
+            }
+            now += STEP;
+        }
+        let additions = |b: &mut Brain| {
+            b.take_said()
+                .iter()
+                .filter(|s| s.starts_with("adds a vehicle"))
+                .count()
+        };
+        assert_eq!((quotes, additions(&mut mind)), (0, 0), "{d:?}");
+
+        w.owed.clear();
+        w.loans = 0;
+        w.money = 4_000_000;
+        w.year += 1;
+        for m in w.buses.as_mut().unwrap() {
+            m.price = 8_000_000;
+        }
+        now = play_with_clock(&mut mind, &mut w, now, Duration::from_secs(120), 1600);
+        assert!(w.actions.is_empty());
+        assert_eq!(additions(&mut mind), 0);
+        w.year += 1;
+        w.buses = modern_buses().buses;
+        play_with_clock(&mut mind, &mut w, now, Duration::from_secs(120), 1600);
+        assert_eq!(
+            w.lines[0].vehicles.len(),
+            routes + 1,
+            "{d:?} {:?}",
+            w.actions
+        );
+        assert_eq!(additions(&mut mind), 1);
+    }
+}
+
+#[test]
+fn keep_the_local_bus_price_through_the_last_construction_orders() {
+    // At 4x, four gaps of 20 seconds cross at least two bank
+    // debits. At a new depot there are still two more orders
+    // between placing the depot and buying the first bus.
+    for (d, months) in [
+        (AiDifficulty::Easy, 12),
+        (AiDifficulty::Normal, 4),
+        (AiDifficulty::Hard, 4),
+    ] {
+        let mut w = World::new();
+        w.company = Some(1);
+        w.towns.truncate(1);
+        w.offers.clear();
+        w.buses = Some(vec![bus("vehicle/bus/1922.mdl", 202_667, 33_778, 12, 40)]);
+        w.depot_cost = Some(|_| 207_000);
+        w.loans = 1;
+        let mut terms = offer("Small", 3_000_000, 60, 4);
+        terms.id = Some(27);
+        w.owed = vec![AiLoan {
+            terms,
+            payment: 52_000,
+            remaining: 2_000_000,
+            months_left: 40,
+        }];
+        w.money = months * 52_000 + 310_000 + 202_667 + 10_000;
+        let mut brain = Brain::new(seat(), "South", d, None);
+        let now = play_with_clock(
+            &mut brain,
+            &mut w,
+            Instant::now(),
+            Duration::from_secs(200),
+            400,
+        );
+        assert!(
+            w.stations.is_empty() && w.depots.is_empty() && w.lines.is_empty(),
+            "{d:?} {:?}",
+            brain.take_said()
+        );
+        w.money += 5 * 52_000;
+        let mut now = now;
+        for (loans, left, payment) in [(2, 40, 52_000), (1, 0, 52_000), (1, 40, 0)] {
+            w.loans = loans;
+            w.owed[0].months_left = left;
+            w.owed[0].payment = payment;
+            now = play_with_clock(&mut brain, &mut w, now, Duration::from_secs(200), 400);
+            assert!(
+                w.stations.is_empty() && w.depots.is_empty() && w.lines.is_empty(),
+                "{d:?} incomplete debt {loans}/{left}/{payment}: {:?}",
+                brain.take_said()
+            );
+        }
+        w.owed[0].payment = 52_000;
+        play_with_clock(&mut brain, &mut w, now, Duration::from_secs(300), 400);
+        assert_eq!(w.lines_with_buses(1), 1, "{d:?} {:?}", brain.take_said());
+    }
+}
+
+#[test]
+fn recheck_the_bus_after_a_new_year_before_paying_for_the_next_stop() {
+    // At Bexhill a stop was placed in 1974 prices but the next
+    // company report was already 1975. Only the line was removed
+    // when the cheap bus disappeared after that.
+    for d in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        for mode in ["gone", "dearer", "comparable", "same"] {
+            let mut w = modern_buses();
+            travel(&mut w, 0, 2, 157);
+            let mut b = Brain::new(seat(), "South", d, None);
+            b.set_ai_competition(true);
+            let start = Instant::now();
+            let mut now = start;
+            while w.stations.is_empty() && now < start + Duration::from_secs(300) {
+                now = play(&mut b, &mut w, now, STEP);
+            }
+            assert_eq!(w.stations.len(), 1);
+            let stop = w.stations[0].id;
+            assert!(w.lines.is_empty() && w.depots.is_empty());
+            let mark = w.actions.len();
+            w.year += 1;
+            match mode {
+                "gone" => w.buses = Some(Vec::new()),
+                "dearer" => w.buses.as_mut().unwrap()[0].price = 10_000_000,
+                "comparable" => {
+                    w.buses = Some(vec![bus("vehicle/bus/other.mdl", 349_000, 58_000, 10, 70)])
+                }
+                _ => {}
+            }
+            let now = play(&mut b, &mut w, now, Duration::from_secs(240));
+            let log = b.take_said();
+            assert_eq!(w.stations[0].id, stop);
+            if matches!(mode, "gone" | "dearer") {
+                assert_eq!(w.actions.len(), mark, "{d:?} {mode} {log:?}");
+                assert!(w.depots.is_empty() && w.lines.is_empty() && w.vehicles.is_empty());
+                w.buses = modern_buses().buses;
+                w.year += 1;
+                play(&mut b, &mut w, now, Duration::from_secs(300));
+            }
+            assert_eq!(
+                w.stations.len(),
+                2,
+                "{d:?} {mode} {log:?} {:?}",
+                b.take_said()
+            );
+            assert_eq!(
+                w.lines_with_buses(1),
+                1,
+                "{d:?} {mode} {log:?} {:?}",
+                b.take_said()
+            );
+            assert!(w.lines[0].stops.contains(&stop));
+            assert_eq!(w.vehicles[0].model, w.buses.as_ref().unwrap()[0].model);
+        }
+    }
+}
+
+#[test]
+fn an_established_company_can_reach_a_distant_pair_with_one_fast_bus() {
+    // At year 21 on RafterPine, 38 of 288 residents reported
+    // using a line between two towns 2,383 m apart. The nearest
+    // garage was 4,465 m away. Road lengths and fares here are
+    // synthetic. Normal needs more unmet demand at its lower share.
+    for d in [AiDifficulty::Hard, AiDifficulty::Normal] {
+        for case in [
+            "fast",
+            "detour",
+            "cheap",
+            "far",
+            "loan",
+            "quiet",
+            "replace",
+            "return",
+            "second",
+            "money",
+            "old",
+            "easy",
+            "out unknown",
+            "return unknown",
+        ] {
+            let mut w = modern_buses();
+            w.year = 1981;
+            w.towns.truncate(1);
+            add_town(&mut w, 2383, 0, "Terminus");
+            w.offers.clear();
+            w.money = 4_000_000;
+            w.infrastructure = Some(AiInfrastructure {
+                annual: 96_000,
+                construction_scale: 3200,
+                maintenance_scale: 3200,
+            });
+            let light = bus("vehicle/bus/light.mdl", 226_386, 37_731, 8, 50);
+            let express = bus("vehicle/bus/express.mdl", 354_390, 59_065, 10, 70);
+            w.buses = Some(if case == "cheap" {
+                vec![light]
+            } else {
+                vec![light, express]
+            });
+            for (i, (people, riding)) in [(179, 13), (109, 25)].into_iter().enumerate() {
+                let to = w.towns[1 - i].id;
+                let bonus = if d == AiDifficulty::Normal { 60 } else { 0 };
+                w.towns[i].local_travel = Some([6, 4]);
+                w.towns[i].travel = BoundedVec::new(vec![AiTravel {
+                    to,
+                    people: if case == "quiet" { 98 } else { people + bonus },
+                    riding,
+                    services: if case == "second" { 2 } else { 1 },
+                }])
+                .unwrap();
+            }
+            an_earning_line(&mut w);
+            w.lines[0].round = 760;
+            w.vehicles[0].age = 48;
+            w.vehicles[0].worn = 27;
+            if case == "loan" {
+                let mut terms = offer("Small", 5_000_000, 48, 4);
+                terms.id = Some(27);
+                w.loans = 1;
+                w.owed = vec![AiLoan {
+                    terms,
+                    payment: 108_334,
+                    remaining: 2_000_000,
+                    months_left: 20,
+                }];
+            }
+            if case == "money" {
+                w.money = 650_000;
+            }
+            if case == "old" {
+                w.lines[0].recent = Some(-1000);
+            }
+            let at = pos(if case == "far" { -4501.0 } else { -4465.0 }, 0.0);
+            w.depots.push(AiDepot {
+                at,
+                entrance: Some(at),
+                connected: true,
+                file: Text::lossy(ROAD_DEPOT),
+            });
+            w.road_map = Some(match case {
+                "detour" => |a, _| Some(if a.x < 0 { 5850 } else { 2730 }),
+                "out unknown" => |a, b| {
+                    Some(if a.x < 0 {
+                        5200
+                    } else if a.x < b.x {
+                        0
+                    } else {
+                        2730
+                    })
+                },
+                "return unknown" => |a, b| {
+                    Some(if a.x < 0 {
+                        5200
+                    } else if a.x > b.x {
+                        0
+                    } else {
+                        2730
+                    })
+                },
+                "return" => |a, b| {
+                    if a.x > b.x {
+                        None
+                    } else {
+                        Some(if a.x < 0 { 5200 } else { 2730 })
+                    }
+                },
+                _ => |a, _| Some(if a.x < 0 { 5200 } else { 2730 }),
+            });
+            let mut b = Brain::new(
+                seat(),
+                "South",
+                if case == "easy" {
+                    AiDifficulty::Easy
+                } else {
+                    d
+                },
+                None,
+            );
+            b.set_ai_competition(true);
+            let mut now = Instant::now();
+            let start = now;
+            while now < start + Duration::from_secs(290) {
+                now = play_with_clock(&mut b, &mut w, now, STEP, 1600);
+                if case == "replace" && w.stations.len() > 1 {
+                    w.buses.as_mut().unwrap().truncate(1);
+                }
+            }
+            let more = usize::from(case == "fast");
+            let log = b.take_said();
+            if case == "cheap" {
+                assert!(
+                    w.bus_roads.is_empty(),
+                    "a slow fleet cannot get there even in a straight line: {:?}",
+                    w.bus_roads
+                );
+            }
+            if case == "return" {
+                assert!(w.bus_roads.contains(&(w.towns[1].pos, w.towns[0].pos)));
+            }
+            assert_eq!(w.depots.len(), 1, "{d:?} {case} {log:?}");
+            assert_eq!(w.vehicles.len(), 1 + more, "{d:?} {case} {log:?}");
+            assert_eq!(w.lines.len(), 1 + more, "{d:?} {case} {log:?}");
+            if more != 0 {
+                assert_eq!(w.stations.len(), 3);
+                let bought = w
+                    .actions
+                    .iter()
+                    .filter_map(|(_, a)| match a {
+                        Action::BuyVehicle(b) => Some(b.depot.at),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(bought, [at]);
+                assert_eq!(w.vehicles[1].model.as_str(), "vehicle/bus/express.mdl");
+            } else if case != "replace" {
+                assert_eq!(w.stations.len(), 1, "{d:?} {case} {log:?}");
+            }
+        }
+    }
+}

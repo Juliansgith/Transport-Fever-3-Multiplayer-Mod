@@ -436,9 +436,11 @@ carry freight by truck or rail and supply factories with raw materials.
 Normal and Hard favour routes that connect more towns to their existing
 network. They can share quiet stops between their own bus lines, add
 passing loops to busy railways and deliver a producer's spare output to
-a second town. They may compete for riders on an existing route when
-they see substantial unmet demand. Hard considers more alternatives
-and a larger share of those riders.
+a second town. Once profitable and debt-free, they can try a direct
+bus from a more distant garage if the bus can get there in time and
+the road works both ways. They may compete for riders on an existing
+route when they see substantial unmet demand. Hard considers more
+alternatives and a larger share of those riders.
 
 These opponents are experimental. See [AI players](AI_PLAYERS.md) for
 what has been tested.

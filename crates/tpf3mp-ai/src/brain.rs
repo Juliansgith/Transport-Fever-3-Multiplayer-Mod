@@ -442,6 +442,15 @@ impl Due {
     }
 }
 
+/// Dispatch outside construction. Only a response to actual demand
+/// gets a service announcement, once its assignment is confirmed.
+#[derive(Debug, Clone)]
+struct Dispatch {
+    line: LineId,
+    depot: AiDepot,
+    reason: Option<&'static str>,
+}
+
 /// A new line's vehicles still to come: each leaves its share of a round
 /// after the one before, so they run spread along it, while the AI looks to
 /// its next line. Run 68's Normal AI, waiting on each of a truck line's four
@@ -749,6 +758,20 @@ fn usable_road(m: &AiModel) -> bool {
     !m.model.as_str().is_empty() && m.capacity > 0 && m.speed > 0 && m.price > 0 && m.running >= 0
 }
 
+/// Never pay more or lose speed or capacity on a live recheck.
+/// Callers first discard incomplete road offers.
+fn matching_offer<'a>(models: &'a [AiModel], quote: &AiModel) -> Option<&'a AiModel> {
+    models
+        .iter()
+        .filter(|m| {
+            m.capacity >= quote.capacity
+                && m.speed >= quote.speed
+                && m.price <= quote.price
+                && m.running <= quote.running
+        })
+        .min_by_key(|m| (m.model != quote.model, m.price, m.running))
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn road_runs(model: &AiModel) -> econ::Runs {
     econ::Runs {
@@ -1008,6 +1031,9 @@ enum Stage {
     OpeningFunds {
         until: Instant,
     },
+    /// A calendar change during a priced bus project. Confirm
+    /// that the bus is still on sale before continuing construction.
+    CheckBus(Box<Stage>),
     /// Reading the bus models of the year.
     Models,
     /// The offer used for a new line expired before its first purchase.
@@ -1098,7 +1124,7 @@ pub struct Brain {
     light_truck: Option<econ::Runs>,
     bus_life: u32,
     /// The line it adds a vehicle to outside a project.
-    topping: Option<(LineId, AiDepot)>,
+    topping: Option<Dispatch>,
     /// Its new lines' vehicles still to come ([`Owed`]).
     owed: Vec<Owed>,
     /// The line it last said it waits for a vehicle's money for.
@@ -1664,7 +1690,7 @@ impl Brain {
                     }
                 }
             }
-            Stage::Models => {
+            Stage::Models | Stage::CheckBus(_) => {
                 let cargo = self.cargo_now();
                 let mode = if cargo.is_some() { TRUCK } else { BUS };
                 self.ask(
@@ -1722,6 +1748,32 @@ impl Brain {
         self.available(None)
     }
 
+    /// The last construction order and the bus purchase can be
+    /// months apart. Set aside the instalments due during that gap
+    /// in addition to the cash we will need to place the last order.
+    fn local_budget(&self, orders: usize) -> i64 {
+        let cash = self.spendable();
+        let Some(c) = self.company.as_ref() else {
+            return 0;
+        };
+        if !money::Books::complete_terms(c) {
+            return 0;
+        }
+        if c.owed.is_empty() || cash <= 0 {
+            return cash;
+        }
+        let gap = (self.profile.action_gap + SETTLE).as_millis() * u128::from(self.speed.max(100));
+        let months = (orders as u128 * gap).div_ceil(u128::from(c.month) * 100);
+        c.owed.iter().fold(cash, |left, loan| {
+            let count = months.min(u128::from(loan.months_left));
+            let amount = loan
+                .payment
+                .max(0)
+                .saturating_mul(i64::try_from(count).unwrap_or(i64::MAX));
+            left.saturating_sub(amount)
+        })
+    }
+
     /// A bus on a working service only needs a purchase and an
     /// assignment. On a fast clock construction would take much
     /// longer. Allow the shorter wait only for a proven full busload.
@@ -1743,7 +1795,7 @@ impl Brain {
             || line.recent? <= 0
             || c.infrastructure.is_none()
             || c.month == 0
-            || usize::from(c.loans) != c.owed.len()
+            || !money::Books::complete_terms(c)
             || c.lines.iter().any(|l| l.income.is_none())
         {
             return None;
@@ -1844,11 +1896,7 @@ impl Brain {
                     .iter()
                     .find(|l| l.id == o.line)
                     .map_or(o.fleet, |l| l.vehicles.len());
-                let buying = usize::from(
-                    self.topping
-                        .as_ref()
-                        .is_some_and(|(line, _)| *line == o.line),
-                );
+                let buying = usize::from(self.topping.as_ref().is_some_and(|d| d.line == o.line));
                 (o.fleet.saturating_sub(has + buying) as i64).saturating_mul(o.model.price)
             })
             .fold(0_i64, i64::saturating_add)
@@ -2131,8 +2179,22 @@ impl Brain {
                     self.seen_truck = None;
                     self.light_truck = None;
                     self.bus_life = 0;
+                    if matches!(
+                        self.stage,
+                        Stage::StopBuilt { .. } | Stage::DepotBuilt { .. } | Stage::Opening
+                    ) && self
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.road_model.is_some() && p.serves.cargo().is_none())
+                    {
+                        let resume = std::mem::replace(&mut self.stage, Stage::Look);
+                        self.stage = Stage::CheckBus(Box::new(resume));
+                    }
                 }
                 self.company = Some(Arc::new(Report::new(company)));
+                if matches!(self.stage, Stage::CheckBus(_)) {
+                    return None;
+                }
                 self.on_company(now)
             }
             (AiQuestion::Towns, AiAnswer::Towns(towns))
@@ -2648,7 +2710,12 @@ impl Brain {
         self.project
             .as_ref()
             .and_then(|p| p.line)
-            .or_else(|| self.topping.as_ref().map(|(line, _)| *line))
+            .or_else(|| self.topping.as_ref().map(|d| d.line))
+    }
+
+    fn dispatch_line(&self) -> Option<&AiLine> {
+        let line = self.topping.as_ref()?.line;
+        self.company.as_ref()?.lines.iter().find(|l| l.id == line)
     }
 
     /// The cargo of the line it is filling, if it carries one.
@@ -2656,7 +2723,7 @@ impl Brain {
         if let Some(project) = &self.project {
             return project.serves.cargo().cloned();
         }
-        let (line, _) = self.topping.as_ref()?;
+        let line = self.topping.as_ref()?.line;
         self.memo
             .cargo_lines
             .iter()
@@ -2760,7 +2827,7 @@ impl Brain {
         self.project
             .as_ref()
             .and_then(|p| p.depot.clone())
-            .or_else(|| self.topping.as_ref().map(|(_, depot)| depot.clone()))
+            .or_else(|| self.topping.as_ref().map(|d| d.depot.clone()))
     }
 
     /// Easy normally keeps the principal small. A longer offer above
@@ -2985,7 +3052,11 @@ impl Brain {
                 Some((line, self.road_depot(company, line)?))
             });
         if let Some((line, depot)) = due {
-            self.topping = Some((line.id, depot.clone()));
+            self.topping = Some(Dispatch {
+                line: line.id,
+                depot: depot.clone(),
+                reason: None,
+            });
             self.stage = Stage::Models;
             return None;
         }
@@ -3004,7 +3075,11 @@ impl Brain {
         if let Some((line, depot)) = short
             && expand
         {
-            self.topping = Some((line.id, depot.clone()));
+            self.topping = Some(Dispatch {
+                line: line.id,
+                depot: depot.clone(),
+                reason: None,
+            });
             self.stage = Stage::Models;
             return None;
         }
@@ -3012,6 +3087,12 @@ impl Brain {
         // more, empty ones one fewer.
         if let Some(out) = self.upkeep(company, now, expand) {
             return out;
+        }
+        // A small positive bank balance can already be committed
+        // in full. Wait for the next fare before surveying new work.
+        if self.chain.is_empty() && self.spendable() <= 0 {
+            self.rest(now);
+            return None;
         }
         if expand && let Some(stage) = self.ready_loop(company, now) {
             self.stage = stage;
@@ -3804,13 +3885,12 @@ impl Brain {
         let Some(company) = self.company.as_ref() else {
             return;
         };
-        let works = network::Works::road(
-            company,
-            u32::try_from(stops).unwrap_or(3),
-            !self.road_depot_by(town.pos),
-        );
+        let garage = !self.road_depot_by(town.pos);
+        let works = network::Works::road(company, u32::try_from(stops).unwrap_or(3), garage);
+        let orders = stops + 1 + usize::from(garage);
+        let cash = self.local_budget(orders);
         #[allow(clippy::cast_precision_loss)]
-        if (self.spendable() as f64) < bus + works.capital {
+        if (cash as f64) < bus + works.capital {
             self.say("waits for money".into());
             self.rest(now);
             return;
@@ -4403,7 +4483,12 @@ impl Brain {
                 || self.seen_bus.unwrap_or(BUS_RECKONED).price.ceil() as i64,
                 |m| m.price,
             );
-            let available = self.spendable() - priced.cost;
+            let cash = if matches!(&project.serves, Serves::Town(_)) {
+                self.local_budget(2)
+            } else {
+                self.spendable()
+            };
+            let available = cash.saturating_sub(priced.cost);
             if available < bus {
                 self.say("leaves an expensive depot until it can also afford a bus".into());
                 if let Some(p) = self.project.take() {
@@ -4738,6 +4823,20 @@ impl Brain {
         // Zero-capacity engines have already gone to the rail planner.
         // Never let an incomplete road offer set a budget or win a bid.
         models.retain(usable_road);
+        if matches!(self.stage, Stage::CheckBus(_)) {
+            let quote = self.project.as_ref().and_then(|p| p.road_model.as_ref());
+            if quote.and_then(|m| matching_offer(&models, m)).is_none() {
+                self.say("rechecks the route after its bus offer changed".into());
+                // The price changed, not the road. Allow a fresh
+                // survey to reuse any finished stops on the next look.
+                self.leave_project(now, true);
+                return None;
+            }
+            if let Stage::CheckBus(resume) = std::mem::replace(&mut self.stage, Stage::Look) {
+                self.stage = *resume;
+            }
+            return self.on_company(now);
+        }
         if let Stage::ChainModels { leg, road, depot } = self.stage {
             self.price_input(leg, road, depot, models, now);
             return None;
@@ -4837,11 +4936,7 @@ impl Brain {
         }
         // A new town line's bus is chosen for the riders it is likely to
         // have; one for a line running full, for its seats.
-        let topped = self.topping.as_ref().and_then(|(id, _)| {
-            self.company
-                .as_ref()
-                .and_then(|c| c.lines.iter().find(|l| l.id == *id))
-        });
+        let topped = self.dispatch_line();
         let cargo = topped
             .is_some_and(|l| self.memo.cargo_lines.iter().any(|(id, _)| *id == l.id.0))
             || self
@@ -4865,20 +4960,9 @@ impl Brain {
             .and_then(|p| p.road_model.as_ref())
             .or_else(|| booking.map(|o| &o.model))
             .or_else(|| topped.and_then(|l| self.freight.get(&l.id.0)?.model()));
-        let honoured = booked.and_then(|quote| {
-            models
-                .iter()
-                .filter(|m| {
-                    m.price > 0
-                        && m.running >= 0
-                        && m.capacity >= quote.capacity
-                        && m.speed >= quote.speed
-                        && m.price <= quote.price
-                        && m.running <= quote.running
-                })
-                .min_by_key(|m| (m.model != quote.model, m.price, m.running))
-                .cloned()
-        });
+        let honoured = booked
+            .and_then(|quote| matching_offer(&models, quote))
+            .cloned();
         if booked.is_some() && honoured.is_none() {
             if !cargo {
                 // Invalidate the survey too. A withdrawn price must not
@@ -4904,43 +4988,38 @@ impl Brain {
             self.rest(now);
             return None;
         }
-        let chosen = if !cargo
-            && booked.is_none()
-            && let (Some(line), Some(c)) = (topped, self.company.as_ref())
-            && self.price_relief(line)
-        {
-            // The year's first order may be a fleet addition, before
-            // any new-line survey. Retain its live prices for the next
-            // queue instead of asking the game repeatedly when broke.
-            let choice = self
-                .relief_bus(c, line, &models, &network::Relief::new(self, c))
-                .map(|(model, _)| model.clone());
+        // Easy can use the shorter reserve for a full bus on a
+        // working route. Use today's cheapest bus for that check,
+        // even before the first map survey of the year.
+        let relief = !cargo && booked.is_none() && topped.is_some();
+        let easy = relief && self.profile.difficulty == AiDifficulty::Easy;
+        let cheapest = easy.then(|| self.pick_model(&models, seats)).flatten();
+        let quote = cheapest.map(road_runs);
+        let price = relief && topped.is_some_and(|line| self.price_relief(line, quote));
+        let chosen = if price && let (Some(line), Some(c)) = (topped, self.company.as_ref()) {
+            self.relief_bus(c, line, &models, &network::Relief::new(self, c))
+                .map(|(model, _)| model.clone())
+        } else {
+            honoured.or_else(|| {
+                cheapest
+                    .or_else(|| self.pick_model(&models, seats))
+                    .cloned()
+            })
+        };
+        if easy {
+            self.seen_bus = quote;
+            self.bus_life = cheapest.map_or(0, |bus| bus.lifespan);
+        }
+        if price || easy {
+            // Remember prices even when we cannot yet put a bus
+            // on the road. No other line needs the same catalogue.
             self.bus_models = models;
-            let Some(model) = choice else {
+            if price && chosen.is_none() {
                 self.topping = None;
                 self.rest(now);
                 return None;
-            };
-            Some(model)
-        } else {
-            let refresh = !cargo
-                && booked.is_none()
-                && topped.is_some()
-                && self.seen_bus.is_none()
-                && self.profile.difficulty == AiDifficulty::Easy;
-            if refresh {
-                // A full line can ask for this year's prices before the
-                // map survey. Remember the cheapest offer even when we
-                // cannot yet put it on the road.
-                self.bus_models.clone_from(&models);
             }
-            let model = honoured.or_else(|| self.pick_model(&models, seats).cloned());
-            if refresh && let Some(bus) = &model {
-                self.seen_bus = Some(road_runs(bus));
-                self.bus_life = bus.lifespan;
-            }
-            model
-        };
+        }
         match chosen {
             Some(model) => {
                 self.model = Some(model);
@@ -5041,10 +5120,7 @@ impl Brain {
     fn buy(&mut self, now: Instant) -> Option<Out> {
         let model = self.model.clone()?;
         let depot = self.depot_now()?;
-        let queue = self
-            .topping
-            .as_ref()
-            .and_then(|(id, _)| self.company.as_ref()?.lines.iter().find(|l| l.id == *id));
+        let queue = self.dispatch_line();
         if model.price > self.available(queue.map(|l| (l, road_runs(&model)))) {
             let line = self.line_now();
             if line != self.bus_wait_said {
@@ -5184,7 +5260,11 @@ impl Brain {
                 }
             ));
         }
-        self.topping = None;
+        if let Some(reason) = self.topping.take().and_then(|d| d.reason)
+            && let Some(l) = company.lines.iter().find(|l| l.id == line)
+        {
+            self.say(format!("adds a vehicle to {}, {reason}", l.name.as_str()));
+        }
         self.rest(now);
         // Recheck the second market on the next turn. Assignment
         // confirmation is not another order and costs no extra turn.

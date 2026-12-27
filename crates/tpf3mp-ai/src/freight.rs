@@ -1017,7 +1017,7 @@ impl Brain {
         let Stage::TruckAccess(check) = &mut self.stage else {
             return;
         };
-        let reached = network::approach_metres(&check.depot, check.ends[0], route).is_some();
+        let reached = network::approach_metres(&check.depot, check.ends[0], route, 1.0).is_some();
         if !reached && let Some(other) = check.alternate.take() {
             check.depot = other;
             return;

@@ -1205,3 +1205,106 @@ took 73.3 / 76.1 µs before and 71.8 / 70.8 µs after. Normal's dense
 freight survey was 4.745 / 4.670 ms before and 4.670 / 4.693 ms
 after. Hard took 5.401 / 4.772 ms before and 5.334 / 5.318 ms after.
 Only the street results show a large, consistent difference.
+
+### Repeating the opening on `ed5c08f0`
+
+The first map, RafterPine, ran for 25.046 game years. This was a
+fresh menu start with the same seed and seat order. The first 36,650
+steps ran at 4×. The fast segment covered steps 36,700 through 180,700
+in **35 minutes 8 seconds**, including stalls. That is the same world
+time as two hours at 4×. The AI action limits stayed in wall seconds.
+
+| Level | Company value | Lowest cash seen | Operating profit | Paying lines | Vehicles | Linked passenger lines |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Easy | 77,426,321 | 2,525,090 | 4,042,989 | 5 / 5 | 13 | 3 / 4 |
+| Normal | 119,975,970 | 4,600,484 | 9,393,865 | 17 / 17 | 61 | 9 / 12 |
+| Hard | 36,334,750 | -1,871,180 | 3,889,034 | 10 / 10 | 32 | 3 / 4 |
+
+The final column counts lines in the largest passenger network with
+shared stops, out of all passenger lines. Every company repaid its
+loans. **The ranking failed.** Hard fell below both rivals. Its
+account was overdrawn in 62 observations and it took a second loan
+of 5 million over four years. A profitable final fleet can conceal a
+difficult opening and a long gap in expansion.
+
+One client recorded 3,659 consecutive world checks and no refusals
+in 390 orders. Of 11,617 survey frames, 91 ran past 1.5 ms. The
+slowest took 6.79 ms. Sending the reply peaked at 0.62 ms. A single
+client cannot test agreement between computers.
+
+The second map, WinterLynx, ended after 19,200 checked steps
+(2.63 game years). The game logged a quit request and Windows
+reported a hang on exit. Keep this partial run out of the ranking.
+Normal again borrowed 16 million over five years. It opened the
+same Halesowen to Nuneaton bus and declined the two-line plank
+chain. At its last observation it had 6.67 million cash and 8 million
+principal outstanding. The run ended before the last payment.
+Neither build completed the ten maps.
+
+### What the next offline tests cover
+
+These changes have no subsequent in-game result yet.
+
+- On RafterPine, the garage 2,773 m from Market Rasen had a 7,104 m
+  road to it. A garage 3,392 m from Prescot had a 4,741 m road.
+  The two service directions measured 2,342 and 2,325 m. The
+  regression puts those lengths on synthetic streets. The operator
+  must find a bus that can both get to work and pay for the service.
+- A later survey found 38 of 288 residents using a line between
+  two towns 2,383 m apart. The nearest garage for Hard was about
+  4,465 m away. A separate test uses those counts with synthetic
+  roads and two bus offers. Hard can try the faster bus. Normal
+  needs more demand at its smaller share. Both decline a missing
+  return path or a missing road length. The test does not establish
+  what a live bus would have earned there.
+- Normal placed a stop for Bexhill-on-Sea to Newark-on-Trent across
+  the change from 1974 to 1975. The vehicle quote expired, leaving
+  an empty line to cancel. In the regression, a withdrawn offer stops
+  the next order and the first stop can serve a fresh bid later.
+- The replacement test uses four sets of balances, fares and bills
+  from Hard's first loan. The first truck fits. The other three
+  purchases must wait for the bank. The test replays each decision
+  separately. It cannot say whether Hard would have avoided the
+  overdraft over the full loan term.
+
+#### The bus trip before its first fare
+
+The new `later_buses_drive_from_their_actual_depots` comparison
+keeps the original 60-second preparation time, then adds a drive
+from the depot in the purchase order to the line's first stop. The
+test uses its own road lengths, speed and delay formula. Passengers
+board only at departure. The AI sees the ordinary public surveys.
+
+The markets use 1960 purchase and operating prices, fixed populations
+and passenger traffic only. Each level made 480 starts on each
+map with 25 simulated years per start. Both versions use 20 seeds,
+two sets of loan offers per seed, 1× and 4× and all six orders.
+The second draw shifts only the bank seed by 47. For the comparison
+I ran the same simulator against the earlier AI source and collected
+all outcomes, including the cases that fail the new regression.
+
+Each cell gives **any overdraft / final cash at or below zero /
+positive final cash and growth since year 20**. These overlap.
+Every operator carried passengers and paid off its loans.
+
+| Market and rules | Easy | Normal | Hard |
+| --- | ---: | ---: | ---: |
+| Four towns, `ed5c08f0` | 466 / 249 / 214 | 184 / 41 / 438 | 82 / 9 / 471 |
+| Four towns, revised | 466 / 247 / 214 | 181 / 39 / 441 | 78 / 6 / 474 |
+| Eight towns, `ed5c08f0` | 234 / 6 / 420 | 1 / 0 / 480 | 0 / 0 / 480 |
+| Eight towns, revised | 234 / 6 / 421 | 0 / 0 / 480 | 0 / 0 / 480 |
+
+The eight-town regression uses travel seed 8, bank seed 55, 4× and
+the opening order Normal, Hard, Easy. Normal previously dipped to
+−124,378 and finished with seven routes. It stayed solvent and
+finished with nine in the revised run. Across all 480 starts the
+median final cash for Normal rose from 34.34 to 34.58 million.
+Hard's fell from 42.20 to 41.45 million. This is a mixed result.
+
+Competition in the smaller market remains a serious problem.
+Easy finished without positive cash in 35 of 160 starts when it
+went first, 89 when second and 123 when last. A separate experiment
+giving every operator a stronger preference for shorter loans
+improved some final balances but increased overdrafts. The credit
+rules for the opening loan remain unchanged. The simulations
+cannot validate a 25-year company-value ranking in the game.

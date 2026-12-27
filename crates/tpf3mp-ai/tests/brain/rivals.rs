@@ -74,6 +74,7 @@ struct Company {
     seat: u32,
     timed: bool,
     cancelled: u32,
+    dispatch: Option<BTreeMap<u32, Pos>>,
     world: World,
     mind: Brain,
     economy: Economy,
@@ -122,6 +123,7 @@ impl Company {
             seat: n,
             timed: warmup.is_some(),
             cancelled: 0,
+            dispatch: None,
             world: map.world(seed),
             mind,
             economy: Economy::default(),
@@ -180,7 +182,25 @@ impl Company {
                 aboard: None,
             },
         );
-        self.departures.push(Reverse((second + 60, vehicle.0)));
+        // The reference market starts every bus a minute after
+        // assignment. In the approach trial it also has to drive
+        // from the depot where it was bought to its actual stop.
+        // Use the simulator's road and delay model, independent of
+        // the planner's cost and travel time forecast.
+        let mut first = second + 60;
+        if let Some(starts) = &mut self.dispatch {
+            let at = starts
+                .remove(&vehicle.0)
+                .expect("dispatch without a garage");
+            let direct = P::of(at).flat_distance(P::of(a));
+            let drive = w.road_map.map_or(direct, |path| {
+                let road = path(at, a).expect("garage cannot reach the first stop");
+                direct.max(f64::from(road) * 0.85)
+            });
+            first += (drive * (0.145 + 0.005 * f64::from(seed)) * (40.0 / f64::from(m.speed)))
+                .round() as u32;
+        }
+        self.departures.push(Reverse((first, vehicle.0)));
         self.lines.entry(line.0).or_default();
     }
 
@@ -350,7 +370,16 @@ impl Company {
                 Action::PlaceStop(_) | Action::BuildConstruction(_) => changes = true,
                 _ => {}
             }
+            let garage = match &a {
+                Action::BuyVehicle(p) => Some(p.depot.at),
+                _ => None,
+            };
             self.economy.apply(&mut self.world, now, a);
+            if let (Some(at), Some(starts)) = (garage, &mut self.dispatch) {
+                let v = self.world.vehicles.last().unwrap();
+                assert!(v.idle && v.line.is_none());
+                assert!(starts.insert(v.id.0, at).is_none());
+            }
         }
         changes
     }
@@ -449,6 +478,7 @@ enum Trial {
     Variable,
     Bank,
     Later,
+    Approach,
 }
 
 /// A 1960 price sensitivity test. Keep the same limited journeys,
@@ -556,9 +586,12 @@ fn play_market(
             p.world.offers.clone_from(&terms);
         }
     }
-    if trial == Trial::Later {
+    if matches!(trial, Trial::Later | Trial::Approach) {
         for p in &mut players {
             later(&mut p.world, bank);
+            if trial == Trial::Approach {
+                p.dispatch = Some(BTreeMap::new());
+            }
         }
     }
     let mut book = queues(&players[0].world, seed);
@@ -636,6 +669,7 @@ fn play_market(
             Trial::Variable => "variable",
             Trial::Bank => "bank",
             Trial::Later => "later",
+            Trial::Approach => "approach",
         };
         println!(
             "{label} {map:?} {speed} {seed} {turn} {:?} {} {} {} {} {} {} {} {}",
@@ -687,37 +721,71 @@ fn bank_terms() {
 #[test]
 #[ignore = "1960 costs, competing for the original limited travel on both maps"]
 fn later_prices() {
+    later_draws(Trial::Later, &[0]);
+}
+
+#[test]
+fn keep_the_last_bank_payment_while_buses_drive_from_the_garage() {
+    later_case(Map::River, 8, 4, 2, Trial::Approach, 47);
+}
+
+#[test]
+#[ignore = "1960 markets with depot journeys and both sets of loan offers"]
+fn later_buses_drive_from_their_actual_depots() {
+    later_draws(Trial::Approach, &[0, 47]);
+}
+
+fn later_case(
+    map: Map,
+    seed: u8,
+    speed: u16,
+    turn: usize,
+    trial: Trial,
+    offset: u8,
+) -> [Company; 3] {
+    let players = play_market(map, seed, speed, turn, trial, seed + offset);
+    for p in &players {
+        assert!(p.moved > 0 && p.world.owed.is_empty());
+        if matches!(map, Map::River) && p.level != AiDifficulty::Easy {
+            assert!(
+                p.economy.minimum >= 0 && p.world.money > p.at_twenty && p.world.money > 0,
+                "{map:?} {seed} {speed}x order {turn} bank offset {offset} {:?}, minimum {}, final {}, growth {}",
+                p.level,
+                p.economy.minimum,
+                p.world.money,
+                p.world.money - p.at_twenty
+            );
+        }
+    }
+    players
+}
+
+fn later_draws(trial: Trial, offsets: &[u8]) {
     for map in [Map::Compact, Map::River] {
         let mut overdrafts = [0; 3];
+        let mut nonpositive = [0; 3];
         let mut growing = [0; 3];
-        for speed in [1, 4] {
-            for seed in 0..20 {
-                for turn in 0..6 {
-                    for (i, p) in compete(map, seed, speed, turn, Trial::Later)
-                        .iter()
-                        .enumerate()
-                    {
-                        overdrafts[i] += usize::from(p.economy.minimum < 0);
-                        growing[i] += usize::from(p.world.money > p.at_twenty && p.world.money > 0);
-                        assert!(p.moved > 0 && p.world.owed.is_empty());
-                        if matches!(map, Map::River) && p.level != AiDifficulty::Easy {
-                            assert!(
-                                p.economy.minimum >= 0,
-                                "{map:?} {seed} {speed}x order {turn} {:?}, minimum {}",
-                                p.level,
-                                p.economy.minimum
-                            );
-                            assert!(
-                                p.world.money > p.at_twenty && p.world.money > 0,
-                                "{map:?} {seed} {speed}x order {turn} {:?}",
-                                p.level
-                            );
+        let mut count = 0;
+        for &offset in offsets {
+            println!("{map:?} bank offset {offset}");
+            for speed in [1, 4] {
+                for seed in 0..20 {
+                    for turn in 0..6 {
+                        let group = later_case(map, seed, speed, turn, trial, offset);
+                        count += 1;
+                        for (i, p) in group.iter().enumerate() {
+                            overdrafts[i] += usize::from(p.economy.minimum < 0);
+                            nonpositive[i] += usize::from(p.world.money <= 0);
+                            growing[i] +=
+                                usize::from(p.world.money > p.at_twenty && p.world.money > 0);
                         }
                     }
                 }
             }
         }
-        println!("{map:?} of 240 each, overdrafts {overdrafts:?}, growing {growing:?}");
+        println!(
+            "{map:?} of {count} each, overdrafts {overdrafts:?}, nonpositive {nonpositive:?}, growing {growing:?}"
+        );
     }
 }
 
@@ -1180,4 +1248,18 @@ fn replay_the_markets_with_independent_bank_draws() {
             }
         }
     }
+}
+
+#[test]
+fn keep_the_local_bus_money_past_the_last_debit() {
+    // A depot in Ash was built a month before the bus became
+    // unaffordable. The final payment put Easy 26,818 below zero.
+    let players = compete(Map::Compact, 15, 4, 1, Trial::Bank);
+    let easy = &players[0];
+    assert!(
+        easy.moved > 0 && easy.economy.minimum >= 0,
+        "{}",
+        easy.economy.minimum
+    );
+    assert!(easy.world.owed.is_empty() && easy.world.money > easy.at_twenty);
 }

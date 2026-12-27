@@ -408,19 +408,14 @@ pub(super) struct BusQueue {
     ready: bool,
 }
 
-fn bus_distance(c: &AiCompany, line: &AiLine) -> Option<f64> {
+fn bus_ends(c: &AiCompany, line: &AiLine) -> Option<[P; 2]> {
     let at = |s: &StationId| {
         c.stations
             .iter()
             .find(|st| st.id == *s)
             .map(|st| P::of(st.pos))
     };
-    Some(
-        line.stops
-            .first()
-            .and_then(at)?
-            .flat_distance(line.stops.last().and_then(at)?),
-    )
+    Some([at(line.stops.first()?)?, at(line.stops.last()?)?])
 }
 
 /// Sizes and schedule limits of vehicles already working the line.
@@ -462,14 +457,15 @@ impl Relief {
         }
     }
 
-    /// Keep a leg's worth of bills and the debit on arrival, up to
-    /// a year. Buses can arrive together on a profitable service.
-    fn allowance(&self, month: u32, round: u32, running: i64) -> i64 {
-        if month == 0 || round == 0 {
+    /// Keep the bills through the first fare, including the debit
+    /// on arrival, up to a year. Buses can arrive together.
+    fn allowance(&self, month: u32, first_seconds: f64, running: i64) -> i64 {
+        if month == 0 || first_seconds <= 0.0 {
             return self.spendable;
         }
-        let leg = (u64::from(round) * 500).div_ceil(u64::from(month));
-        let index = usize::try_from(leg).unwrap_or(usize::MAX).min(11);
+        let index = (0_u32..11)
+            .position(|n| f64::from(n) * f64::from(month) >= first_seconds * 1_000.0)
+            .unwrap_or(11);
         // Existing bills do not yet include this vehicle. Round up once
         // over the whole wait. Divide first to avoid overflowing on a
         // large annual rate even though the wait is at most 12 months.
@@ -856,6 +852,8 @@ pub(super) fn garage(
 // Ask whether the entrance can reach the next stop in that case.
 // The ordinary service still has to work in both directions.
 const OVERLAP: f64 = 400.0;
+const MAX_APPROACH: f64 = 4_500.0;
+
 pub(super) fn approach(depot: &AiDepot, [a, b]: [Pos; 2]) -> (Pos, Pos) {
     let from = depot.entrance.unwrap_or(depot.at);
     let to = if P::of(from).flat_distance(P::of(a)) <= OVERLAP {
@@ -866,7 +864,12 @@ pub(super) fn approach(depot: &AiDepot, [a, b]: [Pos; 2]) -> (Pos, Pos) {
     (from, to)
 }
 
-pub(super) fn approach_metres(depot: &AiDepot, at: Pos, route: &AiRoute) -> Option<f64> {
+pub(super) fn approach_metres(
+    depot: &AiDepot,
+    at: Pos,
+    route: &AiRoute,
+    factor: f64,
+) -> Option<f64> {
     if !route.connected || route.edges == 0 || route.length == 0 {
         return None;
     }
@@ -876,8 +879,8 @@ pub(super) fn approach_metres(depot: &AiDepot, at: Pos, route: &AiRoute) -> Opti
         // The measured distance includes the whole service in this case.
         return Some(distance.max(1.0));
     }
-    let metres = distance.max(f64::from(route.length));
-    (metres <= 4_500.0).then_some(metres)
+    let metres = distance.max(f64::from(route.length) * factor);
+    (metres <= MAX_APPROACH).then_some(metres)
 }
 
 #[derive(Clone, Debug)]
@@ -910,7 +913,7 @@ struct Candidate {
     // If the road to an interchange fails, price a local depot again
     // with the same stops. None forbids the extra building on credit.
     dispatch: Option<AiDepot>,
-    // Try one other garage at either end before quoting new works.
+    // At most one other drive to either end before quoting new works.
     alternate: Option<(AiDepot, bool)>,
     local: Option<Works>,
 }
@@ -1107,7 +1110,8 @@ impl Brain {
         {
             return None;
         }
-        let d = bus_distance(c, line)?;
+        let [a, b] = bus_ends(c, line)?;
+        let d = a.flat_distance(b);
         if d < INTERCITY_FROM {
             return None;
         }
@@ -1127,7 +1131,7 @@ impl Brain {
             if !usable_road(m)
                 || m.capacity <= usual.capacity
                 || m.speed < fleet.pace?
-                || m.price > budget.allowance(c.month, line.round, m.running)
+                || m.price > budget.allowance(c.month, f64::from(line.round) * 0.5, m.running)
                 || budget.free.saturating_sub(m.price) < budget.shortfall
             {
                 continue;
@@ -1156,8 +1160,19 @@ impl Brain {
         models: &'a [AiModel],
         budget: &Relief,
     ) -> Option<(&'a AiModel, f64)> {
-        let d = bus_distance(c, line)?;
+        let [a, b] = bus_ends(c, line)?;
+        let d = a.flat_distance(b);
         let in_service = self.bus_fleet(c, line, models)?;
+        // A relief bus starts at the garage. It cannot deliver
+        // passengers until it has reached the first stop. Price
+        // that drive for the speed of each model on offer.
+        let approach =
+            if self.profile.difficulty != AiDifficulty::Easy && c.infrastructure.is_some() {
+                let depot = self.road_depot(c, line)?;
+                P::of(depot.entrance.unwrap_or(depot.at)).flat_distance(a)
+            } else {
+                0.0
+            };
         let load = in_service.smallest;
         let intercity = d >= INTERCITY_FROM;
         // A below-threshold fleet must justify the extra bus on
@@ -1182,9 +1197,16 @@ impl Brain {
         let local = line.profit.max(line.recent.unwrap_or(0).saturating_mul(4)) as f64 / fleet;
         let mut best = None;
         for model in models {
-            if !usable_road(model)
-                || model.price > budget.allowance(c.month, line.round, model.running)
-            {
+            if !usable_road(model) {
+                continue;
+            }
+            let drive = if approach > 0.0 {
+                road_runs(model).way(approach)
+            } else {
+                0.0
+            };
+            let first = drive + 0.5 * f64::from(line.round);
+            if model.price > budget.allowance(c.month, first, model.running) {
                 continue;
             }
             // If two buses already run and the year's shortfall would
@@ -1227,7 +1249,7 @@ impl Brain {
                 // latest quarter at its annual rate, per working bus.
                 local
             };
-            let wait = 0.5 * f64::from(line.round) + f64::from(c.month) / 1_000.0;
+            let wait = first + f64::from(c.month) / 1_000.0;
             let costs = model.running as f64;
             if budget.maturity.as_ref().is_some_and(|m| {
                 !m.permits(m.contribution(model.price as f64, costs, net + costs, wait))
@@ -1245,7 +1267,7 @@ impl Brain {
         best
     }
 
-    pub(super) fn price_relief(&self, line: &AiLine) -> bool {
+    pub(super) fn price_relief(&self, line: &AiLine, quote: Option<econ::Runs>) -> bool {
         if line.round == 0 || line.income.is_none() || line.vehicles.is_empty() {
             return false;
         }
@@ -1257,9 +1279,7 @@ impl Brain {
         // where the normal reserve for construction would stop a bus.
         self.company.as_ref().is_some_and(|c| {
             (c.infrastructure.is_some() || c.lines.iter().any(|l| l.vehicles.len() > 1))
-                && self
-                    .seen_bus
-                    .is_none_or(|bus| self.queue_bills(c, line, bus).is_none())
+                && quote.is_none_or(|bus| self.queue_bills(c, line, bus).is_none())
         })
     }
 
@@ -1897,6 +1917,79 @@ impl Brain {
                 }
             }
         }
+        // Only after the usual projects fail, try a single direct
+        // bus from beyond the normal search radius. Use the actual
+        // limit on getting to work. Even the shortest possible drive
+        // can rule out a route before we ask the game for any roads.
+        let farther = lines.is_empty()
+            && !short
+            && !easy
+            && priced
+            && !routes.is_empty()
+            && !self.bus_models.is_empty()
+            && !budget.company.depots.is_empty()
+            && budget.established();
+        if farther {
+            let outer: Vec<_> = towns
+                .iter()
+                .zip(&garages)
+                .map(|(t, near)| {
+                    if near.is_some() {
+                        return None;
+                    }
+                    let (i, _) = garage(budget.company, t.pos, None, MAX_APPROACH, None)?;
+                    let depot = &budget.company.depots[i];
+                    let drive =
+                        P::of(depot.entrance.unwrap_or(depot.at)).flat_distance(P::of(t.pos));
+                    (drive <= MAX_APPROACH).then_some((i, drive))
+                })
+                .collect();
+            for &(i, j, people, distance) in &routes {
+                if garages[i].is_some() || garages[j].is_some() {
+                    continue;
+                }
+                let Some((depot, drive, from, to)) = [(i, j), (j, i)]
+                    .into_iter()
+                    .filter_map(|(a, b)| {
+                        let (k, d) = outer[a]?;
+                        Some((k, d, &towns[a], &towns[b]))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    continue;
+                };
+                // Keep the ordinary share of unmet demand. Neither a
+                // better share earned elsewhere nor a new depot can
+                // bail out this branch.
+                let market = Market {
+                    people,
+                    trial_share: Some(BUS_SHARE),
+                    district: false,
+                    distance,
+                    works: Works::road(
+                        budget.company,
+                        access[i].first_works + access[j].first_works,
+                        false,
+                    ),
+                    priority: access[i].priority(access[j], true),
+                    dispatch_metres: 0.0,
+                };
+                let estimate = Market {
+                    dispatch_metres: drive,
+                    ..market
+                };
+                if let Ok(s) = estimate.bid(self, [0; 2], 1, &budget, true) {
+                    lines.push((
+                        s.estimate.worth() * market.priority,
+                        market,
+                        from,
+                        to,
+                        Some(depot),
+                        None,
+                    ));
+                }
+            }
+        }
         if lines.is_empty() {
             if !short && self.shared_opening(towns, &routes) {
                 return true;
@@ -1947,9 +2040,24 @@ impl Brain {
                     // a river. Check one alternative at either end,
                     // subject to the same reach and road proof. Easy
                     // keeps its fallback search within the town.
-                    let radius = if easy { DEPOT_REACH } else { reach };
-                    let (other, flip) = garage(c, a.pos, Some(b.pos), radius, Some(i))?;
-                    Some((c.depots[other].clone(), flip))
+                    let radius = if easy {
+                        DEPOT_REACH
+                    } else if farther {
+                        MAX_APPROACH
+                    } else {
+                        reach
+                    };
+                    if let Some((other, flip)) = garage(c, a.pos, Some(b.pos), radius, Some(i)) {
+                        return Some((c.depots[other].clone(), flip));
+                    }
+                    // With a single garage the farther town can have
+                    // the shorter drive. Do not retry an overlap check
+                    // that already asked for that same path.
+                    let depot = &c.depots[i];
+                    (!easy
+                        && P::of(depot.at).flat_distance(P::of(b.pos)) <= radius
+                        && approach(depot, [a.pos, b.pos]).1 != approach(depot, [b.pos, a.pos]).1)
+                        .then(|| (depot.clone(), true))
                 }),
                 local,
                 link: Link::Towns(Box::new((a.clone(), b.clone()))),
@@ -2151,18 +2259,62 @@ impl Brain {
         }
     }
 
+    /// A fast model can reach a stop that only a cheaper bus
+    /// could serve profitably. Before giving up the other garage
+    /// check that a single model can do both jobs.
+    fn quote_drive(&self, choice: &Candidate, depot: &AiDepot, route: &AiRoute) -> Option<f64> {
+        let start = choice.link.ends()[0];
+        let priced = self
+            .company
+            .as_ref()?
+            .infrastructure
+            .is_some_and(|i| i.construction_scale > 0 && i.maintenance_scale > 0);
+        // Keep the full road length on Easy and where the quote
+        // lacks facility prices. Do not combine missing bills with
+        // a shorter forecast for getting the first bus to work.
+        if self.profile.difficulty == AiDifficulty::Easy || !priced || self.bus_models.is_empty() {
+            let metres = approach_metres(depot, start, route, 1.0)?;
+            return (self.seen_bus.unwrap_or(BUS_RECKONED).way(metres) <= econ::YEAR * 0.4)
+                .then_some(metres);
+        }
+        // ROAD_PACE already allows for bends. Use the same
+        // conversion as the paid journey, never less than direct.
+        let distance = approach_metres(depot, start, route, econ::ROAD_DRIVEN)?;
+        let market = Market {
+            dispatch_metres: distance,
+            ..choice.market
+        };
+        let budget = Budget::new(self)?;
+        match market.bid(self, [0; 2], self.opening_bus_limit(), &budget, true) {
+            Ok(_) => Some(distance),
+            // Preserve a cash decline when the last approach is
+            // open. It is not a two-year road closure.
+            Err(Decline::Cash) if choice.alternate.is_none() => Some(distance),
+            Err(_) => None,
+        }
+    }
+
     pub(super) fn bus_path(&mut self, route: &AiRoute, now: Instant) {
         let Stage::BusRoad { outward } = self.stage else {
             return;
         };
-        let mut joined = route.connected && route.edges > 0;
-        if let Some(next) = self.buses.pending.front_mut()
+        // A trial has no second bus to absorb an unmeasured
+        // detour. Require lengths on both legs before building.
+        let measured = self
+            .buses
+            .pending
+            .front()
+            .is_some_and(|c| c.market.trial_share.is_some());
+        let mut joined = route.connected && route.edges > 0 && (!measured || route.length > 0);
+        if let Some(next) = self.buses.pending.front()
             && let Some(depot) = &next.dispatch
             && next.market.dispatch_metres == 0.0
         {
-            if let Some(distance) = approach_metres(depot, next.link.ends()[0], route)
-                && self.seen_bus.unwrap_or(BUS_RECKONED).way(distance) <= econ::YEAR * 0.4
-            {
+            let drive = self.quote_drive(next, depot, route);
+            let Some(next) = self.buses.pending.front_mut() else {
+                return;
+            };
+            if let Some(distance) = drive {
                 next.market.dispatch_metres = distance;
                 return;
             }
