@@ -37,6 +37,11 @@ try {
   Set-Content -LiteralPath $stdout -Value '@@issue from before the command'
   Set-Content -LiteralPath "$mock\gamewin.ps1" -Value @'
 param($cmd, $a, $GamePid, [switch]$Open, [switch]$ReportInput)
+if ($cmd -eq 'console' -and $GamePid -eq 11 -and $a -eq 'print("@@visit")' -and !$ReportInput) {
+  $sample = @('unmarked') + @(1..315 | ForEach-Object { "@@visit $_" })
+  Add-Content -LiteralPath "$env:TPF3MP_GAME_LOCAL\crash_dump\stdout.txt" -Value $sample
+  return
+}
 if ($cmd -ne 'console' -or $GamePid -ne 11 -or -not $Open -or -not $ReportInput -or
     $a -match "[\r\n]" -or $a -notmatch '@@clock.*@@operations.*@@lines.*@@time.*@@complete') { throw 'Malformed report command' }
 Add-Content -LiteralPath "$env:TPF3MP_GAME_LOCAL\crash_dump\stdout.txt" -Value (Get-Content -LiteralPath "$PSScriptRoot\reply.txt")
@@ -71,6 +76,14 @@ Add-Content -LiteralPath "$env:TPF3MP_GAME_LOCAL\crash_dump\stdout.txt" -Value (
     if (-not $failed) { throw "Accepted an invalid $bad report" }
   }
   'PASS complete company reports, large networks and inconsistent results'
+  $query = @{GamePid=11;Lua='print("@@visit")';Wait=0}
+  $tail = @(& "$mock\console.ps1" @query)
+  $all = @(& "$mock\console.ps1" @query -AllRows)
+  if ($tail.Count -ne 60 -or $tail[0].TrimEnd() -ne '@@visit 256' -or
+      $all.Count -ne 315 -or $all[0] -ne '@@visit 1' -or $all[-1] -ne '@@visit 315') {
+    throw 'The latest survey must contain every marked row and no earlier output'
+  }
+  'PASS full console survey and default tail'
   # With no issues the first three passenger lines are linked only
   # transitively. Neither the truck nor the broken line connects the
   # separate fourth passenger service. A parked vehicle still counts
@@ -175,6 +188,30 @@ Add-Content -LiteralPath "$env:TPF3MP_GAME_LOCAL\crash_dump\stdout.txt" -Value (
   try { $null = & $pace -Run fixture } catch { $failed = $_ -match 'Nonconsecutive' }
   if (!$failed) { throw 'An incomplete pace interval went unreported' }
   'PASS speed change, load and incomplete pace interval'
+  # Growing worlds can settle well below their original speed. The
+  # latest window begins at the last check at least five minutes ago.
+  Set-Content -LiteralPath $log -Value @(
+    '[99] the room says: Speed(Speed(400))',
+    ((Window 1 50) -replace '123\]', '100]'),
+    ((Window 51 48050) -replace '123\]', '700]'),
+    ((Window 48051 48150) -replace '123\]', '700]'),
+    ((Window 48151 54250) -replace '123\]', '850]'),
+    ((Window 54251 60150) -replace '123\]', '1000]'),
+    '[1001] the room says: Speed(Speed(100))',
+    ((Window 60151 60200) -replace '123\]', '1002]'),
+    ((Window 60201 60400) -replace '123\]', '1012]')
+  )
+  $slower = @(& $pace -Run fixture -Target4xMinutes 120)
+  if ($slower.Count -ne 2 -or $slower[0].RecentSeconds -ne 300 -or $slower[0].RecentX -ne 8 -or
+      $slower[0].RecentMinutesLeft -ne 34.96 -or $slower[0].RemainingSteps -ne 83900 -or
+      $slower[0].EffectiveX -ne 13.356 -or $slower[0].EstimatedMinutesLeft -ne 20.94 -or
+      $slower[1].RecentSeconds -ne 10 -or $slower[1].RecentX -ne 4) {
+    throw 'Recent pace must include stalls, use the last boundary check and reset with the HUD'
+  }
+  Add-Content -LiteralPath $log -Value ((Window 60401 60600) -replace '123\]', '1412]')
+  $stalled = @(& $pace -Run fixture -Target4xMinutes 120)[-1]
+  if ($stalled.RecentSeconds -ne 400 -or $stalled.RecentX -ne 0.1) { throw 'A long stall fell out of the pace estimate' }
+  'PASS independent recent pace, save stall and speed reset'
   $a = Window 1 50
   $b = Window 51 100
   $c = Window 101 150

@@ -23,6 +23,8 @@ function Write-PaceSample {
   if ($speed -eq 0 -or $null -eq $first -or $last.when -le $first.when) { return }
   $seconds = $last.when - $first.when
   $updates = $last.step - $first.step
+  $recentSeconds = $last.when - $recent.when
+  $recentUpdates = $last.step - $recent.step
   $sample = [ordered]@{
     Player = $Player
     SpeedPercent = $speed
@@ -33,6 +35,8 @@ function Write-PaceSample {
     SimSeconds = $updates / 5.0
     EffectiveX = [Math]::Round($updates / 5.0 / $seconds, 3)
     MinutesAt4x = [Math]::Round($updates / 1200.0, 3)
+    RecentSeconds = $recentSeconds
+    RecentX = [Math]::Round($recentUpdates / 5.0 / $recentSeconds, 3)
   }
   if ($Target4xMinutes -gt 0) {
     $left = [Math]::Max([long]0, [long]$Target4xMinutes * 1200 - $updates)
@@ -41,11 +45,13 @@ function Write-PaceSample {
       $sample.TargetWallSeconds = $target.when - $first.when
     }
     $sample.RemainingSteps = $left
+    $sample.RecentMinutesLeft = [Math]::Round($left * ($recentSeconds / $recentUpdates) / 60.0, 2)
     $sample.EstimatedMinutesLeft = [Math]::Round($left * ($seconds / $updates) / 60.0, 2)
   }
   [pscustomobject]$sample
 }
-$first = $last = $target = $speed = $null
+$window = [System.Collections.Generic.Queue[object]]::new()
+$recent = $first = $last = $target = $speed = $null
 $markers = @('the room says: Speed(', "playing the room's world from ", "loading the room's world from ",
   'rolling world check:', 'the rolling world check failed')
 foreach ($hit in (Select-String -LiteralPath "$Work\$Run\p$Player\hook.log" -SimpleMatch $markers)) {
@@ -59,14 +65,21 @@ foreach ($hit in (Select-String -LiteralPath "$Work\$Run\p$Player\hook.log" -Sim
       throw "Nonconsecutive checks or clock going backwards at line $($hit.LineNumber)"
     }
     $last = @{ when = $when; step = $end }
-    if ($null -eq $first) { $first = $last }
+    if ($null -eq $first) { $first = $recent = $last }
+    # Keep the last complete check at least five minutes old. A
+    # stall across the boundary must stay in the measured interval.
+    $window.Enqueue($last)
+    while ($window.Count -gt 0 -and $window.Peek().when -le ($when - 300)) {
+      $recent = $window.Dequeue()
+    }
     if ($Target4xMinutes -gt 0 -and $null -eq $target -and
         $end - $first.step -ge [long]$Target4xMinutes * 1200) {
       $target = $last
     }
   } else {
     Write-PaceSample
-    $first = $last = $target = $null
+    $window.Clear()
+    $recent = $first = $last = $target = $null
     if ($hit.Line -match 'the room says: Speed\(Speed\((\d+)\)\)') { $speed = [int]$Matches[1] }
   }
 }

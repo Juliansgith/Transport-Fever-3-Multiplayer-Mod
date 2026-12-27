@@ -13,7 +13,9 @@
 # print a marker ("@@" by default, -Tag to change it) and only lines with
 # it, or with a Lua error, are shown. -File keeps quotes intact, which a
 # -Lua argument passed through `powershell -File` does not.
-param([int]$GamePid, [string]$Lua, [string]$File, [switch]$Open, [double]$Wait = 2, [string]$Tag = "@@", [switch]$CompanyReport)
+# -AllRows returns all matching lines from this invocation instead
+# of the last 60. A company report always checks the complete result.
+param([int]$GamePid, [string]$Lua, [string]$File, [switch]$Open, [double]$Wait = 2, [string]$Tag = "@@", [switch]$CompanyReport, [switch]$AllRows)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 if ($CompanyReport) {
@@ -36,7 +38,11 @@ try {
 } finally { $fs.Close() }
 $lines = $text -split "`n" | Where-Object { $_.Trim() }
 if ($Tag) { $lines = $lines | Where-Object { $_.Contains($Tag) -or $_ -match "rror|attempt to" } }
-if (-not $CompanyReport) { $lines | Select-Object -Last 60; return }
+if (-not $CompanyReport) {
+  if ($AllRows) { $lines | ForEach-Object { $_.TrimEnd() } }
+  else { $lines | Select-Object -Last 60 }
+  return
+}
 
 $report = @($lines | Where-Object { $_ -cmatch '^@@\w+\s' } | ForEach-Object { $_.TrimEnd() })
 & "$PSScriptRoot\companies.ps1" -Rows $report | Out-Null

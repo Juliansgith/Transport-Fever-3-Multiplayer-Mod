@@ -203,8 +203,12 @@ For the simulated duration of **two hours at 4x**, run
 check. Stop only when `RemainingSteps` is zero for one continuous
 segment. `TargetAtStep` and `TargetWallSeconds` report the first
 check that reached the target, even when reading the log later.
-`EstimatedMinutesLeft` projects its average pace so far and can
-round down. At a sustained 8x this takes about an hour. At 16x
+`EstimatedMinutesLeft` uses the full segment's average.
+On a growing map, compare `RecentX` and `RecentMinutesLeft`.
+They use the last five minutes or the whole segment if shorter.
+`RecentSeconds` gives the actual span. It starts at the last complete
+check at or before that five-minute boundary so a long stall counts.
+Both estimates can round down. At a sustained 8x this takes about an hour. At 16x
 (`-StepRate 20`, 4x in the HUD) it takes about half an hour. The helper
 only reads the selected log. It never stops a game.
 
@@ -336,6 +340,9 @@ tools\game\console.ps1 -GamePid 43256 -File query.lua   # quotes survive in a fi
 ```
 
 - Use `-Open` only when the console is closed. It toggles the console.
+- A query shows the last 60 matching rows. Use `-AllRows` to capture
+  a longer survey. Give the query a distinct `-Tag` when two games
+  share the log. `-CompanyReport` always checks the full report.
 - Multi-line files are joined into one line, and `--` comment lines are
   dropped. Avoid `--` comments at the end of a line.
 - Useful reads: `api.engine.util.getPlayer()` (the GUI follows the
