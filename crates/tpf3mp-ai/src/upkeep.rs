@@ -21,6 +21,15 @@ use tpf3mp_proto::{
 use super::{BUS, Brain, CONFIRM_TRIES, Out, SETTLE, Stage, TRUCK, tint, train};
 use crate::{place::P, rail};
 
+/// The rejected price is only a reason to postpone a new lookup.
+/// Refresh on a new catalogue, a better balance or after three minutes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Renewal {
+    vehicle: VehicleId,
+    price: i64,
+    retry: Instant,
+}
+
 /// Age is reported in whole game months. A new driver observes the
 /// current service for itself before cutting a profitable fleet.
 /// Even a completely empty running service can report 1% load. Give
@@ -30,10 +39,27 @@ pub(super) struct QuietPeriod {
     first: VehicleId,
     count: usize,
     since: u16,
-    unpaid: bool,
-    delivery: bool,
+    trip: Option<Trip>,
+    bus_paid: bool,
     renewal: bool,
     sustained: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trip {
+    Long,
+    UnpaidLoad,
+    AfterSale,
+    RecoveringBus,
+}
+
+impl QuietPeriod {
+    fn delivery(self) -> bool {
+        matches!(
+            self.trip,
+            Some(Trip::UnpaidLoad | Trip::AfterSale | Trip::RecoveringBus)
+        )
+    }
 }
 
 /// How far through their lives every vehicle of a line must be before its
@@ -268,17 +294,46 @@ impl Brain {
             let previous = last
                 .remove(&line.id.0)
                 .filter(|s| s.first == first && s.count == count);
-            // At Snodland the truck was 23% full during unloading,
-            // then empty before the line ledger recorded its fare.
-            // Start one round on a real load. Do not restart the
-            // clock as the percentage falls or a new load appears.
-            let delivery = line.income == Some(0)
-                && (previous.is_some_and(|s| s.delivery)
-                    || (line.load > 1 && self.kind_of(line) == super::Kind::Truck));
-            let unpaid = delivery
-                || (f64::from(line.round) > crate::econ::YEAR
-                    && line.income == Some(0)
-                    && line.load > 0);
+            // At Snodland the truck was empty before its fare appeared.
+            // At Swanscombe the first sale covered only half its costs,
+            // but the last truck was already carrying a full second load.
+            // Allow one further round from that load. Further small sales
+            // and receipts falling out of the annual books cannot renew it.
+            let prior = previous.and_then(|s| s.trip);
+            let loaded = || line.load > 1 && self.kind_of(line) == super::Kind::Truck;
+            // A rival's departure can leave a paying bus empty
+            // until the timetable comes around again. On a measured
+            // service Normal and Hard watch that same last bus for
+            // one round. Small fares do not reset the loss clock.
+            let watch = count == 1
+                && company.infrastructure.is_some()
+                && self.profile.difficulty != super::AiDifficulty::Easy
+                && self.kind_of(line) == super::Kind::Bus;
+            let bus_paid = watch && line.profit > 0 && line.income.is_some_and(|x| x > 0);
+            let trip = match line.income {
+                Some(_)
+                    if watch
+                        && line.profit < 0
+                        && previous
+                            .is_some_and(|p| p.bus_paid || p.trip == Some(Trip::RecoveringBus)) =>
+                {
+                    Some(Trip::RecoveringBus)
+                }
+                Some(0) if prior == Some(Trip::AfterSale) => prior,
+                Some(0) if prior == Some(Trip::UnpaidLoad) || loaded() => Some(Trip::UnpaidLoad),
+                Some(0) if line.load > 0 && f64::from(line.round) > crate::econ::YEAR => {
+                    Some(Trip::Long)
+                }
+                Some(i)
+                    if i > 0
+                        && count == 1
+                        && line.profit < 0
+                        && (prior == Some(Trip::AfterSale) || loaded()) =>
+                {
+                    Some(Trip::AfterSale)
+                }
+                _ => None,
+            };
             let light = self.profile.difficulty != super::AiDifficulty::Easy
                 && line.vehicles.len() >= 2
                 && self.empty(line)
@@ -291,7 +346,7 @@ impl Brain {
                 && losing_much(line)
                 && !self.memo.rail_lines.contains(&line.id.0)
                 && company.on(line).any(|v| v.worn >= self.profile.replace_at);
-            if !unpaid && !light && !renewal {
+            if trip.is_none() && !light && !renewal && !bus_paid {
                 continue;
             }
             let Some(v) = company.on(line).find(|v| v.id == first) else {
@@ -299,10 +354,7 @@ impl Brain {
             };
             let since = previous
                 .filter(|s| {
-                    s.unpaid == unpaid
-                        && s.delivery == delivery
-                        && (delivery || s.renewal == renewal)
-                        && s.since <= v.age
+                    s.trip == trip && (s.delivery() || s.renewal == renewal) && s.since <= v.age
                 })
                 .map_or(v.age, |s| s.since);
             // The first sample could be at the very end of its month.
@@ -313,8 +365,8 @@ impl Brain {
                     first,
                     count,
                     since,
-                    unpaid,
-                    delivery,
+                    trip,
+                    bus_paid,
                     renewal,
                     sustained: elapsed >= f64::from(line.round),
                 },
@@ -378,6 +430,9 @@ impl Brain {
                 line: line.name.as_str().to_owned(),
             });
         }
+        if company.money <= 0 {
+            return self.cut_service(company, now);
+        }
         // Compare the cost of serving the actual queues before giving
         // scarce cash to whichever passenger line happens to sort first.
         // Leave the normal turn order of truck and bus tasks intact.
@@ -392,7 +447,9 @@ impl Brain {
                 .freight
                 .get(&l.id.0)
                 .and_then(|s| s.more_trucks(l, self.profile.add_above))
-                .unwrap_or_else(|| self.full(l) || self.needs_return(company, l));
+                .unwrap_or_else(|| {
+                    self.full(l) || self.needs_return(company, l) || self.backlogged(l)
+                });
             if !busy || self.road_depot(company, l).is_none() {
                 continue;
             }
@@ -408,7 +465,7 @@ impl Brain {
                 break;
             }
             let cash = spare.get_or_insert_with(|| super::network::Relief::new(self, company));
-            if let Some((_, score)) = Self::relief_bus(company, l, &self.bus_models, cash)
+            if let Some((_, score)) = self.relief_bus(company, l, &self.bus_models, cash)
                 && score > best
             {
                 best = score;
@@ -506,7 +563,7 @@ impl Brain {
                 || self
                     .quiet_lines
                     .get(&line.id.0)
-                    .is_some_and(|s| s.delivery && !s.sustained)
+                    .is_some_and(|s| s.delivery() && !s.sustained)
                 || !Brain::seasoned(company, line, super::ROUNDS_DEAD)
             {
                 continue;
@@ -608,6 +665,7 @@ impl Brain {
         self.observe_quiet_lines(company);
         self.observe_freight(company);
         self.observe_trains(company);
+        self.observe_bus_queues(company);
         let task = self.task(company, now, room)?;
         // A line given a vehicle or losing one: when, for its next.
         let tuned = match &task {
@@ -624,6 +682,18 @@ impl Brain {
                 cargo,
                 line,
             } => {
+                // Every usable model costs at least one. With no
+                // spare cash we need no catalogue to know that.
+                if self.spendable() <= 0 {
+                    self.wait_to_replace(vehicle, 1, now);
+                    return Some(None);
+                }
+                if self.renewal.is_some_and(|r| {
+                    r.vehicle == vehicle && now < r.retry && self.spendable() < r.price
+                }) {
+                    self.rest(now);
+                    return Some(None);
+                }
                 self.stage = Stage::Upkeep(Upkeep::Models {
                     vehicle,
                     cargo,
@@ -654,8 +724,13 @@ impl Brain {
                 if price.is_some_and(|p| p.price > self.available(Some((&line, p))) as f64) {
                     return None;
                 }
+                let reason = if self.backlogged(&line) && !self.full(&line) {
+                    "passengers still waiting after a round"
+                } else {
+                    "running full"
+                };
                 self.say(format!(
-                    "adds a vehicle to {}, running full",
+                    "adds a vehicle to {}, {reason}",
                     line.name.as_str()
                 ));
                 self.topping = Some((line.id, depot));
@@ -768,6 +843,18 @@ impl Brain {
         }
     }
 
+    fn wait_to_replace(&mut self, vehicle: VehicleId, price: i64, now: Instant) {
+        if self.renewal.is_none_or(|r| r.vehicle != vehicle) {
+            self.say("waits for money to replace a vehicle".into());
+        }
+        self.renewal = Some(Renewal {
+            vehicle,
+            price,
+            retry: now + std::time::Duration::from_secs(180),
+        });
+        self.rest(now);
+    }
+
     /// The models of a worn vehicle's kind: the best of the year in its
     /// place, its line and orders kept.
     pub(super) fn upkeep_models(
@@ -833,21 +920,26 @@ impl Brain {
         };
         // For the riders its line has: a full line's seats, else a new
         // town line's few.
-        let seats = self.company.as_ref().and_then(|c| {
-            let line = c.vehicles.iter().find(|v| v.id == vehicle)?.line?;
-            let line = c.lines.iter().find(|l| l.id == line)?;
-            (self.cargo_of(line).is_none() && !self.full(line)).then_some(super::TOWN_RIDERS)
+        let bus = self.company.as_ref().and_then(|c| {
+            let id = c.vehicles.iter().find(|v| v.id == vehicle)?.line?;
+            c.lines
+                .iter()
+                .find(|l| l.id == id && self.kind_of(l) == super::Kind::Bus)
         });
-        let Some(model) = self.pick_model(models, seats) else {
+        let seats = bus.filter(|l| !self.full(l)).map(|_| super::TOWN_RIDERS);
+        let Some(usual) = self.pick_model(&models, seats) else {
             self.say("found no vehicle to replace it with".into());
             self.rest(now);
             return None;
         };
+        let model = bus
+            .and_then(|l| self.larger_bus(l, usual, &models))
+            .unwrap_or(usual);
         if model.price > self.spendable() {
-            self.say("waits for money to replace a vehicle".into());
-            self.rest(now);
+            self.wait_to_replace(vehicle, model.price, now);
             return None;
         }
+        self.renewal = None;
         let action = Action::ReplaceVehicle(ReplaceVehicle {
             vehicle,
             consist: BoundedVec::new(vec![ReplacedPart {

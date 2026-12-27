@@ -81,8 +81,9 @@ struct World {
     /// trucks can drive between them, and each line's transport mode.
     industries: Vec<AiIndustry>,
     roads_join: bool,
-    /// How long the road the pathfinder finds is, in metres (0: not said).
-    road_length: u32,
+    /// Default to a straight road. A test may report an unknown
+    /// length explicitly (Some(0)), even on a connected route.
+    road_length: Option<u32>,
     /// Optional road map. A missing path and an unknown length differ.
     road_map: Option<fn(Pos, Pos) -> Option<u32>>,
     line_modes: Vec<(LineId, u16)>,
@@ -99,7 +100,8 @@ struct World {
     refuse_rail_near: Option<Pos>,
     no_wagons: bool,
     land_reads: usize,
-    freight_roads: usize,
+    freight_roads: Vec<(Pos, Pos)>,
+    bus_roads: Vec<(Pos, Pos)>,
     engine_running: i64,
     early_rail: bool,
     rail_station_quote: Option<i64>,
@@ -232,7 +234,7 @@ impl World {
             industries: Vec::new(),
             roads_join: true,
             road_map: None,
-            road_length: 0,
+            road_length: None,
             line_modes: Vec::new(),
             truck_stations: Vec::new(),
             rail_stations: Vec::new(),
@@ -243,7 +245,8 @@ impl World {
             refuse_rail_near: None,
             no_wagons: false,
             land_reads: 0,
-            freight_roads: 0,
+            freight_roads: Vec::new(),
+            bus_roads: Vec::new(),
             engine_running: 60_000,
             early_rail: false,
             rail_station_quote: None,
@@ -327,7 +330,9 @@ impl World {
     }
 
     fn answer(&mut self, question: &AiQuestion) -> AiAnswer {
-        self.freight_roads += usize::from(matches!(question, AiQuestion::Route { .. }));
+        if let AiQuestion::Route { from, to } = question {
+            self.freight_roads.push((*from, *to));
+        }
         self.land_reads += usize::from(matches!(question, AiQuestion::Land { .. }));
         match question {
             AiQuestion::Company => AiAnswer::Company(AiCompany {
@@ -510,9 +515,19 @@ impl World {
                 )
             }
             AiQuestion::Route { from, to } | AiQuestion::BusRoute { from, to } => {
-                let length = self
-                    .road_map
-                    .map_or(Some(self.road_length), |f| f(*from, *to));
+                if matches!(question, AiQuestion::BusRoute { .. }) {
+                    self.bus_roads.push((*from, *to));
+                }
+                let length = self.road_map.map_or_else(
+                    || {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let length = self.road_length.unwrap_or_else(|| {
+                            P::of(*from).flat_distance(P::of(*to)).round() as u32
+                        });
+                        Some(length)
+                    },
+                    |f| f(*from, *to),
+                );
                 let joined = length.is_some()
                     && self.roads_join
                     && !self
@@ -3631,7 +3646,7 @@ fn a_truck_station_cannot_split_a_company_street_or_its_configured_junction() {
             Instant::now(),
             Duration::from_secs(900),
         );
-        assert!(world.freight_roads > 0);
+        assert!(!world.freight_roads.is_empty());
         assert!(
             world.station_quotes.is_empty(),
             "priced a protected split (junction {junction})"
@@ -5535,7 +5550,7 @@ fn a_road_far_longer_than_the_straight_line_is_no_truck_line() {
         let mut world = World::new();
         world.industries = mills();
         ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
-        world.road_length = road;
+        world.road_length = Some(road);
         world
     };
     let said_of = |mut world: World| {
@@ -5728,7 +5743,7 @@ fn an_intercity_line_needs_an_affordable_bus_path_back_before_building() {
         travel(&mut world, 1, 0, 60);
         world.money = 3_000_000;
         if detour {
-            world.road_length = 35_000;
+            world.road_length = Some(35_000);
         } else {
             world.no_road_from = Some(world.towns[1].pos);
         }

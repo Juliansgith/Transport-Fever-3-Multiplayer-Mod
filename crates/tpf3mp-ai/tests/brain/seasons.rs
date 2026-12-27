@@ -63,7 +63,6 @@ fn scenario(market: Market, seed: u8) -> World {
     w.depot_cost = Some(|_| 207_000);
     w.station_cost = Some(|_| 350_000);
     w.buses = Some(vec![bus("vehicle/bus/1922.mdl", 202_667, 33_778, 12, 40)]);
-    w.road_length = 0;
     w
 }
 

@@ -197,8 +197,14 @@ impl Estimate {
     /// that makes much for much before one that makes little for nearly
     /// nothing.
     pub fn worth(&self) -> f64 {
-        self.profit() / (self.capital.max(0.0) + 500_000.0)
+        worth(self.profit(), self.capital)
     }
+}
+
+/// Apply the same investment test to one line or to the joint
+/// return on all the legs that have to open together.
+pub(crate) fn worth(profit: f64, capital: f64) -> f64 {
+    profit / (capital.max(0.0) + 500_000.0)
 }
 
 /// A cargo line: `units` a year to carry `distance` metres one way, empty

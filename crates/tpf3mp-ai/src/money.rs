@@ -9,7 +9,7 @@
 //! month on lines that earned under one (investigation/AI_PLAYERS_2026-10-29.md,
 //! "Money").
 
-use tpf3mp_bridge::ai::AiCompany;
+use tpf3mp_bridge::ai::{AiCompany, MAX_AI_LOANS};
 use tpf3mp_proto::action::LoanTerms;
 
 use crate::econ;
@@ -94,7 +94,96 @@ pub struct Books {
     pub owing: i64,
 }
 
+/// Net receipts attributable to a new project by each loan's due
+/// date. One slot per loan, even where two fall due in the same month.
+pub(crate) type Proceeds = [f64; MAX_AI_LOANS];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Due {
+    years: f64,
+    balance: f64,
+}
+
+/// All payment changes, not just the lowest balance in today's
+/// accounts. The new route itself can move the low point earlier.
+#[derive(Debug)]
+pub(crate) struct Schedule {
+    due: Vec<Due>,
+}
+
+impl Schedule {
+    /// Costs begin now. Tickets and cargo can only pay on arrival.
+    pub(crate) fn contribution(
+        &self,
+        capital: f64,
+        running: f64,
+        income: f64,
+        lag: f64,
+    ) -> Proceeds {
+        let mut result = Proceeds::default();
+        for (sum, date) in result.iter_mut().zip(&self.due) {
+            *sum =
+                income * (date.years - lag / econ::YEAR).max(0.0) - running * date.years - capital;
+        }
+        result
+    }
+
+    /// A growing operator can improve a projected shortfall, but
+    /// cannot spend it as available cash.
+    pub(crate) fn permits(&self, receipts: Proceeds) -> bool {
+        self.due
+            .iter()
+            .zip(receipts)
+            .all(|(d, net)| d.balance.max(0.0) + net >= 0.0)
+    }
+
+    /// A new business has no other lines to cover the fee.
+    pub(crate) fn clears(&self, receipts: Proceeds) -> bool {
+        self.due
+            .iter()
+            .zip(receipts)
+            .all(|(d, net)| d.balance + net >= 0.0)
+    }
+}
+
 impl Books {
+    /// A missing payment record is a zero balance due now.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn maturity(self, c: &AiCompany, available: i64) -> Option<Schedule> {
+        if usize::from(c.loans) != c.owed.len()
+            || !c.owed.is_empty()
+                && (c.month == 0
+                    || c.owed
+                        .iter()
+                        .any(|l| l.months_left == 0 || l.payment <= 0 || l.remaining <= 0))
+        {
+            return Some(Schedule {
+                due: vec![Due::default()],
+            });
+        }
+        if c.owed.is_empty() || self.covered() {
+            return None;
+        }
+        let due = c
+            .owed
+            .iter()
+            .map(|loan| {
+                let months = loan.months_left;
+                let income = i128::from(self.earning) * i128::from(months);
+                let paid = c
+                    .owed
+                    .iter()
+                    .map(|l| i128::from(l.payment) * i128::from(l.months_left.min(months)))
+                    .sum::<i128>();
+                Due {
+                    years: f64::from(months) * f64::from(c.month) / (1_000.0 * econ::YEAR),
+                    balance: (i128::from(available) + income - paid) as f64,
+                }
+            })
+            .collect();
+        Some(Schedule { due })
+    }
+
     pub fn of(company: &AiCompany) -> Self {
         Self {
             earning: company
@@ -323,6 +412,23 @@ fn start_loan(company: &AiCompany) -> Option<LoanTerms> {
         .or_else(|| cheapest(&mut long.iter()))
 }
 
+/// Without evidence of spare markets Easy does not enter the
+/// upper tier of loans, even where the monthly payment is lower.
+pub(crate) const LARGE_START: i64 = 40_000_000;
+
+/// The term fee per year and the actual debit must both fall. A
+/// smaller instalment alone can hide a much larger interest bill.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn lighter(candidate: &LoanTerms, usual: &LoanTerms, month: u32) -> bool {
+    let annual = |o: &LoanTerms| o.amount as f64 * o.percentage as f64 / o.duration as f64;
+    candidate.amount > LARGE_START
+        && candidate.duration > usual.duration
+        && payment(candidate, month)
+            .zip(payment(usual, month))
+            .is_some_and(|(new, old)| new > 0 && new < old)
+        && annual(candidate) < annual(usual)
+}
+
 /// Rival startups can initially chase the same travellers. Compare the
 /// surplus needed to pay for two lines and the full fee after allowing
 /// one year for construction and the first receipts. Unspent principal
@@ -355,7 +461,7 @@ pub(crate) fn contested_start(
         .iter()
         .filter(|o| {
             (START_NEED / 2..=60_000_000).contains(&o.amount)
-                && (o.amount <= 40_000_000 || (priced_network && hurdle(o, opening * 0.5) < small))
+                && (o.amount <= LARGE_START || (priced_network && hurdle(o, opening * 0.5) < small))
                 && (START_MONTHS..=24 * 12).contains(&(o.duration / month))
                 && (0..=120_000).contains(&o.percentage)
                 && payment(o, company.month)
@@ -509,6 +615,46 @@ mod tests {
             .unwrap(),
             month: 121_750,
         }
+    }
+
+    #[test]
+    fn only_earnings_before_the_tightest_payment_can_fund_expansion() {
+        let mut c = company(
+            4_000_000,
+            &[1_200_000],
+            &[(1_800_000, 160_000), (4_560_000, 40_000)],
+        );
+        let mut loans = c.owed.to_vec();
+        loans[0].months_left = 12;
+        loans[1].months_left = 120;
+        c.owed = BoundedVec::new(loans).unwrap();
+        let maturity = Books::of(&c).maturity(&c, 1_300_000).unwrap();
+        // 1.3 million after reservations. At month twelve the loan
+        // terms change and the company starts to rebuild its balance.
+        assert!(maturity.permits(maturity.contribution(
+            200_000.0,
+            100_000.0,
+            400_000.0,
+            econ::YEAR * 0.5
+        )));
+        assert!(!maturity.permits(maturity.contribution(
+            200_001.0,
+            100_000.0,
+            400_000.0,
+            econ::YEAR * 0.5
+        )));
+        assert!(!maturity.permits(maturity.contribution(
+            1.0,
+            100_000.0,
+            9_000_000.0,
+            econ::YEAR * 2.0
+        )));
+        let gap = Books::of(&c).maturity(&c, 0).unwrap();
+        assert!(gap.permits(gap.contribution(100_000.0, 100_000.0, 400_000.0, econ::YEAR * 0.5)));
+        assert!(!gap.permits(gap.contribution(100_001.0, 100_000.0, 400_000.0, econ::YEAR * 0.5)));
+        c.month = 0;
+        let unknown = Books::of(&c).maturity(&c, c.money).unwrap();
+        assert!(!unknown.permits(unknown.contribution(1.0, 0.0, 5_000_000.0, 0.0)));
     }
 
     #[test]
@@ -894,5 +1040,32 @@ mod tests {
         // Never while its lines do not cover its loans.
         let losing = company(30_000_000, &[-1_000_000], &[(10_000_000, 400_000)]);
         assert_eq!(loan_to_repay(&losing, &Books::of(&losing)), None);
+    }
+
+    #[test]
+    fn new_income_can_move_the_lowest_balance_to_an_earlier_instalment() {
+        let mut c = company(
+            6_200_000,
+            &[600_000],
+            &[(4_500_000, 200_000), (11_000_000, 100_000)],
+        );
+        let mut loans = c.owed.to_vec();
+        loans[0].months_left = 24;
+        loans[1].months_left = 120;
+        for reverse in [false, true] {
+            if reverse {
+                loans.reverse();
+            }
+            c.owed = BoundedVec::new(loans.clone()).unwrap();
+            let bank = Books::of(&c).maturity(&c, c.money).unwrap();
+            // The company still needs to grow to meet its last loan.
+            // A delayed route improves year ten but at year two there
+            // is only 200,000 left, plus one year of sales less two
+            // years of costs. Nobody at the bank waits for year ten.
+            let project = |cost| bank.contribution(cost, 60_000.0, 360_000.0, econ::YEAR);
+            assert!(bank.permits(project(440_000.0)));
+            assert!(!bank.permits(project(440_001.0)));
+            assert!(!bank.clears(project(440_000.0)));
+        }
     }
 }

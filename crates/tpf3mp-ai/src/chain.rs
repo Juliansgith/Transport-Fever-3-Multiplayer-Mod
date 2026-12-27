@@ -6,7 +6,7 @@
 //! chain's first leg is the one into the town, then its feeders.
 
 use tpf3mp_bridge::ai::{AiIndustry, AiTown};
-use tpf3mp_proto::action::{Pos, ResName, StationId};
+use tpf3mp_proto::action::{Pos, ResName, StationId, TownId};
 
 use crate::place::P;
 
@@ -58,24 +58,32 @@ impl Leg {
     /// for more than its unmet order. Do not price an empty train as
     /// though every wagon had a customer.
     pub(crate) fn rail_ceiling(&self) -> f64 {
-        let Some(output) = self.from.outputs.iter().find(|o| o.cargo == self.cargo) else {
-            return 0.0;
-        };
-        let supply = output.most.max(output.per_year);
-        let units = match &self.to {
-            Taker::Town { town, .. } => town
-                .needs
-                .iter()
-                .find(|n| n.cargo == self.cargo)
-                .map_or(0, |n| supply.min(n.limit.saturating_sub(n.supply))),
-            Taker::Industry(i) => supply.min(input_room(i, &self.cargo)),
-        };
-        f64::from(units) * self.distance() * crate::econ::CARGO_FARE
+        f64::from(ceiling(&self.from, &self.to, &self.cargo))
+            * self.distance()
+            * crate::econ::CARGO_FARE
     }
 
     pub fn distance(&self) -> f64 {
         P::of(self.from.pos).flat_distance(P::of(self.to.pos()))
     }
+}
+
+/// The most either end of this leg could currently use. A ceiling
+/// for sizing the fleet, not a promise of production or of revenue.
+pub(crate) fn ceiling(from: &AiIndustry, to: &Taker, cargo: &ResName) -> u32 {
+    let Some(output) = from.outputs.iter().find(|o| o.cargo == *cargo) else {
+        return 0;
+    };
+    let supply = output.most.max(output.per_year);
+    let room = match to {
+        Taker::Town { town, .. } => town
+            .needs
+            .iter()
+            .find(|n| n.cargo == *cargo)
+            .map_or(0, |n| n.limit.saturating_sub(n.supply)),
+        Taker::Industry(i) => input_room(i, cargo),
+    };
+    supply.min(room)
 }
 
 /// Use the actual cargo split when available. Only an older or
@@ -134,7 +142,7 @@ pub const MOST_LEGS: usize = 8;
 /// other place that could buy that cargo.
 #[derive(Clone, Copy)]
 pub(crate) enum Recipient {
-    Town(tpf3mp_proto::action::TownId),
+    Town(TownId),
     Works(Pos),
 }
 
@@ -222,9 +230,13 @@ pub fn chains(
     limits: &Limits,
     skip: impl Fn(&AiIndustry, &ResName) -> bool,
 ) -> Vec<(f64, Vec<Leg>)> {
-    for_routes(industries, towns, limits, |from, cargo, _| {
-        skip(from, cargo)
-    })
+    for_routes(
+        industries,
+        towns,
+        limits,
+        |from, cargo, _| skip(from, cargo),
+        |_, _, _, _| false,
+    )
 }
 
 pub(crate) fn for_routes(
@@ -232,6 +244,7 @@ pub(crate) fn for_routes(
     towns: &[AiTown],
     limits: &Limits,
     skip: impl Fn(&AiIndustry, &ResName, Recipient) -> bool,
+    deferred: impl Fn(&AiIndustry, &ResName, TownId, Pos) -> bool,
 ) -> Vec<(f64, Vec<Leg>)> {
     let mut out = Vec::new();
     // Different towns can ask for the same product. The search for
@@ -268,7 +281,11 @@ pub(crate) fn for_routes(
             choices.sort_by(|a, b| a.0.total_cmp(&b.0));
             for &(distance, index) in &choices {
                 let maker = &industries[index];
-                let Some(tail) = inputs.entry(index).or_insert_with(|| {
+                // The normal case reuses the same search for every
+                // customer. Recheck a specific customer only when the
+                // nearest supplier's complete quotation lost money.
+                let passed = |source| deferred(maker, &need.cargo, town.id, source);
+                let suppliers = |retry: bool| {
                     let mut legs = Vec::new();
                     let mut used = vec![maker.pos];
                     feed(
@@ -276,13 +293,29 @@ pub(crate) fn for_routes(
                         maker,
                         limits.depth.saturating_sub(1),
                         limits,
-                        &skip,
+                        &|from, cargo, to| {
+                            skip(from, cargo, to)
+                                || (retry
+                                    && matches!(to,Recipient::Works(at) if at==maker.pos)
+                                    && passed(from.pos))
+                        },
                         &mut used,
                         &mut legs,
                     )
                     .then_some(legs)
-                }) else {
+                };
+                let Some(first) = inputs.entry(index).or_insert_with(|| suppliers(false)) else {
                     continue;
+                };
+                let alternative;
+                let tail = if first.len() == 1 && passed(first[0].from.pos) {
+                    let Some(other) = suppliers(true) else {
+                        continue;
+                    };
+                    alternative = other;
+                    &alternative
+                } else {
+                    first
                 };
                 let km = (distance + tail.iter().map(Leg::distance).sum::<f64>()) / 1000.0;
                 let mut legs = Vec::with_capacity(tail.len() + 1);

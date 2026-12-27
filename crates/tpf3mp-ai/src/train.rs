@@ -989,7 +989,7 @@ impl Brain {
                 } else {
                     key
                 };
-                self.given_up.push((key, now + GIVE_UP_FOR));
+                self.given_up.push((key, super::Due::At(now + GIVE_UP_FOR)));
                 // The land decides a route or a station's place, and the
                 // land stays: such a line is given up for good, in the memo
                 // its next driver keeps. Money comes back; a line too dear

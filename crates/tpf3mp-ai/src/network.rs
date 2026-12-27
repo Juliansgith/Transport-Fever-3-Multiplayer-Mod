@@ -46,6 +46,77 @@ pub(super) struct Stop {
 }
 
 impl Project {
+    /// Keep the best four usable kerbs as the reply arrives. Order ties
+    /// as the survey did. A depot gets its own fresh survey, so there
+    /// is no need to accumulate or deduplicate all the district edges.
+    pub(super) fn stop_sites(
+        &self,
+        streets: Vec<AiStreet>,
+        centre: P,
+        reach: Option<f64>,
+        level: AiDifficulty,
+    ) -> Vec<AiStreet> {
+        let terminal = self.serves.cargo().is_some();
+        let rank = |at: P, walk: f64| {
+            let near = |p| at.flat_distance(P::of(p)) <= STOP_REUSE;
+            if walk <= STOP_REUSE
+                && let Serves::Towns(pair) = &self.serves
+            {
+                // Both services must reach the same homes. Among
+                // walkable sites favour a stop serving both arms over
+                // one that shortens them. Keep the centre within 150 m
+                // unless a branch needs the other to carry more cost.
+                if self.site_at.is_empty()
+                    && let Some(hub) = self.shared_garage
+                    && (hub.narrow || walk <= 150.0)
+                {
+                    let span =
+                        at.flat_distance(P::of(pair.1.pos)) + at.flat_distance(P::of(hub.other));
+                    return (0_u8, span, -walk);
+                }
+                // Outside the hub, prefer another active district
+                // within the same walk, then the greater direct reach.
+                if level != AiDifficulty::Easy
+                    && self.site_at.len() == 1
+                    && self.centres.len() == 1
+                    && let [_, shops, work] = &pair.1.centres[..]
+                    && let Some([shopping, jobs]) = pair.1.local_travel
+                {
+                    let covered =
+                        u8::from(shopping > 0 && near(*shops)) + u8::from(jobs > 0 && near(*work));
+                    if covered > 0 {
+                        return (covered, at.flat_distance(P::of(pair.0.pos)), -walk);
+                    }
+                }
+            }
+            (0, 0.0, -walk)
+        };
+        let mut best = Vec::with_capacity(4);
+        for edge in streets {
+            let usable = if terminal {
+                place::entrance_street(&edge)
+            } else {
+                place::usable(&edge)
+            };
+            if !usable {
+                continue;
+            }
+            let at = place::middle(&edge);
+            let walk = at.flat_distance(centre);
+            if reach.is_some_and(|r| walk > r) {
+                continue;
+            }
+            let key = rank(at, walk);
+            let i = best.partition_point(|(k, _)| *k >= key);
+            if i >= 4 {
+                continue;
+            }
+            best.truncate(3);
+            best.insert(i, (key, edge));
+        }
+        best.into_iter().map(|(_, edge)| edge).collect()
+    }
+
     /// All street answers arrive before the first build. Check both
     /// halves of an intercity line, and the walking end of a feeder.
     /// A usable existing stop counts even on a fully occupied street.
@@ -326,9 +397,52 @@ struct Service {
     round: f64,
 }
 
+/// A single busy departure is not a pattern. Keep a baseline only
+/// while the same vehicles serve the same stops without draining it.
+#[derive(Clone, Debug)]
+pub(super) struct BusQueue {
+    stops: Vec<StationId>,
+    fleet: Vec<VehicleId>,
+    age: u16,
+    waiting: u32,
+    ready: bool,
+}
+
+fn bus_distance(c: &AiCompany, line: &AiLine) -> Option<f64> {
+    let at = |s: &StationId| {
+        c.stations
+            .iter()
+            .find(|st| st.id == *s)
+            .map(|st| P::of(st.pos))
+    };
+    Some(
+        line.stops
+            .first()
+            .and_then(at)?
+            .flat_distance(line.stops.last().and_then(at)?),
+    )
+}
+
+/// Sizes and schedule limits of vehicles already working the line.
+#[derive(Default)]
+struct Fleet {
+    seats: u32,
+    largest: u32,
+    smallest: Option<u32>,
+    pace: Option<u32>,
+    known: usize,
+}
+
+impl Fleet {
+    fn spare(&self, line: &AiLine) -> f64 {
+        f64::from(self.seats) * f64::from(100_u8.saturating_sub(line.load)) / 100.0
+    }
+}
+
 /// All queues in a survey compete for the same cash. Work out the
 /// company's bills once, without counting tickets before arrival.
 pub(super) struct Relief {
+    maturity: Option<money::Schedule>,
     spendable: i64,
     free: i64,
     shortfall: i64,
@@ -338,9 +452,11 @@ pub(super) struct Relief {
 impl Relief {
     pub(super) fn new(brain: &Brain, company: &AiCompany) -> Self {
         let books = money::Books::of(company);
+        let free = company.money.saturating_sub(brain.committed());
         Self {
+            maturity: books.maturity(company, free),
             spendable: brain.spendable(),
-            free: company.money.saturating_sub(brain.committed()),
+            free,
             shortfall: books.annual_shortfall(company),
             bills: money::Books::bills_before_fares(company),
         }
@@ -373,8 +489,9 @@ pub(super) struct Budget<'a> {
     books: money::Books,
     spendable: f64,
     uncommitted: f64,
-    build_seconds: f64,
+    pub(super) build_seconds: f64,
     max_gap: f64,
+    maturity: Option<money::Schedule>,
 }
 
 impl<'a> Budget<'a> {
@@ -382,16 +499,37 @@ impl<'a> Budget<'a> {
     pub(super) fn new(brain: &'a Brain) -> Option<Self> {
         let company = brain.company.as_ref()?;
         let speed = f64::from(brain.speed.max(100)) / 100.0;
+        let books = money::Books::of(company);
+        let free = company.money.saturating_sub(brain.committed());
         Some(Self {
             company,
-            books: money::Books::of(company),
+            books,
             spendable: brain.spendable() as f64,
-            uncommitted: company.money.saturating_sub(brain.committed()) as f64,
+            uncommitted: free as f64,
             build_seconds: 6.0
                 * (brain.profile.action_gap.as_secs_f64() + SETTLE.as_secs_f64())
                 * speed,
             max_gap: 300.0 * speed,
+            // The first service establishes a business. After that
+            // price each expansion against the remaining bank schedule.
+            maturity: company
+                .infrastructure
+                .filter(|_| !company.lines.is_empty())
+                .and_then(|_| books.maturity(company, free)),
         })
+    }
+
+    fn established(&self) -> bool {
+        let c = self.company;
+        c.loans == 0
+            && c.owed.is_empty()
+            && self.books.earning > 0
+            && c.lines.iter().any(|l| {
+                !l.vehicles.is_empty()
+                    && l.problems == 0
+                    && l.profit > 0
+                    && l.recent.is_some_and(|p| p > 0)
+            })
     }
 
     pub(super) fn funds(&self, estimate: econ::Estimate, round: f64) -> bool {
@@ -419,27 +557,75 @@ impl<'a> Budget<'a> {
     }
 
     /// Before sharing opening costs, finance both buses, the works
-    /// and one year of bills without a single ticket. Also require
-    /// enough net revenue to clear every remaining debit by maturity.
+    /// and one year of bills without a single ticket. For a new garage
+    /// require the routes to cover the borrowing cost too. A substitute
+    /// for the first town bus can use at most that bus's own budget.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    fn shared_depot_limit(&self, first: Service, second: Service) -> Option<i64> {
-        let [loan] = &self.company.owed[..] else {
-            return None;
+    fn shared_depot_limit(
+        &self,
+        first: Service,
+        second: Service,
+        local: Option<econ::Runs>,
+    ) -> Option<i64> {
+        let (months, payment) = match &self.company.owed[..] {
+            [loan] if loan.payment > 0 && loan.months_left > 12 => {
+                (f64::from(loan.months_left), loan.payment as f64)
+            }
+            [] if self.company.loans == 0 => (12.0, 0.0),
+            _ => return None,
         };
-        let months = f64::from(loan.months_left);
-        let payment = loan.payment as f64;
-        if payment <= 0.0 || months <= 12.0 {
+        let (a, b) = (first.estimate, second.estimate);
+        // Each service already pays for its own bus and outside
+        // stop. Pool only what is left over those commitments. One
+        // common garage and one central stop need not be split 50:50.
+        let spoke = Works::road(self.company, 1, false);
+        let hub = Works::road(self.company, 1, true);
+        let required =
+            |e: econ::Estimate| LINE_PROFIT_LEAST.max((e.capital - spoke.capital) / PAYBACK_MOST);
+        let profit = a.profit() + b.profit() - hub.annual;
+        if profit < required(a) + required(b) {
             return None;
         }
-        let (a, b) = (first.estimate, second.estimate);
-        let capital = a.capital + b.capital;
-        let reserve = self.uncommitted - capital - a.running - b.running - 12.0 * payment;
-        let profit = a.profit() + b.profit();
-        let maturity = reserve + (months - 12.0) * (profit / 12.0 - payment);
-        // Keep the 50% cash margin, the payback on both lines and
-        // the ability to service the loan even after clearing buildings.
+        // Open the stronger branch first. It must pay all the common
+        // bills even if the second road is lost before construction.
+        let lead = if b.profit() > a.profit() {
+            second
+        } else {
+            first
+        };
+        let mut alone = lead.estimate;
+        alone.capital += hub.capital;
+        alone.running += hub.annual;
+        let margin = local.map_or(LINE_PROFIT_LEAST, |bus| {
+            bus.running.max(bus.price / (3.0 * PAYBACK_MOST))
+        });
+        if alone.profit() < margin || !self.funds(alone, lead.round) {
+            return None;
+        }
+        let capital = a.capital + b.capital + hub.capital;
+        let reserve = self.uncommitted
+            - capital
+            - a.running
+            - b.running
+            - hub.annual
+            - 12.0 * payment.max(self.books.month_of_bills(self.company) as f64);
+        let room = if let Some(bus) = local {
+            // Easy was going to buy one bus, two stops and a garage
+            // anyway. Only substitute at the same or a lower price.
+            // There must still be a year to open and a normal payback
+            // period left. Do not spend extra on a dear garage or
+            // count any future fare as money in the bank.
+            if months < 12.0 * (1.0 + PAYBACK_MOST)
+                || a.capital.max(b.capital) > bus.price + spoke.capital
+            {
+                return None;
+            }
+            0.0
+        } else {
+            reserve + (months - 12.0) * (profit / 12.0 - payment)
+        };
         let extra = reserve
-            .min(maturity)
+            .min(room)
             .min(self.spendable / CAPITAL_MARGIN - capital)
             .min(3.0 * PAYBACK_MOST * profit - capital);
         (extra >= 0.0).then(|| (Works::road(self.company, 0, true).capital + extra).floor() as i64)
@@ -539,6 +725,17 @@ impl Market {
             } else {
                 view.funded(bus, legs, service, budget)
             };
+            let funded = funded.filter(|s| {
+                let e = s.estimate;
+                let wait = budget.build_seconds
+                    + self.dispatch_seconds(bus)
+                    + s.round * 0.5
+                    + f64::from(budget.company.month) / 1_000.0;
+                budget
+                    .maturity
+                    .as_ref()
+                    .is_none_or(|m| m.permits(m.contribution(e.capital, e.running, e.income, wait)))
+            });
             let Some(mut checked) = funded else {
                 decline = Decline::Cash;
                 continue;
@@ -629,6 +826,60 @@ impl Market {
     }
 }
 
+/// A road depot may meet a street without reaching this route.
+/// Return the index in this survey and whether to start at the far
+/// end. Only a passenger route can be reversed.
+pub(super) fn garage(
+    c: &AiCompany,
+    at: Pos,
+    other: Option<Pos>,
+    reach: f64,
+    skip: Option<usize>,
+) -> Option<(usize, bool)> {
+    c.depots
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| Some(*i) != skip && d.connected && d.file.as_str() == place::ROAD_DEPOT)
+        .map(|(i, d)| {
+            let origin = P::of(d.at);
+            let near = origin.flat_distance(P::of(at));
+            let far = other.map_or(f64::INFINITY, |b| origin.flat_distance(P::of(b)));
+            (i, near.min(far), far < near)
+        })
+        .filter(|(_, metres, _)| *metres <= reach)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _, flip)| (i, flip))
+}
+
+// The game searches for street nodes within 200 m of each place.
+// Where the circles overlap even a zero-edge result is possible.
+// Ask whether the entrance can reach the next stop in that case.
+// The ordinary service still has to work in both directions.
+const OVERLAP: f64 = 400.0;
+pub(super) fn approach(depot: &AiDepot, [a, b]: [Pos; 2]) -> (Pos, Pos) {
+    let from = depot.entrance.unwrap_or(depot.at);
+    let to = if P::of(from).flat_distance(P::of(a)) <= OVERLAP {
+        b
+    } else {
+        a
+    };
+    (from, to)
+}
+
+pub(super) fn approach_metres(depot: &AiDepot, at: Pos, route: &AiRoute) -> Option<f64> {
+    if !route.connected || route.edges == 0 || route.length == 0 {
+        return None;
+    }
+    let from = P::of(depot.entrance.unwrap_or(depot.at));
+    let distance = from.flat_distance(P::of(at));
+    if distance <= OVERLAP {
+        // The measured distance includes the whole service in this case.
+        return Some(distance.max(1.0));
+    }
+    let metres = distance.max(f64::from(route.length));
+    (metres <= 4_500.0).then_some(metres)
+}
+
 #[derive(Clone, Debug)]
 enum Link {
     Towns(Box<(AiTown, AiTown)>),
@@ -659,6 +910,8 @@ struct Candidate {
     // If the road to an interchange fails, price a local depot again
     // with the same stops. None forbids the extra building on credit.
     dispatch: Option<AiDepot>,
+    // Try one other garage at either end before quoting new works.
+    alternate: Option<(AiDepot, bool)>,
     local: Option<Works>,
 }
 
@@ -676,10 +929,8 @@ impl Search {
         if let Some(depot) = &next.dispatch
             && next.market.dispatch_metres == 0.0
         {
-            return Some(AiQuestion::BusRoute {
-                from: depot.entrance.unwrap_or(depot.at),
-                to: a,
-            });
+            let (from, to) = approach(depot, [a, b]);
+            return Some(AiQuestion::BusRoute { from, to });
         }
         let (from, to) = if returning { (b, a) } else { (a, b) };
         Some(AiQuestion::BusRoute { from, to })
@@ -732,19 +983,164 @@ impl Brain {
         pairs
     }
 
-    /// One off-line trip to an interchange can be cheaper than a
-    /// second depot. Only shortlist one nearby depot. Its entrance
-    /// and the bus route still need checking before buying any stop.
-    fn dispatch_from(c: &AiCompany, at: Pos) -> Option<usize> {
-        let distance = |d: &AiDepot| P::of(d.at).flat_distance(P::of(at));
-        c.depots
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| {
-                d.connected && d.file.as_str() == place::ROAD_DEPOT && distance(d) <= 3_500.0
-            })
-            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
-            .map(|(i, _)| i)
+    /// Keep a record only for our own vehicles, and never an old price.
+    pub(super) fn close_catalogue(&mut self, c: &AiCompany) {
+        let ours: BTreeSet<_> = c.vehicles.iter().map(|v| v.model.as_str()).collect();
+        self.old_buses
+            .retain(|name, _| ours.contains(name.as_str()));
+        for m in self.bus_models.drain(..) {
+            if usable_road(&m) && ours.contains(m.model.as_str()) {
+                self.old_buses
+                    .insert(m.model.as_str().to_owned(), (m.capacity, m.speed));
+            }
+        }
+    }
+
+    fn bus_fleet(&self, c: &Report, line: &AiLine, models: &[AiModel]) -> Option<Fleet> {
+        let mut fleet = Fleet::default();
+        for v in c.on(line) {
+            if v.idle || !line.vehicles.contains(&v.id) {
+                continue;
+            }
+            let Some((seats, speed)) = models
+                .iter()
+                .find(|m| m.model == v.model && usable_road(m))
+                .map(|m| (m.capacity, m.speed))
+                .or_else(|| self.old_buses.get(v.model.as_str()).copied())
+            else {
+                continue;
+            };
+            fleet.smallest = Some(seats.min(fleet.smallest.unwrap_or(seats)));
+            fleet.pace = Some(speed.min(fleet.pace.unwrap_or(speed)));
+            fleet.seats = fleet.seats.checked_add(seats)?;
+            fleet.largest = fleet.largest.max(seats);
+            fleet.known += 1;
+        }
+        Some(fleet)
+    }
+
+    /// A directional peak can fill the outward bus even when the
+    /// return pulls the line's average below the usual threshold.
+    /// Keep a full round of evidence before trying another departure.
+    pub(super) fn observe_bus_queues(&mut self, c: &super::Report) {
+        if c.loans != 0 || !c.owed.is_empty() || c.infrastructure.is_none() {
+            self.bus_queues.clear();
+            return;
+        }
+        let mut last = std::mem::take(&mut self.bus_queues);
+        for l in c.lines.iter() {
+            let at_limit = l.vehicles.len() == usize::from(self.profile.buses_most);
+            if l.waiting == 0
+                || (at_limit && (!self.full(l) || l.stops.len() != 2))
+                || (!at_limit && self.profile.difficulty == AiDifficulty::Easy)
+                || l.load < 50
+                || l.vehicles.len() < 2
+                || l.vehicles.len() > usize::from(self.profile.buses_most)
+                || l.problems != 0
+                || l.round == 0
+                || l.profit <= 0
+                || l.income.is_none()
+                || self.kind_of(l) != Kind::Bus
+            {
+                continue;
+            }
+            // Starting on a queue of one would remember that low
+            // figure forever on a service whose demand keeps growing.
+            if let Some(f) = self.bus_fleet(c, l, &self.bus_models)
+                && l.waiting < f.largest.saturating_mul(2)
+            {
+                continue;
+            }
+            // Model offers expire on New Year's Day. Count the
+            // queue in the meantime, price only a fresh catalogue.
+            let Some(age) = c.on(l).map(|v| v.age).min() else {
+                continue;
+            };
+            if f64::from(age) * econ::YEAR / 12.0 < f64::from(l.round) {
+                continue;
+            }
+            let mut queue = last
+                .remove(&l.id.0)
+                .filter(|q| {
+                    q.fleet[..] == l.vehicles[..]
+                        && q.stops[..] == l.stops[..]
+                        && age >= q.age
+                        && l.waiting >= q.waiting
+                })
+                .unwrap_or_else(|| BusQueue {
+                    stops: l.stops.to_vec(),
+                    fleet: l.vehicles.to_vec(),
+                    age,
+                    waiting: l.waiting,
+                    ready: false,
+                });
+            // A whole month can be rounding at the two observations.
+            let elapsed = f64::from((age - queue.age).saturating_sub(1)) * econ::YEAR / 12.0;
+            queue.ready = elapsed >= f64::from(l.round);
+            self.bus_queues.insert(l.id.0, queue);
+        }
+    }
+
+    pub(super) fn backlogged(&self, l: &AiLine) -> bool {
+        !self.bus_models.is_empty()
+            && l.recent.is_some_and(|p| p > 0)
+            && self.bus_queues.get(&l.id.0).is_some_and(|q| q.ready)
+    }
+
+    /// At the fleet limit a worn bus is a chance to offer more seats
+    /// without more traffic. Price only seats beyond the usual replacement.
+    /// No increase in frequency and at most one extra loaded leg per round.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn larger_bus<'a>(
+        &self,
+        line: &AiLine,
+        usual: &AiModel,
+        models: &'a [AiModel],
+    ) -> Option<&'a AiModel> {
+        let c = self.company.as_ref()?;
+        let q = self.bus_queues.get(&line.id.0)?;
+        if !q.ready
+            || line.vehicles.len() != usize::from(self.profile.buses_most)
+            || line.recent? <= 0
+            || line.stops.len() != 2
+            || !self.full(line)
+        {
+            return None;
+        }
+        let d = bus_distance(c, line)?;
+        if d < INTERCITY_FROM {
+            return None;
+        }
+        let fleet = self.bus_fleet(c, line, models)?;
+        if fleet.known != line.vehicles.len() || q.waiting < fleet.largest.saturating_mul(2) {
+            return None;
+        }
+        let waiting = (f64::from(q.waiting.min(line.waiting)) - fleet.spare(line)).max(0.0);
+        // Cap the fare estimate at half the observed annual receipts
+        // per seat. No optimistic revenue from a second busy direction.
+        let per_seat = (econ::YEAR / f64::from(line.round) * d * econ::PASSENGER_FARE)
+            .min(line.income? as f64 / (2.0 * f64::from(fleet.seats)));
+        let budget = Relief::new(self, c);
+        let mut best = None;
+        let mut gain = 0.0;
+        for m in models {
+            if !usable_road(m)
+                || m.capacity <= usual.capacity
+                || m.speed < fleet.pace?
+                || m.price > budget.allowance(c.month, line.round, m.running)
+                || budget.free.saturating_sub(m.price) < budget.shortfall
+            {
+                continue;
+            }
+            let seats = waiting.min(f64::from(m.capacity - usual.capacity));
+            let extra = seats * per_seat - (m.running - usual.running) as f64;
+            let value = extra * PAYBACK_MOST - (m.price - usual.price) as f64;
+            if extra > 0.0 && value > gain {
+                gain = value;
+                best = Some(m);
+            }
+        }
+        best
     }
 
     /// One more bus for an operating line. Use its measured round and
@@ -754,31 +1150,34 @@ impl Brain {
     /// before ordering, including when a new year has changed the range.
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn relief_bus<'a>(
-        c: &AiCompany,
+        &self,
+        c: &super::Report,
         line: &AiLine,
         models: &'a [AiModel],
         budget: &Relief,
     ) -> Option<(&'a AiModel, f64)> {
-        let at = |s: &StationId| {
-            c.stations
-                .iter()
-                .find(|st| st.id == *s)
-                .map(|st| P::of(st.pos))
-        };
-        let d = line
-            .stops
-            .first()
-            .and_then(at)?
-            .flat_distance(line.stops.last().and_then(at)?);
-        let mut pace = u32::MAX;
-        let mut load = u32::MAX;
-        for v in c.vehicles.iter().filter(|v| v.line == Some(line.id)) {
-            if let Some(model) = models.iter().find(|m| m.model == v.model) {
-                pace = pace.min(model.speed);
-                load = load.min(model.capacity);
-            }
-        }
+        let d = bus_distance(c, line)?;
+        let in_service = self.bus_fleet(c, line, models)?;
+        let load = in_service.smallest;
         let intercity = d >= INTERCITY_FROM;
+        // A below-threshold fleet must justify the extra bus on
+        // just one loaded leg. Allow for all the unused seats, and
+        // never price the spike above the persistent queue.
+        let peak = if line.vehicles.len() > 1 && !self.full(line) {
+            if !intercity || !self.backlogged(line) {
+                return None;
+            }
+            if in_service.known != line.vehicles.len() {
+                return None;
+            }
+            let baseline = self.bus_queues.get(&line.id.0)?.waiting.min(line.waiting);
+            if baseline < in_service.largest.saturating_mul(2) {
+                return None;
+            }
+            Some((f64::from(baseline) - in_service.spare(line)).max(0.0))
+        } else {
+            None
+        };
         let fleet = line.vehicles.len().max(1) as f64;
         let local = line.profit.max(line.recent.unwrap_or(0).saturating_mul(4)) as f64 / fleet;
         let mut best = None;
@@ -791,11 +1190,7 @@ impl Brain {
             // If two buses already run and the year's shortfall would
             // eat through the cash left over, wait for a whole busload.
             // A second bus can establish a service in both directions.
-            let seats = if load == u32::MAX {
-                model.capacity
-            } else {
-                load.max(model.capacity)
-            };
+            let seats = load.unwrap_or_default().max(model.capacity);
             if line.vehicles.len() >= 2
                 && budget.free.saturating_sub(model.price) < budget.shortfall
                 && line.waiting < seats
@@ -803,7 +1198,7 @@ impl Brain {
                 continue;
             }
             let net = if intercity {
-                if pace != u32::MAX && model.speed < pace {
+                if in_service.pace.is_some_and(|p| model.speed < p) {
                     continue;
                 }
                 // One snapshot for the whole line, at most two loads
@@ -811,14 +1206,18 @@ impl Brain {
                 // The queue is a snapshot. Allow for empty seats on
                 // the next arrival, once the line has a bus in each
                 // direction. Only count the smallest known bus once.
-                let unused = if line.vehicles.len() > 1 && load != u32::MAX {
-                    f64::from(load) * f64::from(100_u8.saturating_sub(line.load)) / 100.0
+                let unused = if line.vehicles.len() > 1 {
+                    f64::from(load.unwrap_or_default())
+                        * f64::from(100_u8.saturating_sub(line.load))
+                        / 100.0
                 } else {
                     0.0
                 };
-                let riders = (f64::from(line.waiting) - unused)
-                    .max(0.0)
-                    .min(2.0 * f64::from(model.capacity));
+                let seats = f64::from(model.capacity);
+                let riders = peak.map_or_else(
+                    || (f64::from(line.waiting) - unused).max(0.0).min(2.0 * seats),
+                    |left| left.min(seats),
+                );
                 let fares =
                     riders * econ::YEAR / f64::from(line.round.max(1)) * d * econ::PASSENGER_FARE;
                 fares - model.running as f64
@@ -828,6 +1227,13 @@ impl Brain {
                 // latest quarter at its annual rate, per working bus.
                 local
             };
+            let wait = 0.5 * f64::from(line.round) + f64::from(c.month) / 1_000.0;
+            let costs = model.running as f64;
+            if budget.maturity.as_ref().is_some_and(|m| {
+                !m.permits(m.contribution(model.price as f64, costs, net + costs, wait))
+            }) {
+                continue;
+            }
             if net * PAYBACK_MOST < model.price as f64 {
                 continue;
             }
@@ -840,10 +1246,21 @@ impl Brain {
     }
 
     pub(super) fn price_relief(&self, line: &AiLine) -> bool {
-        self.profile.difficulty != AiDifficulty::Easy
-            && line.round > 0
-            && line.income.is_some()
-            && !line.vehicles.is_empty()
+        if line.round == 0 || line.income.is_none() || line.vehicles.is_empty() {
+            return false;
+        }
+        if self.profile.difficulty != AiDifficulty::Easy {
+            return true;
+        }
+        // A proven full load on Easy already gets a cost check that
+        // covers the actual time to place the orders. Keep it even
+        // where the normal reserve for construction would stop a bus.
+        self.company.as_ref().is_some_and(|c| {
+            (c.infrastructure.is_some() || c.lines.iter().any(|l| l.vehicles.len() > 1))
+                && self
+                    .seen_bus
+                    .is_none_or(|bus| self.queue_bills(c, line, bus).is_none())
+        })
     }
 
     /// One working stop does not serve every district. If the local
@@ -939,6 +1356,7 @@ impl Brain {
                 market,
                 score,
                 dispatch: Some(depot.clone()),
+                alternate: None,
                 local: None,
             })
             .collect();
@@ -949,6 +1367,65 @@ impl Brain {
         };
         self.stage = Stage::BusRoad { outward: None };
         true
+    }
+
+    /// Two independent openings and a spare in case of a failed
+    /// road or another company's arrival. A three-way hub is just
+    /// one opportunity here. This only informs the choice of credit.
+    /// Each actual route will still need a quote in both directions.
+    pub(super) fn spare_markets(&self, towns: &[AiTown]) -> bool {
+        let (Some(c), Some(light)) = (self.company.as_ref(), self.seen_bus) else {
+            return false;
+        };
+        let works = Works::road(c, 2, true);
+        let mut options = Vec::new();
+        for (i, j) in journeys(towns.iter()) {
+            let (a, b) = (&towns[i], &towns[j]);
+            let people = self.bus_market(a, b);
+            let distance = P::of(a.pos).flat_distance(P::of(b.pos));
+            if people == 0
+                || !(INTERCITY_FROM..=self.profile.cargo_most).contains(&distance)
+                || a.centres.is_empty()
+                || b.centres.is_empty()
+            {
+                continue;
+            }
+            let market = Market {
+                people,
+                trial_share: None,
+                district: false,
+                distance,
+                works,
+                dispatch_metres: 0.0,
+                priority: 1.0,
+            };
+            // No double-decker premium on the strength of a straight
+            // line. Include all the bills for a garage in every bid.
+            if let Some(profit) = self
+                .bus_models
+                .iter()
+                .map(road_runs)
+                .filter(|m| m.price <= 2.0 * light.price)
+                .filter_map(|m| market.service(m, [0; 2], 1, true))
+                .map(|s| s.estimate.profit())
+                .max_by(f64::total_cmp)
+            {
+                options.push((profit, i, j));
+            }
+        }
+        // A greedy match may miss a third pair. In that case stay
+        // with the smaller loan. Never borrow on a shared endpoint.
+        options.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut served = Vec::with_capacity(6);
+        for (_, a, b) in options {
+            if !served.contains(&a) && !served.contains(&b) {
+                served.extend([a, b]);
+                if served.len() == 6 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Easy runs from homes to just one other district. Check each
@@ -1139,20 +1616,46 @@ impl Brain {
         let easy = self.profile.difficulty == AiDifficulty::Easy;
         // Price the number of buses that can actually open the route.
         let limit = self.opening_bus_limit();
-        let depots: Vec<_> = towns.iter().map(|t| self.road_depot_by(t.pos)).collect();
         let access = self.access(towns);
         let operating = self.operating_pairs(budget.company, towns);
-        let remote: Vec<_> = towns
+        // Once two services are running, Easy can send a bus a
+        // short way out of town to extend its network. Price the drive
+        // from the actual garage door, as on other difficulties.
+        let priced = budget
+            .company
+            .infrastructure
+            .is_some_and(|i| i.construction_scale > 0 && i.maintenance_scale > 0);
+        let exposed = self.competing
+            && !budget.company.owed.is_empty()
+            && !budget.books.covered()
+            && !budget.company.lines.is_empty()
+            && !priced;
+        let opening = easy
+            && (!priced
+                || budget
+                    .company
+                    .lines
+                    .iter()
+                    .filter(|l| !l.vehicles.is_empty() && l.problems == 0)
+                    .take(2)
+                    .count()
+                    < 2);
+        let reach = if opening || exposed {
+            DEPOT_REACH
+        } else {
+            3_500.0
+        };
+        let garages: Vec<_> = towns
             .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                // A short, checked run from the garage can also serve
-                // two new towns. No transfer or speculative fare required.
-                if easy || depots[i] {
-                    None
-                } else {
-                    Self::dispatch_from(budget.company, t.pos)
-                }
+            .map(|t| garage(budget.company, t.pos, None, reach, None).map(|(i, _)| i))
+            .collect();
+        let depots: Vec<_> = towns
+            .iter()
+            .zip(&garages)
+            .map(|(t, d)| {
+                d.is_some_and(|i| {
+                    P::of(budget.company.depots[i].at).flat_distance(P::of(t.pos)) <= DEPOT_REACH
+                })
             })
             .collect();
         // A new intercity depot needs time to open and to earn back
@@ -1233,13 +1736,16 @@ impl Brain {
         for &(i, j, people, d) in &routes {
             let (a, b) = (&towns[i], &towns[j]);
             let needs = !depots[i] && !depots[j];
+            // Easy spends on reaching a new town before closing
+            // a triangle between two places it already serves.
+            let remote = needs && !(easy && access[i].served && access[j].served);
             let flip = match (depots[i], depots[j]) {
                 (true, false) => false,
                 (false, true) => true,
-                _ if needs && remote[i].is_some() != remote[j].is_some() => remote[j].is_some(),
-                _ if needs && remote[i].is_some() && remote[j].is_some() => {
+                _ if remote && garages[i].is_some() != garages[j].is_some() => garages[j].is_some(),
+                _ if remote && garages[i].is_some() && garages[j].is_some() => {
                     let distance = |n: usize| {
-                        remote[n].map_or(f64::INFINITY, |k| {
+                        garages[n].map_or(f64::INFINITY, |k| {
                             let d = &budget.company.depots[k];
                             P::of(d.entrance.unwrap_or(d.at)).flat_distance(P::of(towns[n].pos))
                         })
@@ -1250,13 +1756,17 @@ impl Brain {
                 _ => b.buildings > a.buildings,
             };
             let (first, second, origin) = if flip { (b, a, j) } else { (a, b, i) };
-            let depot = if needs { remote[origin] } else { None };
-            let new_stops = if budget.company.infrastructure.is_some() {
+            let depot = if needs && !remote {
+                None
+            } else {
+                garages[origin]
+            };
+            let mut new_stops = if budget.company.infrastructure.is_some() {
                 access[i].works + access[j].works
             } else {
                 2
             };
-            let market = Market {
+            let mut market = Market {
                 people,
                 trial_share: None,
                 district: false,
@@ -1265,7 +1775,7 @@ impl Brain {
                 dispatch_metres: 0.0,
                 priority: access[i].priority(access[j], false),
             };
-            let service = match market.bid(self, [0; 2], limit, &budget, true) {
+            let mut service = match market.bid(self, [0; 2], limit, &budget, true) {
                 Ok(s) => s,
                 Err(reason) => {
                     short |= !easy && reason == Decline::Cash;
@@ -1275,21 +1785,63 @@ impl Brain {
                             .infrastructure
                             .is_some_and(|info| info.maintenance_scale > 0)
                         && budget.company.owed.is_empty()
-                        && rival_lines(a, b) == 0
                     {
                         // A single call at each end may turn a failed
                         // multi-district bid into a viable branch. Only
                         // the first district can supply the transfer.
                         let stops = access[i].first_works + access[j].first_works;
+                        // In a market shared with another operator,
+                        // only a cheaper service from a garage we
+                        // already own can change the verdict.
+                        let shared = rival_lines(a, b) != 0;
+                        if shared && (stops >= new_stops || depot.is_none()) {
+                            continue;
+                        }
                         let mut trial = market;
                         trial.works = Works::road(budget.company, stops, needs && depot.is_none());
                         trial.priority = access[i].priority(access[j], true);
                         let local = depot.map(|_| Works::road(budget.company, stops, true));
-                        trials.push((trial, first, second, depot, local));
+                        trials.push((trial, first, second, depot, local, shared));
                     }
                     continue;
                 }
             };
+            // On a thin branch a pair of extra calls costs as much as
+            // another bus. Keep the transfer at the first stop. Where
+            // the local destinations cannot support the extra upkeep,
+            // run straight to the next town and leave the other kerbs free.
+            let simpler = access[i].first_works + access[j].first_works;
+            let nearby = |t: &AiTown| {
+                let [shops, work] = t.local_travel?;
+                let furthest = t
+                    .centres
+                    .iter()
+                    .skip(1)
+                    .map(|&p| P::of(t.pos).flat_distance(P::of(p)))
+                    .fold(0.0_f64, f64::max);
+                Some(furthest * f64::from(shops.saturating_add(work)) * econ::LINK_FARE)
+            };
+            if !easy
+                && !needs
+                && service.estimate.vehicles == 1
+                && new_stops > simpler
+                && simpler == 1
+                && (access[i].first_hub.is_some() || access[j].first_hub.is_some())
+                && access[i].hub == access[i].first_hub
+                && access[j].hub == access[j].first_hub
+                && let (Some(x), Some(y)) = (nearby(a), nearby(b))
+                && x + y < Works::road(budget.company, new_stops - simpler, false).annual
+            {
+                let mut direct = market;
+                direct.works = Works::road(budget.company, simpler, false);
+                direct.trial_share = Some(BUS_SHARE);
+                direct.priority = access[i].priority(access[j], true);
+                if let Ok(shorter) = direct.bid(self, [0; 2], 1, &budget, true) {
+                    service = shorter;
+                    market = direct;
+                    new_stops = simpler;
+                }
+            }
             // Keep the shortfall above visible even for a route needing
             // another depot. Otherwise the fallback town loop spends the
             // very money the intercity forecast set aside for the bank.
@@ -1305,20 +1857,34 @@ impl Brain {
                 continue;
             }
             let score = service.estimate.worth() * market.priority;
-            let local = (!reuse_only && !share && depot.is_some())
-                .then(|| Works::road(budget.company, new_stops, true));
+            // Do not turn a failed drive from an existing garage into
+            // a new construction order on Easy's opening loan.
+            let local = (!(easy && needs && !budget.books.covered())
+                && !reuse_only
+                && !share
+                && depot.is_some())
+            .then(|| Works::road(budget.company, new_stops, true));
             lines.push((score, market, first, second, depot, local));
         }
         // The alternative here used to be a speculative single-town
         // loop with a brand new depot. Test a direct service first, only
         // with evidence that our established routes earn enough.
-        if lines.is_empty()
-            && !short
-            && !trials.is_empty()
-            && let Some(share) = self.earned_share(budget.company, towns)
-        {
-            for (mut market, first, second, depot, local) in trials {
-                market.trial_share = Some(share);
+        if lines.is_empty() && !short && !trials.is_empty() {
+            let learned = self.earned_share(budget.company, towns);
+            let established = budget.established();
+            for (mut market, first, second, depot, local, shared) in trials {
+                // Fares won on other routes are no evidence that
+                // passengers will switch operators. Keep the discount
+                // on public, unmet demand and never fund a new depot.
+                let learned = learned.filter(|_| !shared);
+                // A freight operator can open its first passenger
+                // corridor at the ordinary forecast, but only from
+                // a checked garage and with a second fare cycle in hand.
+                if learned.is_none() && !(established && depot.is_some()) {
+                    continue;
+                }
+                let local = if learned.is_some() { local } else { None };
+                market.trial_share = Some(learned.unwrap_or(BUS_SHARE));
                 if let Ok(s) = market.bid(self, [0; 2], 1, &budget, true) {
                     lines.push((
                         s.estimate.worth() * market.priority,
@@ -1375,6 +1941,16 @@ impl Brain {
             .take(self.road_choices())
             .map(|(score, market, a, b, depot, local)| Candidate {
                 dispatch: depot.and_then(|i| self.company.as_ref()?.depots.get(i).cloned()),
+                alternate: depot.and_then(|i| {
+                    let c = self.company.as_ref()?;
+                    // The nearest garage may be on the wrong side of
+                    // a river. Check one alternative at either end,
+                    // subject to the same reach and road proof. Easy
+                    // keeps its fallback search within the town.
+                    let radius = if easy { DEPOT_REACH } else { reach };
+                    let (other, flip) = garage(c, a.pos, Some(b.pos), radius, Some(i))?;
+                    Some((c.depots[other].clone(), flip))
+                }),
                 local,
                 link: Link::Towns(Box::new((a.clone(), b.clone()))),
                 market,
@@ -1385,16 +1961,9 @@ impl Brain {
         true
     }
 
-    /// One depot and three stops for two lines. Each has to recover
-    /// its own bus and half the common works. The stronger one opens
-    /// first and must cover *all* the bills if the other never opens.
-    fn share(&self, market: Market, legs: [u32; 2], budget: &Budget<'_>) -> Option<Service> {
-        let s = market.bid(self, legs, 1, budget, false).ok()?;
-        let whole = Works::road(budget.company, 2, true);
-        let mut alone = s.estimate;
-        alone.capital += whole.capital - market.works.capital;
-        alone.running += whole.annual - market.works.annual;
-        (alone.profit() >= LINE_PROFIT_LEAST && budget.funds(alone, s.round)).then_some(s)
+    fn local_alternative(&self) -> Option<econ::Runs> {
+        self.seen_bus
+            .filter(|_| self.profile.difficulty == AiDifficulty::Easy)
     }
 
     /// Look for one pair only if even the best single route could
@@ -1405,13 +1974,16 @@ impl Brain {
             return false;
         };
         let c = budget.company;
-        if self.profile.difficulty == AiDifficulty::Easy
-            || !c.lines.is_empty()
-            || !c.stations.is_empty()
-            || !c.depots.is_empty()
-            || !c.vehicles.is_empty()
-            || c.loans != 1
-            || c.owed.len() != 1
+        let starting = c.lines.is_empty()
+            && c.stations.is_empty()
+            && c.depots.is_empty()
+            && c.vehicles.is_empty()
+            && c.loans == 1
+            && c.owed.len() == 1;
+        // A debt-free company can finance a new hub from its own
+        // earnings. Do not spend money needed by the old network.
+        let expanding = budget.established();
+        if !(starting || expanding)
             || !c
                 .infrastructure
                 .is_some_and(|i| i.construction_scale > 0 && i.maintenance_scale > 0)
@@ -1419,16 +1991,31 @@ impl Brain {
         {
             return false;
         }
-        let site = Works::road(c, 3, true);
-        let works = Works {
-            capital: site.capital * 0.5,
-            annual: site.annual * 0.5,
-        };
+        if self.profile.difficulty == AiDifficulty::Easy {
+            // The first loop kept losing money and closing while
+            // the intercity buses dispatched from its garage paid.
+            // Keep a viable local opening or an incomplete survey
+            // on the ordinary path. Later expansion is independent.
+            if !starting
+                || !self.competing
+                || self.seen_bus.is_none()
+                || !towns.iter().any(|t| t.centres.len() >= 2)
+                || towns.iter().filter(|t| t.centres.len() >= 2).any(|t| {
+                    t.centres.len() != 3
+                        || t.local_travel.is_none()
+                        || self.easy_district(c, t, false).is_some()
+                })
+            {
+                return false;
+            }
+        }
+        let sites: Vec<_> = towns.iter().map(|t| !self.road_depot_by(t.pos)).collect();
+        let works = Works::road(c, 1, false);
         let mut leading: Vec<Option<(usize, Market, Service)>> = vec![None; towns.len()];
         let mut best = None;
         let mut score = 0.0;
         for &(i, j, people, distance) in routes {
-            if rival_lines(&towns[i], &towns[j]) != 0 {
+            if !sites[i] || !sites[j] || rival_lines(&towns[i], &towns[j]) != 0 {
                 continue;
             }
             let market = Market {
@@ -1440,16 +2027,20 @@ impl Brain {
                 dispatch_metres: 0.0,
                 priority: 1.0,
             };
-            let Some(service) = self.share(market, [0; 2], &budget) else {
+            let Ok(service) = market.bid(self, [0; 2], 1, &budget, false) else {
                 continue;
             };
             for (origin, other) in [(i, j), (j, i)] {
                 let current = (other, market, service);
                 if let Some((end, previous, first)) = leading[origin] {
                     let combined = service.estimate.profit() + first.estimate.profit();
-                    if combined > score && budget.shared_depot_limit(first, service).is_some() {
+                    if combined > score
+                        && budget
+                            .shared_depot_limit(first, service, self.local_alternative())
+                            .is_some()
+                    {
                         score = combined;
-                        best = Some((origin, [(end, previous), (other, market)]));
+                        best = Some((origin, [(end, previous, first), current]));
                     }
                     if first.estimate.profit() >= service.estimate.profit() {
                         continue;
@@ -1463,11 +2054,12 @@ impl Brain {
         };
         let pending = ends
             .into_iter()
-            .map(|(i, market)| Candidate {
+            .map(|(i, market, initial)| Candidate {
                 link: Link::Towns(Box::new((towns[origin].clone(), towns[i].clone()))),
                 market,
-                score,
+                score: initial.estimate.profit(),
                 dispatch: None,
+                alternate: None,
                 local: None,
             })
             .collect();
@@ -1480,6 +2072,18 @@ impl Brain {
         true
     }
 
+    /// Check new roads after at most two game years. Revisit
+    /// detours that miss their economic target within one year as
+    /// demand grows and faster models arrive. At slower speeds keep
+    /// the ordinary wall-time limit for a failed bus path.
+    fn defer_bus(&mut self, link: &Link, connected: bool, now: Instant) {
+        let years = if connected { 1.0 } else { 2.0 };
+        self.given_up.push((
+            link.key(),
+            Due::travel(now, years * econ::YEAR, GIVE_UP_FOR),
+        ));
+    }
+
     /// A shared forecast is not an order for the second bus. Its
     /// market must still exist once the first line is operating.
     fn shared_path(&mut self, choice: Candidate, legs: [u32; 2], now: Instant) {
@@ -1490,10 +2094,10 @@ impl Brain {
             return;
         };
         let service = (!legs.contains(&0))
-            .then(|| self.share(choice.market, legs, &budget))
+            .then(|| choice.market.bid(self, legs, 1, &budget, false).ok())
             .flatten();
         let Some(service) = service else {
-            self.given_up.push((choice.link.key(), now + GIVE_UP_FOR));
+            self.defer_bus(&choice.link, !legs.contains(&0), now);
             self.buses = Search::default();
             self.rest(now);
             return;
@@ -1503,22 +2107,47 @@ impl Brain {
             self.stage = Stage::BusRoad { outward: None };
             return;
         };
-        let Some(limit) = budget.shared_depot_limit(first, service) else {
+        let Some(limit) = budget.shared_depot_limit(first, service, self.local_alternative())
+        else {
+            // Both roads can pay for a bus on their own but a long
+            // detour can consume the margin for the common works.
+            // Keep the other arm available to pair with a third town.
+            let lost = choice.score - service.estimate.profit();
+            let previous = other.score - first.estimate.profit();
+            let detour = if lost >= previous {
+                &choice.link
+            } else {
+                &other.link
+            };
+            self.defer_bus(detour, true, now);
+            self.say("the roads no longer cover a shared garage, tries other branches".into());
             self.rest(now);
             return;
         };
-        let (lead, mut start) = if service.estimate.profit() > first.estimate.profit() {
-            (choice, service)
+        let hub = Works::road(budget.company, 1, true);
+        let spoke = Works::road(budget.company, 1, false);
+        let marginal = |s: Service| {
+            let profit = s.estimate.profit() - hub.annual * 0.5;
+            profit < LINE_PROFIT_LEAST || profit * PAYBACK_MOST < s.estimate.capital - spoke.capital
+        };
+        let narrow = marginal(first) || marginal(service);
+        let (mut lead, mut start, other) = if service.estimate.profit() > first.estimate.profit() {
+            (choice, service, other.link.ends()[1])
         } else {
-            (other, first)
+            (other, first, choice.link.ends()[1])
         };
         let full = Works::road(budget.company, 2, true);
         start.estimate.capital += full.capital - lead.market.works.capital;
         start.estimate.running += full.annual - lead.market.works.annual;
         self.say("found two paying branches for one garage, opens the stronger first".into());
+        lead.market.trial_share = Some(BUS_SHARE);
         self.start_bus(lead, start);
         if let Some(project) = &mut self.project {
-            project.shared_depot_limit = Some(limit);
+            project.shared_garage = Some(SharedGarage {
+                limit,
+                other,
+                narrow,
+            });
         }
     }
 
@@ -1531,13 +2160,17 @@ impl Brain {
             && let Some(depot) = &next.dispatch
             && next.market.dispatch_metres == 0.0
         {
-            let from = P::of(depot.entrance.unwrap_or(depot.at));
-            let distance = from
-                .flat_distance(P::of(next.link.ends()[0]))
-                .max(f64::from(route.length));
-            let delay = self.seen_bus.unwrap_or(BUS_RECKONED).way(distance);
-            if joined && route.length > 0 && distance <= 4_500.0 && delay <= econ::YEAR * 0.4 {
+            if let Some(distance) = approach_metres(depot, next.link.ends()[0], route)
+                && self.seen_bus.unwrap_or(BUS_RECKONED).way(distance) <= econ::YEAR * 0.4
+            {
                 next.market.dispatch_metres = distance;
+                return;
+            }
+            if let Some((other, reverse)) = next.alternate.take() {
+                next.dispatch = Some(other);
+                if reverse && let Link::Towns(pair) = &mut next.link {
+                    std::mem::swap(&mut pair.0, &mut pair.1);
+                }
                 return;
             }
             next.dispatch = None;
@@ -1593,8 +2226,7 @@ impl Brain {
                 self.buses.best = Some((choice, service));
             }
         } else if matches!(offer, Err(Decline::Path)) || easy {
-            let key = choice.link.key();
-            self.given_up.push((key, now + GIVE_UP_FOR));
+            self.defer_bus(&choice.link, joined && outward.is_some(), now);
             self.say("no affordable bus path both ways, leaves the route for later".into());
         }
         // Avoid more driver reads once the leading bid survives the road

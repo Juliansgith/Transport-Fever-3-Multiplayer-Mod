@@ -1033,3 +1033,175 @@ duplicate octree hits, steps in height, equal distances and an
 unavailable lookup. Multiplayer orders still resolve against the
 authoritative network. A missed junction in a dry run can still
 fall back to the full map.
+
+### First four maps with the supply and repayment fixes
+
+The first set used the code in `d62251a7` on all four maps. The local
+test runner was quarantined by Windows Defender in the fifth lobby,
+before generating the map. This set is incomplete. Keep its three
+wins and one loss separate from any later series. Do not combine
+the counts across builds.
+
+The company values below are in millions. The last column times
+144,000 completed updates in the fast segment, including stalls.
+Each game used a single client. The checks verify the length and
+continuity of the run. Only the two-client trials above test agreement.
+
+| Seed | Years | Easy | Normal | Hard | Rank | Checks | Fast window |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| RafterPine | 25.117 | 54.07 | 129.07 | 80.61 | NHE | 3,669 | 34:56 |
+| WinterLynx | 25.059 | 31.70 | 75.49 | 174.46 | HNE | 3,661 | 34:47 |
+| HarborMoss | 25.082 | 21.07 | 166.26 | 185.50 | HNE | 3,664 | 36:43 |
+| SpruceVale | 25.121 | -0.36 | 121.56 | 220.92 | HNE | 3,670 | 35:38 |
+
+In each cell below the order is Easy / Normal / Hard. Lowest balance is
+the minimum **observed** after borrowing. The final year's operating
+profit deducts station and depot charges. Both are in millions. A paying
+line has positive trailing earnings before those charges.
+
+| Seed | Lowest balance | Operating profit | Paying lines | All lines | Vehicles |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RafterPine | 1.43 / 4.29 / 1.73 | 2.73 / 10.96 / 7.19 | 3 / 16 / 13 | 3 / 16 / 13 | 9 / 66 / 61 |
+| WinterLynx | -0.77 / -3.88 / -2.81 | 2.71 / 6.85 / 16.21 | 5 / 8 / 22 | 5 / 9 / 23 | 15 / 39 / 107 |
+| HarborMoss | 0.72 / 5.14 / 4.30 | 1.64 / 10.04 / 15.30 | 2 / 13 / 23 | 2 / 13 / 23 | 6 / 63 / 114 |
+| SpruceVale | -5.84 / 4.05 / 4.15 | 0.16 / 9.58 / 14.07 | 4 / 15 / 27 | 4 / 15 / 27 | 6 / 60 / 120 |
+
+No refusals in 2,205 recorded orders. Each company had paid off
+its loans and was earning an operating profit. Across the four
+games Normal ran 39 passenger and 14 freight lines. Hard ran 66 and
+20. Counting the largest connected passenger network in each game
+gives 33 of Normal's passenger lines and 56 of Hard's. The service
+reports recorded no issues. One of Normal's vehicles was unassigned.
+
+There were still significant problems.
+
+- Hard on RafterPine tried an unaffordable bus path in 1961 and
+  spent 15 real minutes without opening a new line. It reported no
+  town to serve 97 times. The bank was collecting 300,000 a month.
+  Hard's largest connected passenger network eventually covered six
+  routes to Normal's nine.
+- On WinterLynx Normal started a meat chain with 16 million due over
+  five years. Annual operating profit of 913,305 in one report was
+  insufficient to avoid an overdraft. Hard and Easy also ran short.
+  This is the loan and delivery scenario behind the input tests.
+- On HarborMoss Easy had 30 seats and 86 waiting between Maltby and
+  Salcombe. Three buses was already its limit. A larger model at
+  replacement could be useful if one is on offer and pays its way.
+- On SpruceVale Easy finished with -2,464,095 in cash despite four
+  paying lines. It owed nothing, but all six vehicles were past
+  their lifetimes. Its single intercity bus had eight seats, a full
+  load and 74 waiting. The short loan was 20 million over six years
+  with monthly payments of 300,000. The longer offer of 49 million
+  would cost 197,065 per month over 23 years. Its higher total fee
+  makes a larger loan risky in a small market.
+
+#### Cost of the surveys
+
+Of 42,710 reported survey frames, 438 exceeded the 1.5 ms budget,
+75 before the speed change and 363 after. The peak was 7.24 ms.
+The most expensive roster read took 6.36 ms. None crossed the
+budget while sending the reply. A late frame is still late when
+only part of the survey has been read. Build verdicts have separate
+timings.
+
+A release-mode run of `lua::tests::survey_delivery_cost` compared
+the same generated company with and without splitting its reply.
+Each case times 41 reports, takes the most expensive frame of each
+report and checks that every answer was reassembled. These are
+microseconds for the handoff alone. World reads, rendering, and the
+agent's planning time are outside the measurement.
+
+| Lines | Vehicles | Frames, whole / split | Median peak, whole / split | 95th percentile, whole / split |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 80 | 1 / 1 | 134.3 / 132.0 | 188.0 / 151.9 |
+| 48 | 288 | 1 / 3 | 530.1 / 160.5 | 578.2 / 186.2 |
+| 120 | 960 | 1 / 10 | 1,517.5 / 163.3 | 1,598.1 / 236.5 |
+
+The game held 4× from years one to four. During years six to ten
+the four maps sustained 14.94–16.00×. By years 20 to 23 the range
+was 11.68–12.65×. Local tests and builds also ran on this PC. Use the
+five-minute rate in `tools/game/pace.ps1` for a current estimate and
+the completed step count for the actual result.
+
+### Financing both branches and the whole supply chain
+
+The revised planner tests the lead branch on its own before it
+commits to a shared depot. It can try a second garage across a river
+and a second supplier for an idle plant. A losing combination leaves
+the customer available. A town ordering 66 units cannot by itself
+justify an 80-tonne truck if the only supplier can provide 33. At the
+measured prices, the smaller truck in the regression can carry 36.8
+units per year.
+
+WinterLynx's 16 million over five years was a different failure.
+The projected surplus from a chain arrived too late to make the bank
+payments. In a model with a mill and supplier at those terms,
+both Normal and Hard now decline before building a terminal. Extending the same offer to 18 years
+lets both open the two deliveries. The test compares orders and
+purchases. The real map also has rival operators, different railway
+sites and a changing market.
+
+#### Comparable starts away from the game
+
+The same [finite markets](#three-operators-sharing-finite-demand)
+at 1925 prices again covered 4,320 companies. A further 1,440 used
+the same towns, demand and timings but a separate sequence of loan
+offers, shifting the bank seed by 47. All 5,760 carried passengers,
+stayed solvent, paid their debts and had more cash at year 25 than
+year 20. The original 720 games per market ranked Hard above Normal
+above Easy by final cash in 165 compact and 485 river games. With
+the additional bank offers the counts were 72 and 154 out of 240.
+These are simulated balances. The real ladder includes assets.
+
+For the 1960 stress test the same companies again share a fixed pool
+of passengers for 25 years. Each row covers 240 trials. Each cell
+shows the count with **any overdraft / ending at or below zero /
+ending positive and growing** in the last five years.
+
+| Market and rules | Easy | Normal | Hard |
+| --- | ---: | ---: | ---: |
+| Compact, `d62251a7` | 232 / 114 / 116 | 102 / 32 / 208 | 63 / 14 / 226 |
+| Compact, revised | 235 / 132 / 96 | 93 / 27 / 213 | 33 / 3 / 237 |
+| River, `d62251a7` | 168 / 6 / 202 | 0 / 0 / 240 | 0 / 0 / 240 |
+| River, revised | 99 / 5 / 211 | 0 / 0 / 240 | 0 / 0 / 240 |
+
+On the four-town market the median number of lines rose from two
+to three for Normal and three to four for Hard. Easy lost ground.
+Its median fleet shrank from four to two and 18 more companies
+finished without positive cash. On the eight-town market Easy grew
+from seven to eight lines at the median. Normal and Hard kept their
+medians of seven and eight. The changes do not solve the debt
+problem in a tiny market under sustained competition.
+
+One sensitivity check substituted only the four offers recorded
+on SpruceVale. It compared the revised rules with and without
+giving a previously profitable last bus another trip when its
+receipts dropped. Under identical demand and seat order, the number
+ending at or below zero out of 240 compact starts changed from 41
+to 35 for Normal and from 13 to 5 for Hard. Easy went from 109 to
+114. One more round can keep a previously paying route alive, but
+it competes for the same passengers. This check helped choose the
+rule. It is separate from the independent bank and game trials.
+
+#### Checking the streets for a new stop
+
+On the same idle PC I ran the AI library from `d62251a7` with the
+new `dense_street_survey` test added, then the candidate twice,
+then the earlier library again. Both used the test profile with
+optimization level 2 for the AI crate. Each run times 101 pairs of
+full street replies on Hard. The timer wraps the two calls to the
+planner, excluding the world survey and construction verdicts.
+
+| Streets per reply | Median before (µs) | Median after (µs) | 95th percentile before (µs) | 95th percentile after (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 6.9 / 6.5 | 2.8 / 2.8 | 11.6 / 12.2 | 4.6 / 4.6 |
+| 320 | 164.4 / 168.4 | 23.0 / 25.6 | 253.0 / 208.1 | 35.1 / 36.5 |
+
+The planner retains the best four eligible kerbs as it goes. The
+garage already needs a new street survey. The change removes the
+work of merging the earlier district edges into that search. The
+other two benchmarks were much closer. The 120-line company review
+took 73.3 / 76.1 µs before and 71.8 / 70.8 µs after. Normal's dense
+freight survey was 4.745 / 4.670 ms before and 4.670 / 4.693 ms
+after. Hard took 5.401 / 4.772 ms before and 5.334 / 5.318 ms after.
+Only the street results show a large, consistent difference.

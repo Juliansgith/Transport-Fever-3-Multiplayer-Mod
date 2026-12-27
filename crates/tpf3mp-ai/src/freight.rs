@@ -8,10 +8,182 @@ use tpf3mp_bridge::ai::AiVehicle;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Supply {
     source: Pos,
+    quote: TruckQuote,
+    depot: Option<Pos>,
+    /// One vehicle and one round of running. Reserve at least the
+    /// fleet needed for the promised delivery interval.
     vehicle: i64,
+    minimum: u32,
     garage: i64,
     priced: usize,
     upkeep: i64,
+}
+
+/// The first possible arrival and the share of the receiving plant's
+/// free input capacity this service can supply. A chain is a small tree
+/// (at most eight legs, no repeated producer).
+#[derive(Clone, Copy)]
+struct Input {
+    plant: Pos,
+    arrives: f64,
+    share: f64,
+}
+
+/// Forecast a fully quoted road chain from the farms back to the
+/// outlet. Keep annual operating profit separate from the cash the
+/// company will have when the bank takes its last payment.
+struct Projection<'a> {
+    bank: Option<&'a money::Schedule>,
+    annual: f64,
+    capital: f64,
+    cash: money::Proceeds,
+    inputs: [Option<Input>; chain::MOST_LEGS],
+}
+
+impl Projection<'_> {
+    fn record(&mut self, fleet: econ::Estimate, works: network::Works, income: f64, first: f64) {
+        let running = fleet.running + works.annual;
+        self.annual += income - running;
+        self.capital += fleet.capital;
+        if let Some(bank) = self.bank {
+            let net = bank.contribution(fleet.capital, running, income, first);
+            for (cash, amount) in self.cash.iter_mut().zip(net) {
+                *cash += amount;
+            }
+        }
+    }
+
+    fn pays(&self, opening: bool) -> bool {
+        self.annual > 0.0
+            && self.bank.is_none_or(|bank| {
+                if opening {
+                    bank.clears(self.cash)
+                } else {
+                    bank.permits(self.cash)
+                }
+            })
+    }
+
+    /// An idle factory waits for its last input. Use the least
+    /// supplied input's share of spare capacity, since a production
+    /// recipe is not reported. Never exceed a buyer's current order.
+    fn capacity(&self, from: &AiIndustry, to: &Taker, cargo: &ResName, starts: f64) -> (f64, f64) {
+        let mut first = starts;
+        let mut share = 1.0_f64;
+        for input in self.inputs.iter().flatten().filter(|i| i.plant == from.pos) {
+            first = first.max(input.arrives);
+            share = share.min(input.share);
+        }
+        let rated = from
+            .outputs
+            .iter()
+            .find(|o| o.cargo == *cargo)
+            .map_or(0, |o| o.most);
+        let units = (share * f64::from(rated)).min(f64::from(chain::ceiling(from, to, cargo)));
+        (units, first)
+    }
+}
+
+/// All compatible outlet models face the same loan schedule and
+/// quoted suppliers. Compute those once per construction decision.
+pub(super) struct ChainCheck<'a> {
+    outlet: (&'a AiIndustry, &'a Taker, &'a ResName),
+    inputs: Vec<(&'a chain::Leg, &'a Supply, network::Works)>,
+    bank: Option<money::Schedule>,
+    limit: u32,
+    opening: bool,
+    both: bool,
+}
+
+impl ChainCheck<'_> {
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn worth(
+        &self,
+        quote: TruckQuote,
+        e: econ::Estimate,
+        costs: network::Works,
+        budget: &network::Budget<'_>,
+    ) -> Option<f64> {
+        if self.inputs.is_empty() || self.inputs.len() >= chain::MOST_LEGS {
+            return None;
+        }
+        let mut sales = Projection {
+            bank: self.bank.as_ref(),
+            annual: 0.0,
+            capital: 0.0,
+            cash: money::Proceeds::default(),
+            inputs: [None; chain::MOST_LEGS],
+        };
+        let round = quote.road.round(quote.truck);
+        let mut reserved = e;
+        for (i, &(leg, bill, work)) in self.inputs.iter().enumerate().rev() {
+            let Taker::Industry(plant) = &leg.to else {
+                return None;
+            };
+            let room = chain::input_room(plant, &leg.cargo);
+            if room == 0 {
+                return None;
+            }
+            let fleet = bill.funded(self.limit, &mut reserved, |next| {
+                budget.funds_trucks(next, round, self.both)
+            })?;
+            let q = bill.quote;
+            let starts = (i + 2) as f64 * budget.build_seconds;
+            let (units, ready) = if q.units == 0.0 {
+                sales.capacity(&leg.from, &leg.to, &leg.cargo, starts)
+            } else {
+                (q.units, starts)
+            };
+            let volume = q.road.cargo(units, q.truck, fleet.vehicles, 0.0);
+            let arrives = ready + q.road.round(q.truck) * 0.5;
+            sales.inputs[i] = Some(Input {
+                plant: plant.pos,
+                arrives,
+                share: volume.carried / f64::from(room),
+            });
+            sales.record(fleet, work, volume.income, arrives);
+        }
+        let (from, to, cargo) = self.outlet;
+        let (units, ready) = sales.capacity(from, to, cargo, budget.build_seconds);
+        let volume = quote.road.cargo(units, quote.truck, e.vehicles, 0.0);
+        sales.record(e, costs, volume.income, ready + 0.5 * round);
+        sales
+            .pays(self.opening)
+            .then(|| econ::worth(sales.annual, sales.capital))
+    }
+}
+
+impl Supply {
+    /// Each minimum fleet is already reserved. A larger fleet must
+    /// also fit before counting sales, with a round of running costs.
+    #[allow(clippy::cast_precision_loss)]
+    fn funded(
+        &self,
+        limit: u32,
+        reserved: &mut econ::Estimate,
+        fits: impl Fn(econ::Estimate) -> bool,
+    ) -> Option<econ::Estimate> {
+        for n in (self.minimum..=limit).rev() {
+            let fleet = self.quote.chain_service(n, self.garage_cost())?;
+            let more = fleet.vehicles.checked_sub(self.minimum)?;
+            let mut next = *reserved;
+            next.capital += f64::from(more) * self.vehicle as f64;
+            if more == 0 || fits(next) {
+                *reserved = next;
+                return Some(fleet);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn garage_cost(&self) -> f64 {
+        if self.depot.is_none() {
+            self.garage as f64
+        } else {
+            0.0
+        }
+    }
 }
 
 impl Brain {
@@ -23,12 +195,65 @@ impl Brain {
             let Some(bill) = self.supplies.iter().find(|q| q.source == leg.from.pos) else {
                 return total;
             };
-            let garage = if self.road_depot_by(bill.source) {
+            let garage = if bill.depot.is_some_and(|at| {
+                self.company.as_ref().is_some_and(|c| {
+                    c.depots
+                        .iter()
+                        .any(|d| d.at == at && d.connected && d.file.as_str() == place::ROAD_DEPOT)
+                })
+            }) {
                 0
             } else {
                 bill.garage.saturating_add(bill.upkeep)
             };
-            total.saturating_add(bill.vehicle).saturating_add(garage)
+            total
+                .saturating_add(bill.vehicle.saturating_mul(i64::from(bill.minimum)))
+                .saturating_add(garage)
+        })
+    }
+
+    /// Before placing a town terminal for an idle plant, establish
+    /// whether its suppliers can support it. An input may instead be
+    /// a rail project with its own quotation. Give no credit for
+    /// unpriced suppliers against a loan.
+    pub(super) fn chain_check<'a>(&'a self, project: &'a Project) -> Option<ChainCheck<'a>> {
+        let c = self.company.as_deref()?;
+        let Serves::Cargo {
+            from,
+            to: buyer @ Taker::Town { .. },
+            cargo,
+        } = &project.serves
+        else {
+            return None;
+        };
+        if self.chain.is_empty() {
+            return None;
+        }
+        // Price the entire chain instead of counting reservations twice.
+        let free = c.money.saturating_sub(self.committed_departures());
+        let bank = money::Books::of(c).maturity(c, free);
+        // Where the game reported no infrastructure account, the
+        // normal cash and delivery checks still apply to every leg.
+        if bank.is_none() && c.infrastructure.is_none() {
+            return None;
+        }
+        let mut inputs = Vec::with_capacity(self.chain.len());
+        for leg in &self.chain {
+            let Some(bill) = self.supplies.iter().find(|q| q.source == leg.from.pos) else {
+                bank.as_ref()?;
+                inputs.clear();
+                break;
+            };
+            let work = network::Works::freight(Some(c), false, bill.depot.is_none());
+            inputs.push((leg, bill, work));
+        }
+        Some(ChainCheck {
+            outlet: (from, buyer, cargo),
+            inputs,
+            bank,
+            limit: self.opening_limit(),
+            opening: c.lines.is_empty(),
+            both: project.station_pending.is_some(),
         })
     }
 
@@ -39,18 +264,46 @@ impl Brain {
         &self,
         mut models: Vec<AiModel>,
         quote: TruckQuote,
+        ceiling: u32,
     ) -> Option<(AiModel, u32)> {
         let limit = self.opening_limit();
-        let service = |model: &AiModel, n| {
-            TruckQuote {
-                truck: road_runs(model),
-                ..quote
-            }
-            .chain_service(n, 0.0)
+        // The general catalogue is ranked per tonne-kilometre.
+        // On this road extra capacity may never be used. Keep the
+        // volume the general choice could carry, then compare the
+        // price and five years of running the usable fleets. For an
+        // idle mill this only ranks trucks. It cannot fund a purchase.
+        models.retain(|m| quote.for_model(m, limit).is_some());
+        let model = if self.profile.best_models && (quote.units > 0.0 || ceiling > 0) {
+            let demand = if quote.units > 0.0 {
+                quote.units
+            } else {
+                f64::from(ceiling)
+            };
+            let option = |m: &AiModel| {
+                let e = quote.for_model(m, limit)?;
+                let carried = quote
+                    .road
+                    .cargo(demand, road_runs(m), e.vehicles, 0.0)
+                    .carried;
+                Some((carried, e.capital + 5.0 * e.running))
+            };
+            let floor = option(self.pick_model(&models, None)?)?.0;
+            models
+                .into_iter()
+                .filter_map(|m| {
+                    let (carried, cost) = option(&m)?;
+                    (carried >= floor).then_some((m, carried, cost))
+                })
+                .min_by(|a, b| {
+                    a.2.total_cmp(&b.2)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| b.0.speed.cmp(&a.0.speed))
+                })?
+                .0
+        } else {
+            self.pick_model(&models, None)?.clone()
         };
-        models.retain(|m| service(m, limit).is_some());
-        let model = self.pick_model(models, None)?;
-        let minimum = (1..=limit).find(|&n| service(&model, n).is_some())?;
+        let minimum = (1..=limit).find(|&n| quote.for_model(&model, n).is_some())?;
         Some((model, minimum))
     }
 
@@ -62,6 +315,7 @@ impl Brain {
         &mut self,
         leg: usize,
         road: econ::Road,
+        depot: Option<Pos>,
         models: Vec<AiModel>,
         now: Instant,
     ) {
@@ -82,9 +336,13 @@ impl Brain {
             truck: TRUCK_RECKONED,
             road,
         };
-        let Some((model, minimum)) = self.chain_truck(models, quote) else {
+        let Some((model, minimum)) = self.chain_truck(
+            models,
+            quote,
+            chain::ceiling(&input.from, &input.to, &input.cargo),
+        ) else {
             let key = destination_key(route_key(source, input.cargo.as_str()), &input.to);
-            self.blocked_roads.push((key, now + GIVE_UP_FOR));
+            self.blocked_roads.push((key, Due::At(now + GIVE_UP_FOR)));
             self.say(format!(
                 "no truck for its chain's {} from {} to {}; built none of it",
                 cargo_name(input.cargo.as_str()),
@@ -99,10 +357,15 @@ impl Brain {
         let years = road.round(road_runs(&model)) / econ::YEAR;
         self.supplies.push(Supply {
             source,
+            quote: TruckQuote {
+                truck: road_runs(&model),
+                ..quote
+            },
+            depot,
             vehicle: model
                 .price
-                .saturating_add((model.running as f64 * years).ceil() as i64)
-                .saturating_mul(i64::from(minimum)),
+                .saturating_add((model.running as f64 * years).ceil() as i64),
+            minimum,
             garage: works.capital.ceil() as i64,
             priced: 0,
             upkeep: (works.annual * years).ceil() as i64,
@@ -110,7 +373,7 @@ impl Brain {
         // A garage for an earlier source can cover a nearby farm.
         // Farther out, check a real site before paying for the outlet.
         let reach = DEPOT_REACH + f64::from(DEPOT_SEARCH_CARGO);
-        if self.road_depot_by(source)
+        if depot.is_some()
             || self
                 .chain
                 .iter()
@@ -177,7 +440,7 @@ impl Brain {
             return None;
         }
         let key = destination_key(route_key(input.from.pos, input.cargo.as_str()), &input.to);
-        self.blocked_roads.push((key, now + self.road_retry()));
+        self.blocked_roads.push((key, Self::road_retry(now)));
         self.say(format!(
             "no garage site by {} for its chain; built none of it",
             input.from.name.as_str()
@@ -217,6 +480,14 @@ pub(super) fn depot_street(s: &AiStreet) -> bool {
 }
 
 impl TruckQuote {
+    pub(super) fn for_model(self, model: &AiModel, limit: u32) -> Option<econ::Estimate> {
+        Self {
+            truck: road_runs(model),
+            ..self
+        }
+        .chain_service(limit, 0.0)
+    }
+
     pub(super) fn survey(
         self,
         works: network::Works,
@@ -583,7 +854,26 @@ impl Brain {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct Access {
+    // An input is checked before paying for the outlet. Check again
+    // when building its line, since the depot list can change.
+    input: Option<usize>,
+    lengths: [u32; 2],
+    ends: [Pos; 2],
+    depot: AiDepot,
+    alternate: Option<AiDepot>,
+}
+
+impl Access {
+    pub(super) fn question(&self) -> AiQuestion {
+        let (from, to) = network::approach(&self.depot, self.ends);
+        AiQuestion::Route { from, to }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Plan {
+    depot: Option<AiDepot>,
     leg: CargoRoute,
     quote: TruckQuote,
     estimate: econ::Estimate,
@@ -656,7 +946,7 @@ impl Brain {
     fn skip_road(&mut self, from: &AiIndustry, to: &Taker, cargo: &ResName, now: Instant) {
         if self.chain_group.is_some() || !self.chain.is_empty() {
             let route = destination_key(route_key(from.pos, cargo.as_str()), to);
-            self.blocked_roads.push((route, now + self.road_retry()));
+            self.blocked_roads.push((route, Self::road_retry(now)));
             self.say("found no road for its chain's leg; gave up on the rest".into());
             self.chain.clear();
             self.routes.clear();
@@ -665,7 +955,7 @@ impl Brain {
         }
         self.blocked_roads.push((
             destination_key(route_key(from.pos, cargo.as_str()), to),
-            now + GIVE_UP_FOR,
+            Due::At(now + GIVE_UP_FOR),
         ));
         self.next_buyer();
     }
@@ -687,15 +977,76 @@ impl Brain {
             };
             return;
         }
+        if let Some(first) = outward.filter(|_| joined) {
+            self.check_truck_access(None, [first, route.length], now);
+        } else {
+            let leg = self.routes.remove(0).leg;
+            self.skip_road(&leg.from, &leg.to, &leg.cargo, now);
+        }
+    }
+
+    pub(super) fn check_truck_access(
+        &mut self,
+        input: Option<usize>,
+        lengths: [u32; 2],
+        now: Instant,
+    ) {
+        let leg = match input {
+            Some(i) => &self.chain[i],
+            None => &self.routes[0].leg,
+        };
+        let at = leg.from.pos;
+        if let Some(c) = self.company.as_ref()
+            && let Some((i, _)) = network::garage(c, at, None, DEPOT_REACH, None)
+        {
+            let alternate = network::garage(c, at, None, DEPOT_REACH, Some(i))
+                .map(|(j, _)| c.depots[j].clone());
+            self.stage = Stage::TruckAccess(Box::new(Access {
+                input,
+                lengths,
+                ends: [at, leg.to.pos()],
+                depot: c.depots[i].clone(),
+                alternate,
+            }));
+        } else {
+            self.price_road(input, lengths, None, now);
+        }
+    }
+
+    pub(super) fn truck_access(&mut self, route: &AiRoute, now: Instant) {
+        let Stage::TruckAccess(check) = &mut self.stage else {
+            return;
+        };
+        let reached = network::approach_metres(&check.depot, check.ends[0], route).is_some();
+        if !reached && let Some(other) = check.alternate.take() {
+            check.depot = other;
+            return;
+        }
+        let depot = reached.then(|| check.depot.clone());
+        let (input, lengths) = (check.input, check.lengths);
+        self.price_road(input, lengths, depot, now);
+    }
+
+    fn price_road(
+        &mut self,
+        input: Option<usize>,
+        lengths: [u32; 2],
+        depot: Option<AiDepot>,
+        now: Instant,
+    ) {
+        if let Some(leg) = input {
+            self.stage = Stage::ChainModels {
+                leg,
+                road: econ::Road::new(self.chain[leg].distance(), lengths),
+                depot: depot.map(|d| d.at),
+            };
+            return;
+        }
         let TruckRoute {
             leg: CargoRoute { cargo, from, to },
             available: made,
             ..
         } = self.routes.remove(0);
-        let Some(first_length) = outward.filter(|_| joined) else {
-            self.skip_road(&from, &to, &cargo, now);
-            return;
-        };
         // What it is reckoned to carry and bring: what its maker makes, and
         // a town may take, over its length.
         let (units, distance) = match &to {
@@ -720,12 +1071,12 @@ impl Brain {
         // not over a road half as long again. Run 70's stone trucks, 2.8 km
         // from quarry to cement plant by the map and 4.6 km by road, took a
         // year and a half over their first load.
-        let road = econ::Road::new(distance, [first_length, route.length]);
+        let road = econ::Road::new(distance, lengths);
         let truck = self.seen_truck.unwrap_or(TRUCK_RECKONED);
         let works = network::Works::freight(
             self.company.as_deref(),
             matches!(to, Taker::Town { .. }),
-            !self.road_depot_by(from.pos),
+            depot.is_none(),
         );
         let quote = TruckQuote {
             units: f64::from(units),
@@ -754,7 +1105,7 @@ impl Brain {
             ))
         };
         let Some((quote, estimate)) = estimate else {
-            let road = (f64::from(first_length) + f64::from(route.length)) * 0.5;
+            let road = (f64::from(lengths[0]) + f64::from(lengths[1])) * 0.5;
             self.say(format!(
                 "found the road from {} to {} {road:.0} m long, too far for what its trucks would earn",
                 from.name.as_str(),
@@ -769,6 +1120,7 @@ impl Brain {
             .is_none_or(|best| estimate.worth() > best.estimate.worth())
         {
             self.best_truck = Some(Box::new(Plan {
+                depot,
                 leg: CargoRoute { from, cargo, to },
                 quote,
                 estimate,
@@ -795,6 +1147,7 @@ impl Brain {
             return;
         };
         let Plan {
+            depot,
             leg,
             quote,
             estimate,
@@ -832,6 +1185,7 @@ impl Brain {
         ));
         self.start(serves, centres);
         if let Some(project) = self.project.as_mut() {
+            project.depot = depot;
             project.stops = stops;
             project.truck = Some(quote);
             self.stage = Stage::TruckModels;

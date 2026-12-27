@@ -510,6 +510,19 @@ fn refresh_riders(w: &mut World, book: &MarketBook) {
 }
 
 fn compete(map: Map, seed: u8, speed: u16, turn: usize, trial: Trial) -> [Company; 3] {
+    play_market(map, seed, speed, turn, trial, seed)
+}
+
+// Keep towns, vehicles, demand and timings fixed while varying what
+// the bank offers. Every seat sees the same four offers.
+fn play_market(
+    map: Map,
+    seed: u8,
+    speed: u16,
+    turn: usize,
+    trial: Trial,
+    bank: u8,
+) -> [Company; 3] {
     let months = 300;
     let trace = std::env::var_os("TPF3MP_AI_TRACE").is_some();
     let start = Instant::now();
@@ -538,14 +551,14 @@ fn compete(map: Map, seed: u8, speed: u16, turn: usize, trial: Trial) -> [Compan
         )
     });
     if trial == Trial::Bank {
-        let terms = offers(seed);
+        let terms = offers(bank);
         for p in &mut players {
             p.world.offers.clone_from(&terms);
         }
     }
     if trial == Trial::Later {
         for p in &mut players {
-            later(&mut p.world, seed);
+            later(&mut p.world, bank);
         }
     }
     let mut book = queues(&players[0].world, seed);
@@ -1022,13 +1035,24 @@ fn oak_services_pay_the_bank_and_all_their_bills_through_maturity() {
     for level in [AiDifficulty::Normal, AiDifficulty::Hard] {
         for speed in [1_u16, 4] {
             for seed in 0..20 {
-                play_oak(level, speed, seed);
+                play_oak(level, speed, seed, networks::oak_opening());
             }
         }
     }
 }
 
-fn play_oak(level: AiDifficulty, speed: u16, seed: u8) {
+#[test]
+fn the_two_unequal_branches_stay_solvent_through_the_last_payment() {
+    for level in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        for speed in [1_u16, 4] {
+            for seed in 0..20 {
+                play_oak(level, speed, seed, networks::uneven_branches(35));
+            }
+        }
+    }
+}
+
+fn play_oak(level: AiDifficulty, speed: u16, seed: u8, world: World) {
     let start = Instant::now();
     let mut p = Company::new(
         Map::Compact,
@@ -1038,7 +1062,7 @@ fn play_oak(level: AiDifficulty, speed: u16, seed: u8) {
         start,
         Some(start + Duration::from_secs(5)),
     );
-    p.world = networks::oak_opening();
+    p.world = world;
     p.world.year = 1960;
     let mut book = queues(&p.world, seed);
     for second in 0..(13 * YEAR) {
@@ -1082,4 +1106,78 @@ fn play_oak(level: AiDifficulty, speed: u16, seed: u8) {
                 .iter()
                 .all(|l| l.profit > 0 && !l.vehicles.is_empty())
     );
+}
+
+#[test]
+#[ignore = "5,120 complete openings on the same road grid"]
+fn unequal_branches_at_every_district_orientation() {
+    // Rotate housing, shops and workplaces in each town independently.
+    for pattern in 0..64 {
+        for level in [AiDifficulty::Normal, AiDifficulty::Hard] {
+            for speed in [1_u16, 4] {
+                for seed in 0..20 {
+                    let mut w = networks::uneven_branches(35);
+                    for (i, t) in w.towns.iter_mut().enumerate() {
+                        let shift = (pattern >> (2 * i)) % 4;
+                        let mut cs = t.centres.to_vec();
+                        for c in &mut cs {
+                            let mut x = c.x - t.pos.x;
+                            let mut y = c.y - t.pos.y;
+                            for _ in 0..shift {
+                                (x, y) = (-y, x);
+                            }
+                            c.x = t.pos.x + x;
+                            c.y = t.pos.y + y;
+                        }
+                        t.centres = BoundedVec::new(cs).unwrap();
+                    }
+                    play_oak(level, speed, seed, w);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn keep_the_last_instalments_when_the_same_towns_draw_different_offers() {
+    // At 4x one company went under when a second operator appeared
+    // mid-build. On the other draw the last few payments overtook
+    // the receipts from two local loops.
+    for (seed, turn) in [(8, 1), (18, 5)] {
+        check_market(Map::Compact, seed, 4, turn);
+    }
+}
+
+fn check_market(map: Map, seed: u8, speed: u16, turn: usize) {
+    for p in play_market(map, seed, speed, turn, Trial::Bank, seed + 47) {
+        let w = &p.world;
+        assert!(
+            p.economy.minimum >= 0
+                && p.moved > 0
+                && w.owed.is_empty()
+                && w.money > 0
+                && w.money > p.at_twenty,
+            "{map:?} {seed} {speed}x order {turn} {:?}, minimum {}, final {}, growth {}, riders {}, debts {}",
+            p.level,
+            p.economy.minimum,
+            w.money,
+            w.money - p.at_twenty,
+            p.moved,
+            w.owed.len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "alternate bank offers for the same travel markets"]
+fn replay_the_markets_with_independent_bank_draws() {
+    for map in [Map::Compact, Map::River] {
+        for speed in [1, 4] {
+            for seed in 0..20 {
+                for turn in 0..6 {
+                    check_market(map, seed, speed, turn);
+                }
+            }
+        }
+    }
 }
