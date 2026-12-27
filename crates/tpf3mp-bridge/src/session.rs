@@ -32,8 +32,10 @@ const POLL: Duration = Duration::from_micros(200);
 const READ_AHEAD_MAX: usize = 1024;
 
 /// Whether a message read after the next released step may be handled at
-/// once: a release, or something to show the player. Anything else (an
-/// event, a load, the end) waits until the released steps ran.
+/// once. The AI asks about the driver's current view just like the HUD.
+/// Waiting for every preceding release before even queuing a question
+/// can stall a survey for seconds per read when catching up. An order,
+/// a load or the end still stops the read, including for later questions.
 fn reads_on(message: &ToHook) -> bool {
     matches!(
         message,
@@ -45,6 +47,7 @@ fn reads_on(message: &ToHook) -> bool {
             | ToHook::Preview { .. }
             | ToHook::Refused { .. }
             | ToHook::Diverged { .. }
+            | ToHook::AiAsk { .. }
     )
 }
 /// How often a session whose room ended before its game began looks for
@@ -533,8 +536,8 @@ impl Session {
     /// calls [`Session::after_step`] once for each (see [`Gate::batch`]).
     ///
     /// The agent releases steps one message at a time, so this reads on
-    /// while the messages waiting are releases or things to show the
-    /// player, and stops at the first that must wait for the next step (an
+    /// while the messages waiting are releases, HUD notices or AI questions,
+    /// and stops at the first that must wait for the next step (an
     /// event, a load, the end), which the next [`Session::poll_step`] reads.
     pub fn batch(&mut self, game: &mut impl Game, max: u32) -> Result<u32, SessionError> {
         let max = u64::from(max);
@@ -723,7 +726,36 @@ impl Session {
         id: u32,
         answer: Result<crate::ai::AiAnswer, Text<256>>,
     ) -> Result<(), SessionError> {
-        self.send(&ToAgent::AiAnswer { id, answer })
+        use crate::ai::{AnswerPart, MAX_ANSWER_BYTES};
+        // Encode once for ordinary answers. A legal modded map may
+        // exceed one frame even though each list and name fits.
+        let bytes =
+            postcard::to_stdvec(&ToAgent::AiAnswer { id, answer }).map_err(BridgeError::from)?;
+        if bytes.len() <= MAX_MESSAGE {
+            return self.send_bytes(&bytes);
+        }
+        if bytes.len() > MAX_ANSWER_BYTES {
+            return self.send(&ToAgent::AiAnswer {
+                id,
+                answer: Err(Text::lossy(&format!(
+                    "the AI answer is {} bytes, over {MAX_ANSWER_BYTES}",
+                    bytes.len()
+                ))),
+            });
+        }
+        let total = u32::try_from(bytes.len()).map_err(|_| BridgeError::AnswerParts)?;
+        for (index, data) in bytes.chunks(tpf3mp_proto::MAX_PAYLOAD).enumerate() {
+            let offset = u32::try_from(index * tpf3mp_proto::MAX_PAYLOAD)
+                .map_err(|_| BridgeError::AnswerParts)?;
+            let bytes = Payload::new(data.to_vec()).map_err(|_| BridgeError::AnswerParts)?;
+            self.send(&ToAgent::AiAnswerPart(AnswerPart {
+                id,
+                total,
+                offset,
+                bytes,
+            }))?;
+        }
+        Ok(())
     }
 
     /// Hands the launcher an action the player took in the main menu's
@@ -882,10 +914,13 @@ impl Session {
     }
 
     fn send(&mut self, message: &ToAgent) -> Result<(), SessionError> {
-        let bytes = encode(message)?;
+        self.send_bytes(&encode(message)?)
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
         loop {
             self.link.heartbeat();
-            match self.link.send(&bytes) {
+            match self.link.send(bytes) {
                 Ok(()) => return Ok(()),
                 Err(SendError::Full) => {
                     self.check_agent()?;
@@ -1429,6 +1464,193 @@ mod tests {
         }
         assert_eq!(session.poll_step(&mut world).unwrap(), StepGate::Run);
         assert_eq!(session.batch(&mut world, 16).unwrap(), 2, "11 and 12");
+    }
+
+    #[test]
+    fn large_mod_cargo_surveys_reach_the_driver_whole() {
+        use crate::ai::{AiAnswer, AiIndustry, AiOutput, MAX_AI_INDUSTRIES};
+        use tpf3mp_proto::{
+            BoundedVec,
+            action::{Pos, StationId},
+        };
+        let (mut session, agent, _world) = playing("cargo", 5);
+        assert_eq!(heard_now(&agent), Some(ToAgent::Loaded { next_step: 1 }));
+        // Modded factories can have multiple inputs and outputs,
+        // with longer, fully qualified resource names. All within
+        // the existing per-question limits and Lua tree budget.
+        let name = |n| {
+            Text::lossy(&format!(
+                "local_goods_production_1::/cargos/commodity_{n}/commodity_{n}.cargo"
+            ))
+        };
+        let makers = (0..MAX_AI_INDUSTRIES)
+            .map(|i| {
+                let n = u32::try_from(i).unwrap();
+                AiIndustry {
+                    name: Text::lossy(&format!("District works {i}")),
+                    pos: Pos {
+                        x: 2_500_000,
+                        y: -5_700_000,
+                        z: 15_000,
+                    },
+                    station: Some(StationId(500 + n)),
+                    terminals: 2,
+                    inputs: BoundedVec::new((0..4).map(name).collect()).unwrap(),
+                    stock_list: None,
+                    input_room: BoundedVec::default(),
+                    outputs: BoundedVec::new(
+                        (4..7)
+                            .map(|index| AiOutput {
+                                cargo: name(index),
+                                index,
+                                per_year: 165,
+                                most: 420,
+                                shipped: None,
+                                delivery_seconds: Some(u32::MAX),
+                                stock: None,
+                            })
+                            .collect(),
+                    )
+                    .unwrap(),
+                    water: false,
+                    carried: 0,
+                    shipped: n,
+                }
+            })
+            .collect();
+        let answer = AiAnswer::Industries(BoundedVec::new(makers).unwrap());
+        let message = ToAgent::AiAnswer {
+            id: 42,
+            answer: Ok(answer.clone()),
+        };
+        assert!(matches!(encode(&message), Err(BridgeError::TooLarge(_))));
+        session
+            .ai_answer(42, Ok(answer))
+            .expect("a legal answer should reach the agent");
+        let mut pages = crate::ai::AnswerBuffer::default();
+        let mut parts = Vec::new();
+        let mut complete = None;
+        while let Some(wire) = heard_now(&agent) {
+            let ToAgent::AiAnswerPart(part) = wire else {
+                panic!("expected a survey part");
+            };
+            assert!(complete.is_none());
+            parts.push(part.clone());
+            complete = pages.push(part).unwrap();
+        }
+        assert_eq!(parts.len(), 2);
+        let (id, report) = complete.unwrap();
+        assert_eq!(
+            ToAgent::AiAnswer {
+                id,
+                answer: Ok(report)
+            },
+            message
+        );
+        assert!(!pages.pending());
+        let first = parts[0].clone();
+        let last = parts[1].clone();
+        assert!(pages.push(last.clone()).is_err());
+        for corrupt in [
+            first.clone(),
+            crate::ai::AnswerPart {
+                id: 43,
+                ..last.clone()
+            },
+            crate::ai::AnswerPart {
+                total: last.total + 1,
+                ..last.clone()
+            },
+            crate::ai::AnswerPart {
+                offset: last.offset - 1,
+                ..last.clone()
+            },
+            crate::ai::AnswerPart {
+                bytes: Payload::new(vec![]).unwrap(),
+                ..last.clone()
+            },
+        ] {
+            assert!(pages.push(first.clone()).unwrap().is_none());
+            assert!(pages.pending());
+            assert!(pages.push(corrupt).is_err());
+            assert!(!pages.pending());
+        }
+        assert!(
+            pages
+                .push(crate::ai::AnswerPart {
+                    total: u32::MAX,
+                    ..first
+                })
+                .is_err()
+        );
+        // Valid fields in a message with an unconsumed suffix
+        // still do not describe exactly one answer.
+        let mut extra = parts.clone();
+        let mut bytes = extra[1].bytes.as_bytes().to_vec();
+        bytes.push(0);
+        extra[1].bytes = Payload::new(bytes).unwrap();
+        for p in &mut extra {
+            p.total += 1;
+        }
+        assert!(pages.push(extra[0].clone()).unwrap().is_none());
+        assert!(pages.push(extra[1].clone()).is_err());
+        assert!(!pages.pending());
+        // Check the id inside the final message, too.
+        for part in &mut parts {
+            part.id += 1;
+        }
+        assert!(pages.push(parts[0].clone()).unwrap().is_none());
+        assert!(pages.push(parts[1].clone()).is_err());
+        assert!(!pages.pending());
+        let why = Text::lossy("asked before the world was ready");
+        session.ai_answer(43, Err(why.clone())).unwrap();
+        assert_eq!(
+            heard_now(&agent),
+            Some(ToAgent::AiAnswer {
+                id: 43,
+                answer: Err(why)
+            })
+        );
+    }
+
+    #[test]
+    fn a_world_question_can_read_the_current_view_but_never_pass_an_order() {
+        let (mut session, agent, mut world) = playing("view", 5);
+        let ask = crate::ai::AiAsk {
+            seat: PlayerId(FixedBytes([1; 32])),
+            question: crate::ai::AiQuestion::Company,
+        };
+        let request = |id| ToHook::AiAsk {
+            id,
+            ask: ask.clone(),
+        };
+        say(&agent, &ToHook::Release { through: 1 });
+        say(&agent, &request(21));
+        say(&agent, &ToHook::Release { through: 2 });
+        say(&agent, &ToHook::Apply(event(3)));
+        say(&agent, &request(22));
+        say(&agent, &ToHook::Release { through: 3 });
+
+        assert_eq!(session.poll_step(&mut world).unwrap(), StepGate::Run);
+        session.read_ahead(&mut world).unwrap();
+        assert_eq!(session.released(), 2);
+        assert!(session.barrier_waiting(), "step 3's event waits");
+        assert!(world.applied.is_empty());
+        assert_eq!(
+            world.notices,
+            vec![Notice::AiAsk {
+                id: 21,
+                ask: ask.clone()
+            }]
+        );
+        assert_eq!(session.batch(&mut world, 5).unwrap(), 2);
+        for step in 1..=2 {
+            assert_eq!(session.after_step(&mut world).unwrap(), step);
+        }
+        assert_eq!(session.poll_step(&mut world).unwrap(), StepGate::Run);
+        assert_eq!(world.applied, vec![3]);
+        assert_eq!(world.notices.len(), 2);
+        assert_eq!(world.notices[1], Notice::AiAsk { id: 22, ask });
     }
 
     #[test]

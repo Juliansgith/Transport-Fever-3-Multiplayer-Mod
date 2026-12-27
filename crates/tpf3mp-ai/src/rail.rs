@@ -12,13 +12,13 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
-use tpf3mp_bridge::ai::{AiLand, AiStreet, land};
+use tpf3mp_bridge::ai::{AiLand, AiQuestion, AiStreet, land};
 use tpf3mp_proto::{
     BoundedVec, Text,
     action::{
-        ConstructionBuild, EdgeEnds, EdgeObjectKind, EdgeRef, Link, Network, Param, ParamValue,
-        PlaceStop, Polyline, Pos, ResName, Resolve, Structure, Tangent, TrackBuild, Transform,
-        UnitDir, Vertex,
+        ConstructionBuild, EdgeEnds, EdgeRef, Fraction, Link, Network, NewSignal, Param,
+        ParamValue, PlaceSignals, Polyline, Pos, ResName, Resolve, SignalEdge, Structure, Tangent,
+        TrackBuild, Transform, Vertex,
     },
 };
 
@@ -96,8 +96,7 @@ pub const MIN_RADIUS: f64 = 180.0;
 /// that a line keeps to its grade unless it cannot, for a steep line slows
 /// its trains, which no build price shows.
 pub const STEEP: f64 = 100_000.0;
-/// The land grid's cell, in metres, and a tile's cells a side: a tile is
-/// one question, about 7 ms of the driving game's frame.
+/// The land grid's cell, in metres. The driver reads a tile a few cells at a time.
 pub const STEP: f64 = 40.0;
 /// How far a passenger station reaches people on foot, in metres walked
 /// from its front: along its own street to the nearest of the town's, then
@@ -154,7 +153,10 @@ pub const FRONT_JOINS: usize = 4;
 /// on open ground (up to 800,000 for its 40 by 20 metres), over a track's
 /// width of some 8 m.
 pub const HOUSE_PER_M: f64 = 8_000.0;
+/// The grid still rounds to the same 16-cell boundaries. In any
+/// complete 48 x 48 block four 24-cell questions replace nine.
 pub const TILE: u8 = 16;
+const LARGE_TILE: u8 = 24;
 /// How far beyond the line's two ends the land is read, in metres.
 pub const MARGIN: f64 = 480.0;
 /// How far the line runs straight out of a station before the route
@@ -710,6 +712,25 @@ pub struct Land {
     pub read: Vec<bool>,
 }
 
+/// A rectangle of large tiles and two disjoint strips of small ones.
+/// The order and coordinates depend only on the survey bounds.
+fn tiles(w: usize, h: usize) -> impl Iterator<Item = (usize, usize, u8)> {
+    let block = 3 * usize::from(TILE);
+    let (x, y) = (w / block * block, h / block * block);
+    [
+        (0, 0, x, y, LARGE_TILE),
+        (x, 0, w, y, TILE),
+        (0, y, w, h, TILE),
+    ]
+    .into_iter()
+    .flat_map(|(left, bottom, right, top, size)| {
+        let step = usize::from(size);
+        (bottom..top)
+            .step_by(step)
+            .flat_map(move |j| (left..right).step_by(step).map(move |i| (i, j, size)))
+    })
+}
+
 impl Land {
     /// The grid around a line from `a` to `b`, [`MARGIN`] beyond both,
     /// whole tiles, nothing read yet.
@@ -732,49 +753,50 @@ impl Land {
             h,
             z: vec![0.0; w * h],
             flags: vec![0; w * h],
-            read: vec![false; tw * th],
+            read: vec![false; tiles(w, h).count()],
         }
     }
 
-    fn tiles_wide(&self) -> usize {
-        self.w / usize::from(TILE)
-    }
-
-    /// The next tile not read yet: its number and its first cell's centre.
+    /// Index, first cell's centre and side of the next unread tile.
     #[allow(clippy::cast_precision_loss)]
-    pub fn next_tile(&self) -> Option<(usize, Pos)> {
+    pub fn next_tile(&self) -> Option<(usize, Pos, u8)> {
         let n = self.read.iter().position(|r| !r)?;
-        let tw = self.tiles_wide();
-        let (tx, ty) = (n % tw, n / tw);
-        let tile = f64::from(TILE) * STEP;
+        let (x, y, size) = tiles(self.w, self.h).nth(n)?;
         let at = P {
-            x: self.x0 + tx as f64 * tile,
-            y: self.y0 + ty as f64 * tile,
+            x: self.x0 + x as f64 * STEP,
+            y: self.y0 + y as f64 * STEP,
             z: 0.0,
         };
-        Some((n, at.pos()))
+        Some((n, at.pos(), size))
     }
 
-    /// The game's answer for tile `n`, put in its place.
-    pub fn put(&mut self, n: usize, answer: &AiLand) {
-        let t = usize::from(TILE);
-        let tw = self.tiles_wide();
-        let (tx, ty) = (n % tw, n / tw);
+    /// Missing cells cannot count as clear, level ground. Reject the
+    /// entire answer before writing either array.
+    pub fn put(&mut self, n: usize, answer: &AiLand) -> bool {
+        let Some((x, y, size)) = tiles(self.w, self.h).nth(n) else {
+            return false;
+        };
+        let t = usize::from(size);
+        if answer.heights.len() != t * t
+            || answer.flags.len() != t * t
+            || self.read.get(n) != Some(&false)
+            || self.z.len() != self.w * self.h
+            || self.flags.len() != self.z.len()
+            || x + t > self.w
+            || y + t > self.h
+        {
+            return false;
+        }
         for j in 0..t {
             for i in 0..t {
                 let k = j * t + i;
-                let cell = (ty * t + j) * self.w + tx * t + i;
-                if let (Some(z), Some(f)) = (answer.heights.get(k), answer.flags.get(k))
-                    && cell < self.z.len()
-                {
-                    self.z[cell] = f64::from(*z) / 100.0;
-                    self.flags[cell] = *f;
-                }
+                let cell = (y + j) * self.w + x + i;
+                self.z[cell] = f64::from(answer.heights[k]) / 100.0;
+                self.flags[cell] = answer.flags[k];
             }
         }
-        if let Some(r) = self.read.get_mut(n) {
-            *r = true;
-        }
+        self.read[n] = true;
+        true
     }
 
     /// The cell a point falls in, if on the grid.
@@ -1982,7 +2004,7 @@ pub fn pieces(nodes: &[Node], year: i32, prices: &Prices) -> Vec<Piece> {
     split_pieces(nodes, year, prices, false)
 }
 
-/// In a fast room, group a little more plain track into each order.
+/// Group up to nine plain ground links or one kilometre per order.
 /// The alignment, price estimate and all vertices are unchanged. Keep
 /// short trials over structures and crossings so refusals stay local.
 pub(crate) fn split_pieces(
@@ -2302,108 +2324,74 @@ pub fn passing_loop(
 /// beside the trains it controls on a right-hand railway (as on TPF2).
 pub const FORWARD_LEFT: bool = false;
 
-/// A point `t` along the cubic Hermite curve from `a` (tangent `ta`) to
-/// `b` (tangent `tb`), and its unit direction there, as the game draws an
-/// edge.
-fn hermite(a: P, ta: (f64, f64, f64), b: P, tb: (f64, f64, f64), t: f64) -> (P, (f64, f64, f64)) {
-    let (t2, t3) = (t * t, t * t * t);
-    let (h00, h10, h01, h11) = (
-        2.0 * t3 - 3.0 * t2 + 1.0,
-        t3 - 2.0 * t2 + t,
-        -2.0 * t3 + 3.0 * t2,
-        t3 - t2,
-    );
-    let at = P {
-        x: h00 * a.x + h10 * ta.0 + h01 * b.x + h11 * tb.0,
-        y: h00 * a.y + h10 * ta.1 + h01 * b.y + h11 * tb.1,
-        z: h00 * a.z + h10 * ta.2 + h01 * b.z + h11 * tb.2,
-    };
-    let (d00, d10, d01, d11) = (
-        6.0 * t2 - 6.0 * t,
-        3.0 * t2 - 4.0 * t + 1.0,
-        -6.0 * t2 + 6.0 * t,
-        3.0 * t2 - 2.0 * t,
-    );
-    let d = (
-        d00 * a.x + d10 * ta.0 + d01 * b.x + d11 * tb.0,
-        d00 * a.y + d10 * ta.1 + d01 * b.y + d11 * tb.1,
-        d00 * a.z + d10 * ta.2 + d01 * b.z + d11 * tb.2,
-    );
-    let n = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt().max(1e-9);
-    (at, (d.0 / n, d.1 / n, d.2 / n))
-}
+/// The two paths, each in its train's direction. Use exactly the same
+/// exit edge, side and position for construction and confirmation. A
+/// reverse path already reverses the side relative to the original edge.
+pub(crate) struct LoopPaths([BoundedVec<Pos, 5>; 2]);
 
-/// A one-way signal on the track edge from `a` (heading `ha`) to `b`
-/// (heading `hb`), `t` along it, passing trains towards `b` (`forward`) or
-/// towards `a`: the signal tool's placement, its place on the edge's curve
-/// as the edge was laid (its tangents along the headings, as long as the
-/// edge).
-#[allow(clippy::cast_possible_truncation)]
-fn one_way_signal(a: P, ha: f64, b: P, hb: f64, t: f64, forward: bool, year: i32) -> PlaceStop {
-    let len = a.flat_distance(b);
-    let tangent = |h: f64| {
-        let (ux, uy) = unit(h);
-        (ux * len, uy * len, b.z - a.z)
-    };
-    let (at, d) = hermite(a, tangent(ha), b, tangent(hb), t);
-    let micro = |v: f64| (v * 1_000_000.0).round() as i32;
-    PlaceStop {
-        edge: EdgeRef {
-            network: Network::Track,
-            ends: EdgeEnds {
-                a: a.pos(),
-                b: b.pos(),
-            },
-        },
-        at: at.pos(),
-        left: if forward { FORWARD_LEFT } else { !FORWARD_LEFT },
-        direction: UnitDir {
-            x: micro(d.0),
-            y: micro(d.1),
-            z: micro(d.2),
-        },
-        model: res(signal_model(year)),
-        two_sided: false,
-        object: EdgeObjectKind::Signal,
-        one_way: true,
-        name: None,
-        params: BoundedVec::default(),
+impl LoopPaths {
+    pub(crate) fn new(
+        nodes: &[Node],
+        k: usize,
+        edges: usize,
+        side: f64,
+        year: i32,
+    ) -> Option<Self> {
+        let span = nodes.get(k..=k.checked_add(edges)?)?;
+        if !(LOOP_EDGES..=LOOP_EDGES_LONG).contains(&edges) || !suitable_span(span) {
+            return None;
+        }
+        let main = span.iter().map(|n| n.at.pos()).collect();
+        let back = passing_loop(nodes, k, edges, side, year)?
+            .polyline
+            .vertices
+            .iter()
+            .rev()
+            .map(|v| v.pos)
+            .collect();
+        Some(Self([
+            BoundedVec::new(main).ok()?,
+            BoundedVec::new(back).ok()?,
+        ]))
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn exit() -> NewSignal {
+        NewSignal {
+            at: Fraction(((1.0 - SIGNAL_AT) * 1_000_000.0).round() as i32),
+            left: FORWARD_LEFT,
+        }
+    }
+
+    pub(crate) fn question(&self, siding: bool, year: i32) -> AiQuestion {
+        AiQuestion::RailPath {
+            nodes: self.0[usize::from(siding)].clone(),
+            exit: (Text::lossy(signal_model(year)), Self::exit()),
+        }
+    }
+
+    /// The two one-way exits belong in a single signal-tool proposal.
+    pub(crate) fn signals(&self, year: i32) -> Option<PlaceSignals> {
+        let mut edges = Vec::with_capacity(2);
+        for path in &self.0 {
+            let &[.., a, b] = path.as_ref() else {
+                return None;
+            };
+            edges.push(SignalEdge {
+                edge: EdgeEnds { a, b },
+                add: BoundedVec::new(vec![Self::exit()]).ok()?,
+                remove: BoundedVec::default(),
+            });
+        }
+        Some(PlaceSignals {
+            model: Text::lossy(signal_model(year)),
+            one_way: true,
+            params: BoundedVec::default(),
+            edges: BoundedVec::new(edges).ok()?,
+        })
     }
 }
 
-/// The two one-way signals of a passing loop beside nodes from `k`: on the
-/// line's own track by the loop's far end, passing trains towards the
-/// line's far end; on the loop's track by its near end, passing trains
-/// back. So each direction keeps to its own track through the loop and
-/// waits at its exit, clear of the other, for the single track ahead.
-pub fn loop_signals(
-    nodes: &[Node],
-    k: usize,
-    edges: usize,
-    side: f64,
-    year: i32,
-) -> [PlaceStop; 2] {
-    let m = k + edges;
-    let main = one_way_signal(
-        nodes[m - 1].at,
-        nodes[m - 1].heading,
-        nodes[m].at,
-        nodes[m].heading,
-        1.0 - SIGNAL_AT,
-        true,
-        year,
-    );
-    let back = one_way_signal(
-        nodes[k].at,
-        nodes[k].heading,
-        beside(&nodes[k + 1], side),
-        nodes[k + 1].heading,
-        SIGNAL_AT,
-        false,
-        year,
-    );
-    [main, back]
-}
 /// How near a new station's free end a rail depot of its own must join
 /// the track for the new line to share it, in metres.
 pub const DEPOT_SHARE: f64 = 400.0;
@@ -2570,6 +2558,62 @@ mod tests {
     }
     fn p(x: f64, y: f64) -> P {
         P { x, y, z: 10.0 }
+    }
+
+    #[test]
+    fn missing_tile_data_cannot_leave_flat_buildable_ground() {
+        let mut map = Land::around(p(0.0, 0.0), p(2300.0, 6800.0));
+        let answer = AiLand {
+            heights: Default::default(),
+            flags: Default::default(),
+        };
+        map.put(0, &answer);
+        assert_eq!(map.next_tile().unwrap().0, 0);
+    }
+
+    #[test]
+    fn fewer_land_questions_cover_the_same_corridor() {
+        let map = Land::around(p(0.0, 0.0), p(2300.0, 6800.0));
+        // Retain every 40 m sample and the existing search bounds.
+        assert_eq!((map.w, map.h), (96, 208));
+        assert_eq!(map.read.len(), 38);
+        // Each mixed-size layout covers every cell exactly once,
+        // including maps too narrow for one large block.
+        for wide in 1..=7 {
+            for high in 1..=7 {
+                let (w, h) = (wide * 16, high * 16);
+                let mut hits = vec![0; w * h];
+                for (x, y, size) in tiles(w, h) {
+                    let t = usize::from(size);
+                    assert!(t * t <= tpf3mp_bridge::ai::MAX_AI_LAND);
+                    assert!(x + t <= w && y + t <= h);
+                    for row in y..y + t {
+                        for i in x..x + t {
+                            hits[row * w + i] += 1;
+                        }
+                    }
+                }
+                assert!(hits.iter().all(|n| *n == 1));
+            }
+        }
+        let mut map = map;
+        while let Some((n, at, size)) = map.next_tile() {
+            let t = usize::from(size);
+            let p = P::of(at);
+            let (x, y) = map.cell(p.x, p.y).unwrap();
+            let heights = (0..t * t)
+                .map(|k| i32::try_from((y + k / t) * map.w + x + k % t).unwrap())
+                .collect();
+            let answer = AiLand {
+                heights: tpf3mp_proto::BoundedVec::new(heights).unwrap(),
+                flags: tpf3mp_proto::BoundedVec::new(vec![land::WATER; t * t]).unwrap(),
+            };
+            assert!(map.put(n, &answer));
+        }
+        for (i, z) in map.z.iter().enumerate() {
+            assert_eq!(*z, f64::from(u32::try_from(i).unwrap()) / 100.0);
+            assert_eq!(map.flags[i], land::WATER);
+        }
     }
 
     /// Flat land at 10 m with town houses wherever `houses` says, and
@@ -3650,27 +3694,31 @@ mod tests {
             assert!((d - LOOP_OFFSET).abs() < 0.01, "{d}");
             assert_eq!(vertex.resolve, Resolve::New);
         }
-        let [main, back] = loop_signals(&nodes, k, LOOP_EDGES, side, 1923);
-        for s in [&main, &back] {
-            assert_eq!(s.object, EdgeObjectKind::Signal);
-            assert!(s.one_way);
-            assert_eq!(s.edge.network, Network::Track);
-            assert_eq!(s.model.as_str(), "infrastructure/signal/signal_path_a.con");
+        let paths = LoopPaths::new(&nodes, k, LOOP_EDGES, side, 1923).unwrap();
+        let pair = paths.signals(1923).unwrap();
+        assert_eq!(pair.edges.len(), 2);
+        assert!(pair.one_way);
+        assert_eq!(
+            pair.model.as_str(),
+            "infrastructure/signal/signal_path_a.con"
+        );
+        let (main, back) = (&pair.edges[0], &pair.edges[1]);
+        // The line's own track passes trains on. The opposite exit on
+        // the siding names the actual laid edge in reverse.
+        assert_eq!(main.edge.a, nodes[m - 1].at.pos());
+        assert_eq!(main.edge.b, nodes[m].at.pos());
+        assert!(main.edge.b.x > main.edge.a.x);
+        assert_eq!(back.edge.a, v[1].pos);
+        assert_eq!(back.edge.b, nodes[k].at.pos());
+        assert!(back.edge.b.x < back.edge.a.x);
+        for exit in [main, back] {
+            assert!(exit.remove.is_empty());
+            assert_eq!(exit.add.len(), 1);
+            assert_eq!(exit.add[0].left, FORWARD_LEFT);
+            assert_eq!(exit.add[0].at, Fraction(250_000));
+            let length = P::of(exit.edge.a).flat_distance(P::of(exit.edge.b));
+            assert!(length * 0.75 > 60.0, "clear of the switch");
         }
-        // On the line's own track by the loop's far end, passing trains on.
-        assert_eq!(main.edge.ends.a, nodes[m - 1].at.pos());
-        assert_eq!(main.edge.ends.b, nodes[m].at.pos());
-        assert_eq!(main.left, FORWARD_LEFT);
-        // Clear of the switches, where the game takes a signal.
-        let at = P::of(main.at);
-        assert!(at.flat_distance(nodes[m].at) > 60.0, "{at:?}");
-        assert!(at.flat_distance(nodes[m].at) > at.flat_distance(nodes[m - 1].at));
-        assert!(main.direction.x > 900_000, "{:?}", main.direction);
-        // On the loop's by its near end, passing trains back.
-        assert_eq!(back.edge.ends.a, nodes[k].at.pos());
-        assert_eq!(back.edge.ends.b, v[1].pos);
-        assert_eq!(back.left, !FORWARD_LEFT);
-        assert!(P::of(back.at).flat_distance(nodes[k].at) > 60.0);
         // A short line has none, nor one whose middle is all built about.
         let (c, d) = (p(0.0, 0.0), p(1_500.0, 0.0));
         let short = flat(c, d, |_, _| false);

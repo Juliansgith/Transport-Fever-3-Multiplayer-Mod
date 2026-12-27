@@ -109,7 +109,13 @@ pub use session::{Begin, Game, Load, Notice, SaveOrder, Session, SessionError, S
 /// 44 adds directional bus path queries ([`ai::AiQuestion::BusRoute`]).
 /// 45 checks short stretches of a railway and their exit signals
 /// ([`ai::AiQuestion::RailPath`]).
-pub const BRIDGE_VERSION: u32 = 45;
+/// 46 adds the driver's current prices and station and depot upkeep
+/// ([`ai::AiCompany::infrastructure`]).
+/// 47 carries a large survey in bounded parts on the local link.
+/// 48 adds local travel, consumption, stock and shipments by cargo
+/// and identifies individual industry catchments on the local link.
+/// 49 adds each output's current delivery target ([`ai::AiOutput::delivery_seconds`]).
+pub const BRIDGE_VERSION: u32 = 49;
 /// Most servers the room list names ([`LobbyRoomList::servers`]).
 pub const MAX_LOBBY_SERVERS: usize = 8;
 /// The link name the agent creates and the hook opens, unless told
@@ -764,12 +770,16 @@ pub enum ToAgent {
         id: u32,
         answer: Result<ai::AiAnswer, Text<256>>,
     },
+    /// A large answer in several frames, never an action.
+    AiAnswerPart(ai::AnswerPart),
 }
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
     #[error("the message is {0} bytes, over the {MAX_MESSAGE}-byte limit")]
     TooLarge(usize),
+    #[error("incomplete or inconsistent AI answer")]
+    AnswerParts,
     #[error("the message does not decode: {0}")]
     Malformed(#[from] postcard::Error),
     #[error("the peer speaks bridge version {0}, not {BRIDGE_VERSION}")]

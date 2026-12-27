@@ -972,70 +972,67 @@ end
 -- float rounding of the edges' boxes.
 local NEAR_MARGIN = 2
 
--- The existing edges whose boxes reach within `reach` of `p` horizontally,
--- at any height, as the engine's octree holds them: their ids, each once;
--- nil where this game has no octree to ask or it did not answer. Only ids
--- are collected in the engine's callback (tpf3mp/lanes.lua, spatial): a
--- Lua error there is fatal.
-local function edgesNear(p, reach)
+-- Collect only IDs in the octree callback. A Lua error there is
+-- fatal. Inspect components after the engine has finished walking.
+local function entitiesNear(p, reach)
 	local octree = api.engine.system and api.engine.system.octreeSystem
 	if not (octree and octree.findIntersectingEntities and api.type.Box3) then return nil end
 	local found = {}
-	local ok, out = pcall(function()
+	local ok = pcall(function()
 		local box = api.type.Box3.new(api.type.Vec3f.new(p[1] - reach, p[2] - reach, -1000000),
 			api.type.Vec3f.new(p[1] + reach, p[2] + reach, 1000000))
 		octree.findIntersectingEntities(box, function(e) found[#found + 1] = e end)
-		local edges, seen = {}, {}
-		for _, e in ipairs(found) do
-			if not seen[e] then
-				seen[e] = true
-				if api.engine.getComponent(e, api.type.ComponentType.BASE_EDGE) then edges[#edges + 1] = e end
-			end
-		end
-		return edges
 	end)
-	if not ok then return nil end
-	return out
+	if ok then return found end
 end
 
--- The nodes of `network` within `tol` of `p` horizontally, as readNodes
--- gives them, found through the engine's octree instead of every node of
--- the network (2026-10-16: a late game's street network took 130-150 ms to
--- read whole in the GUI, once for each preview of another player's road,
--- several a second). Every node of the network has an edge of it, which
--- runs through the node's position, so the edges the octree finds there
--- (edgesNear) name such nodes at one of their ends; each is then read
--- afresh, as readNodes reads it, and kept where it is near enough. Nil
--- where the octree cannot say: then the caller reads them all. For
--- previews only (nodesOfNetwork).
+-- Local network nodes for previews and rail alignment checks.
+-- A failed read leaves the choice of fallback to the caller.
 local function nodesNear(network, p, tol)
 	local t0 = costs and clock()
-	local ids = edgesNear(p, tol + NEAR_MARGIN)
+	-- For AI street previews the box can include the node itself
+	-- without any of its edges (405 of 2,058 endpoints on 40464).
+	-- Consider both sources together so a tie still fails closed.
+	local direct = dry and acting and acting.aiVerdict and network == "Street"
+	local ids = entitiesNear(p, tol + NEAR_MARGIN)
 	if ids == nil then return nil end
+	local edges = 0
 	local ok, nodes = pcall(function()
 		local C = api.type.ComponentType
 		local streets = api.engine.system.streetSystem
 		local seen, out = {}, {}
-		for _, e in ipairs(ids) do
-			local edge = api.engine.getComponent(e, C.BASE_EDGE)
-			for _, node in ipairs(edge and { edge.node0, edge.node1 } or {}) do
-				if not seen[node] then
-					seen[node] = true
-					local segments
-					if network == "Track" then segments = streets.getNodeTrackSegments(node)
-					else segments = streets.getNodeStreetSegments(node) end
-					local c = segments and #segments > 0 and api.engine.getComponent(node, C.BASE_NODE)
-					if c and c.position then
-						local pos = arr(c.position)
-						local dx, dy = pos[1] - p[1], pos[2] - p[2]
-						if dx * dx + dy * dy <= tol * tol then out[#out + 1] = { id = node, pos = pos } end
-					end
+		local function add(node, known)
+			if seen[node] then return end
+			seen[node] = true
+			local segments
+			if network == "Track" then segments = streets.getNodeTrackSegments(node)
+			else segments = streets.getNodeStreetSegments(node) end
+			if not segments or #segments == 0 then return end
+			local c = known or api.engine.getComponent(node, C.BASE_NODE)
+			if c and c.position then
+				local pos = arr(c.position)
+				local dx, dy = pos[1] - p[1], pos[2] - p[2]
+				if dx * dx + dy * dy <= tol * tol then out[#out + 1] = { id = node, pos = pos } end
+			end
+		end
+		local read = {}
+		for _, id in ipairs(ids) do
+			if not read[id] then
+				read[id] = true
+				local edge = api.engine.getComponent(id, C.BASE_EDGE)
+				if edge then
+					edges = edges + 1
+					add(edge.node0)
+					add(edge.node1)
+				elseif direct and not seen[id] then
+					local node = api.engine.getComponent(id, C.BASE_NODE)
+					if node and node.position then add(id, node) end
 				end
 			end
 		end
 		return out
 	end)
-	spend("near " .. tostring(network), t0, #ids)
+	spend("near " .. tostring(network), t0, edges)
 	if not ok then return nil end
 	return nodes
 end
@@ -1060,10 +1057,9 @@ local function nodesOfNetwork(network, index)
 		end
 		if all == nil then
 			-- An AI player's verdicts share one whole read a while
-			-- (tpf3mp/ai.lua, `nodeCache`): the octree misses a node often
-			-- enough that a verdict read the whole network nearly every time,
-			-- holding the driving game's frame for 26 to 71 ms (2026-10-30,
-			-- two games). A node gone since only makes a verdict refuse.
+			-- (tpf3mp/ai.lua, `nodeCache`). This is still needed if the
+			-- octree missed both the node and its edges. A node gone
+			-- since can make a preview fail.
 			local cache = dry and acting and acting.nodeCache
 			all = cache and cache[network] or nil
 			if all == nil then

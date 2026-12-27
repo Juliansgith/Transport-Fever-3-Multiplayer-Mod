@@ -21,15 +21,15 @@ use tpf3mp_bridge::ai::{AiAnswer, AiAsk};
 use tpf3mp_proto::{AiSeat, IntentRejection, Payload, PlayerId, Text};
 use tracing::{error, info, warn};
 
-/// How often a seat's memo goes to the room while it changes.
-const MEMO_EVERY: Duration = Duration::from_secs(30);
+/// Even seven changing seats fit the server's burst of eight and two
+/// memos per second. A handover can happen during a single purchase.
+const MEMO_EVERY: Duration = Duration::from_secs(5);
+/// Idle seats need not serialize the entire network on every poll.
+const MEMO_CHECK: Duration = Duration::from_secs(1);
 /// How long a seat handed to this game waits before its mind looks: the
 /// room hands seats to a game that keeps up with it, which may have loaded
 /// the room's world a moment ago and still be replaying turns.
 const SETTLE_IN: Duration = Duration::from_secs(5);
-/// Stagger opening surveys to spread the driver's work. Opponents
-/// observe only the published world, never one another's proposed lines.
-const FIRST_LINES_APART: Duration = Duration::from_secs(20);
 /// How often the minds' thread looks at them while nothing comes in.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
 
@@ -57,6 +57,7 @@ pub(crate) trait Mind: Send {
     fn memo(&self) -> Vec<u8>;
     /// Opens its first line no sooner than `until`.
     fn first_line_after(&mut self, _until: Instant) {}
+    fn set_ai_competition(&mut self, _competing: bool) {}
 }
 
 impl Mind for Brain {
@@ -82,6 +83,10 @@ impl Mind for Brain {
 
     fn first_line_after(&mut self, until: Instant) {
         Brain::first_line_after(self, until);
+    }
+
+    fn set_ai_competition(&mut self, competing: bool) {
+        Brain::set_ai_competition(self, competing);
     }
 }
 
@@ -117,11 +122,13 @@ enum ToMinds {
 struct Seat {
     seat: AiSeat,
     mind: Box<dyn Mind>,
+    /// An opening starts only once the driver can see the live world.
+    first: Option<Instant>,
     /// Its actions sent, as the room counts them.
     seq: u64,
-    /// Its memo as last sent, and when.
+    /// Its memo as last sent, and when to check again.
     memo: Vec<u8>,
-    memo_at: Option<Instant>,
+    check_memo: Option<Instant>,
 }
 
 /// The minds and their questions, on the minds' thread.
@@ -140,8 +147,7 @@ impl Minds {
     /// new one, from its memo; a seat no longer handed over is let go.
     fn drive(&mut self, seats: Vec<AiSeat>) {
         let mut kept = Vec::new();
-        let now = Instant::now();
-        for (nth, seat) in seats.into_iter().enumerate() {
+        for seat in seats {
             match self.seats.iter().position(|s| s.seat.player == seat.player) {
                 Some(index) => {
                     let mut known = self.seats.swap_remove(index);
@@ -149,21 +155,23 @@ impl Minds {
                     kept.push(known);
                 }
                 None => {
-                    let mut mind = (self.make)(&seat);
-                    // Each seat's first line a while after the one before
-                    // its own in the room's list (`Brain::first_line_after`).
-                    mind.first_line_after(
-                        now + FIRST_LINES_APART * u32::try_from(nth).unwrap_or(0),
-                    );
+                    let mind = (self.make)(&seat);
                     kept.push(Seat {
+                        first: None,
                         memo: mind.memo(),
                         mind,
                         seat,
                         seq: 0,
-                        memo_at: None,
+                        check_memo: None,
                     });
                 }
             }
+        }
+        // The driver receives the public AI roster. Each mind needs
+        // only the presence of competition, including on a handover.
+        let competing = kept.len() > 1;
+        for seat in &mut kept {
+            seat.mind.set_ai_competition(competing);
         }
         self.seats = kept;
         let driven: Vec<PlayerId> = self.seats.iter().map(|s| s.seat.player).collect();
@@ -174,6 +182,33 @@ impl Minds {
     fn answer(&mut self, id: u32, answer: Result<AiAnswer, Text<256>>) -> Option<AiOut> {
         let player = self.asked.remove(&id)?;
         let seat = self.seats.iter_mut().find(|s| s.seat.player == player)?;
+        // The rig can record the same observations the mind already
+        // asked for without another game read or any extra frame work.
+        if tracing::enabled!(target: "tpf3mp_agent::ai::books", tracing::Level::DEBUG)
+            && let Ok(AiAnswer::Company(c)) = &answer
+            && let Some(company) = c.company
+        {
+            tracing::debug!(target: "tpf3mp_agent::ai::books",
+                company, year = c.year, cash = c.money,
+                debt = c.owed.iter().map(|l| l.remaining).sum::<i64>(),
+                payment = c.owed.iter().map(|l| l.payment).sum::<i64>(),
+                line_net = c.lines.iter().map(|l| l.profit).sum::<i64>(),
+                upkeep = c.infrastructure.map_or(0, |i| i.annual),
+                lines = c.lines.len(), vehicles = c.vehicles.len(),
+                depots = c.depots.len(), stations = c.stations.len(),
+                ai = seat.seat.name.as_str(), "accounts");
+            if c.loans == 0 && c.lines.is_empty() {
+                tracing::debug!(target: "tpf3mp_agent::ai::books", company, offers = ?c.offers, "bank");
+            }
+            for line in c.lines.iter() {
+                tracing::debug!(target: "tpf3mp_agent::ai::books",
+                    company, line = line.id.0, name = line.name.as_str(),
+                    vehicles = line.vehicles.len(), stops = line.stops.len(),
+                    profit = line.profit, fares = ?line.income, recent = ?line.recent,
+                    load = line.load, waiting = line.waiting, round = line.round,
+                    problems = line.problems, "service");
+            }
+        }
         let out = seat.mind.answered(
             answer.map_err(|why| why.as_str().to_owned()),
             Instant::now(),
@@ -225,7 +260,15 @@ impl Minds {
         if !self.ready {
             return out;
         }
+        let mut next = now;
         for seat in &mut self.seats {
+            // Do not let a long load spend the whole stagger. A new
+            // arrival also need not wait for established rivals again.
+            let first = *seat.first.get_or_insert_with(|| {
+                seat.mind.first_line_after(next);
+                next
+            });
+            next = now.max(first + tpf3mp_ai::Profile::of(seat.seat.difficulty).opening_lead());
             if let Some(want) = seat.mind.poll(now, self.speed) {
                 out.push(Self::hand_on(
                     &mut self.asked,
@@ -237,16 +280,16 @@ impl Minds {
             for line in seat.mind.take_said() {
                 info!(ai = seat.seat.name.as_str(), "{line}");
             }
+            if seat.check_memo.is_some_and(|at| now < at) {
+                continue;
+            }
+            seat.check_memo = Some(now + MEMO_CHECK);
             let memo = seat.mind.memo();
-            let due = seat
-                .memo_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= MEMO_EVERY);
             if memo != seat.memo
-                && due
                 && let Ok(payload) = Payload::new(memo.clone())
             {
                 seat.memo = memo;
-                seat.memo_at = Some(now);
+                seat.check_memo = Some(now + MEMO_EVERY);
                 out.push(AiOut::Memo {
                     seat: seat.seat.player,
                     memo: payload,
@@ -451,6 +494,7 @@ mod tests {
             company: founded,
             money: 1_000_000,
             year: 1925,
+            infrastructure: None,
             stations: BoundedVec::default(),
             depots: BoundedVec::default(),
             lines: BoundedVec::default(),
@@ -635,7 +679,10 @@ mod tests {
     }
 
     /// A mind that keeps when it may open its first line.
-    struct FirstLine(std::sync::Arc<std::sync::Mutex<Vec<Instant>>>);
+    struct FirstLine {
+        starts: std::sync::Arc<std::sync::Mutex<Vec<Instant>>>,
+        competition: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
 
     impl Mind for FirstLine {
         fn poll(&mut self, _now: Instant, _speed: u16) -> Option<Out> {
@@ -657,16 +704,131 @@ mod tests {
         }
 
         fn first_line_after(&mut self, until: Instant) {
-            self.0.lock().unwrap().push(until);
+            self.starts.lock().unwrap().push(until);
         }
+
+        fn set_ai_competition(&mut self, competing: bool) {
+            self.competition.lock().unwrap().push(competing);
+        }
+    }
+
+    #[test]
+    fn idle_minds_skip_memo_encoding_and_changes_reach_the_next_driver() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed},
+        };
+
+        struct Notes(Arc<AtomicU8>, Arc<AtomicUsize>);
+        impl Mind for Notes {
+            fn poll(&mut self, _: Instant, _: u16) -> Option<Out> {
+                None
+            }
+            fn answered(&mut self, _: Result<AiAnswer, String>, _: Instant) -> Option<Out> {
+                None
+            }
+            fn rejected(&mut self, _: IntentRejection, _: Instant) {}
+            fn take_said(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn memo(&self) -> Vec<u8> {
+                self.1.fetch_add(1, Relaxed);
+                vec![self.0.load(Relaxed)]
+            }
+        }
+
+        let revision = Arc::new(AtomicU8::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (r, n) = (revision.clone(), reads.clone());
+        let mut driver = Minds {
+            make: Box::new(move |_| Box::new(Notes(r.clone(), n.clone()))),
+            seats: Vec::new(),
+            asked: HashMap::new(),
+            next_id: 0,
+            speed: 100,
+            ready: true,
+        };
+        let seats = tpf3mp_proto::MAX_AI_SEATS;
+        driver.drive(
+            (0..seats)
+                .map(|id| seat(u32::try_from(id).unwrap()))
+                .collect(),
+        );
+        let start = Instant::now();
+        for n in 0..100 {
+            assert!(driver.tick(start + LOOK_EVERY * n).is_empty());
+        }
+        let idle_reads = reads.load(Relaxed);
+        revision.store(1, Relaxed);
+        let sent = start + Duration::from_secs(1);
+        assert_eq!(driver.tick(sent).len(), seats);
+        for n in 1..500 {
+            revision.store(if n < 250 { 2 } else { 3 }, Relaxed);
+            assert!(driver.tick(sent + LOOK_EVERY * n).is_empty());
+        }
+        let expected = Payload::new(vec![3]).unwrap();
+        let latest = driver.tick(sent + Duration::from_secs(5));
+        assert_eq!(latest.len(), seats);
+        assert!(
+            latest
+                .iter()
+                .all(|out| matches!(out, AiOut::Memo { memo, .. } if memo == &expected))
+        );
+        assert!(idle_reads <= seats * 2, "{idle_reads} idle encodes");
+        assert!(reads.load(Relaxed) <= idle_reads + seats * 2);
+    }
+
+    #[test]
+    fn the_initial_survey_gives_the_preceding_company_time_to_build() {
+        use std::sync::{Arc, Mutex};
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let copy = starts.clone();
+        let mut driver = Minds {
+            make: Box::new(move |_: &AiSeat| -> Box<dyn Mind> {
+                Box::new(FirstLine {
+                    starts: copy.clone(),
+                    competition: Arc::default(),
+                })
+            }),
+            seats: Vec::new(),
+            asked: HashMap::new(),
+            next_id: 0,
+            speed: 100,
+            ready: false,
+        };
+        let mut easy = seat(0);
+        easy.difficulty = AiDifficulty::Easy;
+        let mut normal = seat(1);
+        normal.difficulty = AiDifficulty::Normal;
+        driver.drive(vec![easy, normal, seat(2)]);
+        let playable = Instant::now() + Duration::from_secs(300);
+        driver.tick(playable - Duration::from_secs(1));
+        assert!(starts.lock().unwrap().is_empty(), "still loading the map");
+        driver.ready = true;
+        driver.tick(playable);
+        let at = starts.lock().unwrap().clone();
+        assert_eq!(at[0], playable);
+        assert_eq!(at[1] - at[0], Duration::from_secs(170));
+        assert_eq!(at[2] - at[1], Duration::from_secs(60));
+
+        // A later arrival need not wait for established rivals again.
+        driver.drive(vec![seat(0), seat(1), seat(2), seat(3)]);
+        let later = playable + Duration::from_secs(420);
+        driver.tick(later);
+        assert_eq!(starts.lock().unwrap()[3], later);
     }
 
     #[test]
     fn the_rooms_ai_seats_open_their_first_lines_apart() {
         let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let shared = kept.clone();
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let competition = updates.clone();
         let mut driver = AiDriver::with_minds(Box::new(move |_: &AiSeat| -> Box<dyn Mind> {
-            Box::new(FirstLine(shared.clone()))
+            Box::new(FirstLine {
+                starts: shared.clone(),
+                competition: competition.clone(),
+            })
         }));
         driver.drive(vec![seat(0), seat(1), seat(2)]);
         // Made on the minds' thread.
@@ -677,8 +839,8 @@ mod tests {
         }
         let at = kept.lock().unwrap().clone();
         assert_eq!(at.len(), 3);
-        assert_eq!(at[1] - at[0], FIRST_LINES_APART);
-        assert_eq!(at[2] - at[0], FIRST_LINES_APART * 2);
+        assert_eq!(at[1] - at[0], Duration::from_secs(30));
+        assert_eq!(at[2] - at[0], Duration::from_secs(60));
         // A seat it drives already keeps its time.
         driver.drive(vec![seat(0), seat(1), seat(2)]);
         let end = Instant::now() + Duration::from_millis(200);
@@ -686,6 +848,17 @@ mod tests {
             driver.tick(100, true);
             thread::sleep(Duration::from_millis(2));
         }
+        assert_eq!(kept.lock().unwrap().len(), 3);
+        driver.drive(vec![seat(0)]);
+        let end = Instant::now() + Duration::from_secs(5);
+        while updates.lock().unwrap().len() < 7 && Instant::now() < end {
+            driver.tick(100, true);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            *updates.lock().unwrap(),
+            [true, true, true, true, true, true, false]
+        );
         assert_eq!(kept.lock().unwrap().len(), 3);
     }
 }

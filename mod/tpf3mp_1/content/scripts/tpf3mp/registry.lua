@@ -192,6 +192,18 @@ function registry.id(reg, kind, entity)
 	return nil
 end
 
+-- For a batch of lookups in one read. Same first binding as id().
+-- This is a local snapshot. Never cache it across registry updates.
+function registry.byEntity(reg, kind)
+	local r = reg and reg[kind]
+	local ids = {}
+	for _, pair in ipairs(r and r.bound or {}) do
+		local e = pair[2]
+		if e ~= nil and ids[e] == nil then ids[e] = pair[1] end
+	end
+	return ids
+end
+
 -- The entity of `kind` with canonical id `id`, or nil.
 function registry.entity(reg, kind, id)
 	local r = reg and reg[kind]

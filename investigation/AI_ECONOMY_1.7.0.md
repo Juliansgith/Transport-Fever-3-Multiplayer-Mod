@@ -3,7 +3,8 @@
 Offline Windows run on 2026-12-21. The candidate kept cash nonnegative
 in **90 of 90** starts at 1×. The comparison build did so in **84 of 90**.
 We used the same synthetic economy on both builds. This tests the AI's
-decisions. Profitability in an ordinary game on Steam 40464 remains open.
+decisions. The [network follow-up](AI_NETWORKS_1.7.0.md) covers
+competitive starts, including real games on Steam build 40464.
 
 ## What changed in play
 
@@ -173,7 +174,7 @@ after a delivery, on both builds.
 
 ## Game checks still needed
 
-When game testing is authorized, follow the [local rig guide](../docs/GAME_TESTING.md).
+Follow the [local rig guide](../docs/GAME_TESTING.md) for additional maps.
 Start from ordinary new games with no gifted money or infrastructure.
 Record monthly cash, debt, delivered freight, actual round times and
 running costs. Inspect both directions at bus stops, walking access,

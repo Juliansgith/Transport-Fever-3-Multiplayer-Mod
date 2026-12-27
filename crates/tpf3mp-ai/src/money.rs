@@ -32,9 +32,14 @@ pub struct Opening {
 }
 
 impl Opening {
-    #[allow(clippy::cast_precision_loss)]
     pub fn reserve(self, company: &AiCompany) -> f64 {
-        let books = Books::of(company);
+        self.reserve_with(company, Books::of(company))
+    }
+
+    /// The same company survey can price many routes. Total its
+    /// income and payments only once for the survey.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn reserve_with(self, company: &AiCompany, books: Books) -> f64 {
         let month = if company.month > 0 {
             f64::from(company.month) / 1000.0
         } else {
@@ -82,8 +87,8 @@ pub const REPAY_SPARE: i64 = 3_000_000;
 /// Its money a month, from what the game says of its company.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Books {
-    /// What its lines earn a month, their running costs taken off: their
-    /// profit over the last twelve months, a twelfth of it.
+    /// One twelfth of the lines' trailing profit less the current
+    /// annual station and depot charges, billed outside those lines.
     pub earning: i64,
     /// What its loans take a month: each one's payment.
     pub owing: i64,
@@ -92,8 +97,18 @@ pub struct Books {
 impl Books {
     pub fn of(company: &AiCompany) -> Self {
         Self {
-            earning: company.lines.iter().map(|l| l.profit).sum::<i64>() / 12,
-            owing: company.owed.iter().map(|l| l.payment).sum(),
+            earning: company
+                .lines
+                .iter()
+                .map(|l| l.profit)
+                .fold(0_i64, i64::saturating_add)
+                .saturating_sub(company.infrastructure.map_or(0, |i| i.annual.max(0)))
+                / 12,
+            owing: company
+                .owed
+                .iter()
+                .map(|l| l.payment.max(0))
+                .fold(0_i64, i64::saturating_add),
         }
     }
 
@@ -102,7 +117,96 @@ impl Books {
     /// payments alone left the long run's AIs spending what their losing
     /// lines then took, below nothing (2026-10-31).
     pub fn cushion(&self) -> i64 {
-        (self.owing + (-self.earning).max(0)) * CUSHION_MONTHS
+        self.owing
+            .saturating_add(self.earning.saturating_neg().max(0))
+            .saturating_mul(CUSHION_MONTHS)
+    }
+
+    /// One month of actual line and facility bills plus the next
+    /// instalments. Fares are received on arrival and may be late.
+    pub(crate) fn month_of_bills(self, company: &AiCompany) -> i64 {
+        self.owing.saturating_add(Self::month_of_costs(company))
+    }
+
+    fn month_of_costs(company: &AiCompany) -> i64 {
+        let fees = company.infrastructure.map_or(0, |i| i.annual.max(0));
+        let annual = company.lines.iter().fold(fees, |sum, l| {
+            let spent = l.income.unwrap_or(0).saturating_sub(l.profit).max(0);
+            sum.saturating_add(spent)
+        });
+        annual / 12 + i64::from(annual % 12 != 0)
+    }
+
+    /// Cash to get through each of the next twelve months without
+    /// another fare. Repaying the bank leaves every operating bill
+    /// intact. A newly debt-free company can still run out of cash
+    /// between clustered arrivals.
+    pub(crate) fn bills_before_fares(company: &AiCompany) -> [i64; 12] {
+        let mut bills = [0; 12];
+        let running = Self::month_of_costs(company);
+        let mut due = 0_i64;
+        for (i, total) in (0_u32..).zip(&mut bills) {
+            due = due.saturating_add(running);
+            for l in company.owed.iter() {
+                if l.months_left == 0 || l.months_left > i {
+                    due = due.saturating_add(l.payment.max(0));
+                }
+            }
+            *total = due;
+        }
+        bills
+    }
+
+    /// A temporary dip under the borrowing threshold need not trigger
+    /// a long loan. Require both the annual and recent run rate, and
+    /// enough cash to get through the next month without any fares.
+    pub(crate) fn recovers(self, company: &AiCompany, threshold: i64) -> bool {
+        if company.lines.is_empty()
+            || usize::from(company.loans) != company.owed.len()
+            || company.lines.iter().any(|line| line.income.is_none())
+            || company.money < self.month_of_bills(company)
+        {
+            return false;
+        }
+        let Some(recent) = Self::recent(company) else {
+            return false;
+        };
+        let surplus = self.earning.min(recent).saturating_sub(self.owing);
+        surplus > 0 && company.money.saturating_add(surplus) >= threshold
+    }
+
+    /// The last three months after facility bills, per month.
+    fn recent(company: &AiCompany) -> Option<i64> {
+        let quarter = company
+            .lines
+            .iter()
+            .try_fold(0i64, |sum, l| Some(sum.saturating_add(l.recent?)))?;
+        let fees = company.infrastructure.map_or(0, |i| i.annual.max(0));
+        Some((quarter / 3).saturating_sub(fees / 12))
+    }
+
+    /// Largest cumulative gap between receipts and monthly payments
+    /// over the year ahead, assuming current earnings continue. Later
+    /// surpluses cannot pay instalments already due.
+    pub(crate) fn annual_shortfall(self, company: &AiCompany) -> i64 {
+        if self.covered() {
+            return 0;
+        }
+        let mut gap = 0_i64;
+        for month in 1..=12 {
+            let due = company
+                .owed
+                .iter()
+                .filter(|l| l.months_left == 0 || l.months_left >= month)
+                .map(|l| l.payment)
+                .fold(0_i64, i64::saturating_add);
+            // The instalments can only decrease.
+            if due <= self.earning {
+                break;
+            }
+            gap = gap.saturating_add(due.saturating_sub(self.earning));
+        }
+        gap
     }
 
     /// Whether what its lines earn covers what its loans take.
@@ -137,17 +241,23 @@ pub fn offer_to_take(
     big: bool,
     cover: f64,
 ) -> Option<LoanTerms> {
-    let starting = company.lines.is_empty() && company.owed.is_empty();
-    if starting && let Some(offer) = start_loan(company) {
-        return Some(offer);
+    if usize::from(company.loans) != company.owed.len() {
+        return None;
     }
-    let spare = books.earning - books.owing;
-    let fits = |o: &&LoanTerms| {
-        if starting {
-            return true;
+    if company.lines.is_empty() && company.owed.is_empty() {
+        // Closing the last line after a loss does not turn an
+        // overdraft into a fresh company with starting credit.
+        if company.money < 0 {
+            return None;
         }
+        // No usable opening offer means wait. Falling through to the
+        // ordinary size preference used to bypass every term check.
+        return start_loan(company);
+    }
+    let spare = books.earning.saturating_sub(books.owing);
+    let fits = |o: &&LoanTerms| {
         #[allow(clippy::cast_precision_loss)]
-        payment(o, company.month).is_some_and(|p| spare as f64 >= cover * p as f64)
+        payment(o, company.month).is_some_and(|p| p > 0 && spare as f64 >= cover * p as f64)
     };
     let fitting = company.offers.iter().filter(fits);
     if big {
@@ -186,7 +296,9 @@ fn start_loan(company: &AiCompany) -> Option<LoanTerms> {
     let long: Vec<&LoanTerms> = company
         .offers
         .iter()
-        .filter(|o| o.duration / month >= START_MONTHS)
+        .filter(|o| {
+            o.duration / month >= START_MONTHS && payment(o, company.month).is_some_and(|p| p > 0)
+        })
         .collect();
     let cheapest = |list: &mut dyn Iterator<Item = &&LoanTerms>| {
         list.min_by_key(|o| (o.percentage, o.amount))
@@ -211,17 +323,122 @@ fn start_loan(company: &AiCompany) -> Option<LoanTerms> {
         .or_else(|| cheapest(&mut long.iter()))
 }
 
-/// The loan to pay back early, if any: the dearest whose whole remainder
-/// its cash covers beyond its cushion by [`REPAY_SPARE`], while its lines
-/// cover its loans.
+/// Rival startups can initially chase the same travellers. Compare the
+/// surplus needed to pay for two lines and the full fee after allowing
+/// one year for construction and the first receipts. Unspent principal
+/// is available for repayments. Never count it as income.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn contested_start(
+    company: &AiCompany,
+    usual: LoanTerms,
+    opening: f64,
+    priced_network: bool,
+) -> LoanTerms {
+    let month = i64::from(company.month);
+    if month == 0 || !company.lines.is_empty() || company.loans != 0 || !company.owed.is_empty() {
+        return usual;
+    }
+    let hurdle = |terms: &LoanTerms, spend: f64| {
+        let fee = terms.amount as f64 * terms.percentage as f64 / 1e6;
+        (spend + fee) / (terms.duration as f64 / month as f64 - 12.0).max(1.0)
+    };
+    // A longer term can cost more per month and still be safer, but
+    // the initial cash has to cover both lines *and* those first twelve
+    // instalments. Bound larger loans and fees even in modded markets.
+    let target = hurdle(&usual, opening);
+    // Some later starts only offer long terms above 40 million.
+    // The full fee must still be worth paying if a rival takes our
+    // second market and we only open one line.
+    let small = hurdle(&usual, opening * 0.5);
+    company
+        .offers
+        .iter()
+        .filter(|o| {
+            (START_NEED / 2..=60_000_000).contains(&o.amount)
+                && (o.amount <= 40_000_000 || (priced_network && hurdle(o, opening * 0.5) < small))
+                && (START_MONTHS..=24 * 12).contains(&(o.duration / month))
+                && (0..=120_000).contains(&o.percentage)
+                && payment(o, company.month)
+                    .is_some_and(|p| p > 0 && o.amount as f64 >= opening + 12.0 * p as f64)
+                && hurdle(o, opening) < target
+        })
+        .min_by(|a, b| {
+            hurdle(a, opening)
+                .total_cmp(&hurdle(b, opening))
+                .then(a.amount.cmp(&b.amount))
+        })
+        .cloned()
+        .unwrap_or(usual)
+}
+
+/// A small, mature fleet can cost much less than the usual 3 million
+/// spare. Clear the last debt if the fee still to pay exceeds a full
+/// year of operating costs, the company can keep that year in the bank
+/// and both recent and annual earnings are positive. Never use a few
+/// months of partial running costs to price a full year.
+fn retire_expensive_debt(c: &AiCompany, loan: &tpf3mp_bridge::ai::AiLoan) -> bool {
+    let year = Books::month_of_costs(c).saturating_mul(12);
+    year > 0
+        && loan.months_left > 0
+        && loan.terms.percentage > 0
+        && c.money.saturating_sub(loan.remaining) >= year
+        && loan
+            .payment
+            .saturating_mul(i64::from(loan.months_left))
+            .saturating_sub(loan.remaining)
+            > year
+        && Books::recent(c).is_some_and(|net| net > 0)
+        && proven_fleet(c)
+}
+
+/// Line assignments and vehicle details can come from different
+/// frames. Match every vehicle once before relying on the smaller
+/// reserve. Parked vehicles have no line journal for their expenses.
+fn proven_fleet(c: &AiCompany) -> bool {
+    if c.vehicles.is_empty() || c.vehicles.iter().any(|v| v.idle || v.age < 12) {
+        return false;
+    }
+    let mut assigned = std::collections::BTreeMap::new();
+    for v in c.vehicles.iter() {
+        let Some(line) = v.line else {
+            return false;
+        };
+        if assigned.insert(v.id.0, line).is_some() {
+            return false;
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    c.lines.iter().all(|l| {
+        seen.insert(l.id.0)
+            && l.income
+                .is_some_and(|income| income >= 0 && income >= l.profit)
+            && l.problems == 0
+            && !l.vehicles.is_empty()
+            && l.vehicles
+                .iter()
+                .all(|v| assigned.remove(&v.0) == Some(l.id))
+    }) && assigned.is_empty()
+}
+
+/// Return the most expensive affordable loan. A profitable company
+/// that can retire its *last* loan still benefits if its earnings fall
+/// short of the instalment. That instalment disappears on repayment.
 pub fn loan_to_repay(company: &AiCompany, books: &Books) -> Option<LoanTerms> {
-    if !books.covered() {
+    if !books.covered() && (books.earning <= 0 || company.owed.len() != 1 || company.loans != 1) {
         return None;
     }
     company
         .owed
         .iter()
-        .filter(|l| company.money - books.cushion() - l.remaining >= REPAY_SPARE)
+        .filter(|l| {
+            l.remaining > 0
+                && (company
+                    .money
+                    .saturating_sub(books.cushion())
+                    .saturating_sub(l.remaining)
+                    >= REPAY_SPARE
+                    || (!books.covered() && retire_expensive_debt(company, l)))
+        })
         .max_by_key(|l| l.terms.percentage)
         .map(|l| l.terms.clone())
 }
@@ -252,6 +469,7 @@ mod tests {
             company: Some(1),
             money,
             year: 1926,
+            infrastructure: None,
             stations: BoundedVec::default(),
             depots: BoundedVec::default(),
             lines: BoundedVec::new(
@@ -294,6 +512,110 @@ mod tests {
     }
 
     #[test]
+    fn one_month_of_bills_includes_unprofitable_lines_the_depot_and_the_loan() {
+        let mut c = company(240_000, &[2_880_000, -240_000], &[(1_200_000, 20_000)]);
+        c.infrastructure = Some(tpf3mp_bridge::ai::AiInfrastructure {
+            annual: 240_000,
+            construction_scale: 1000,
+            maintenance_scale: 1000,
+        });
+        let mut rows = c.lines.into_inner();
+        rows[0].income = Some(4_200_005);
+        rows[0].recent = Some(660_000);
+        rows[1].income = Some(120_000);
+        rows[1].recent = Some(-60_000);
+        c.lines = BoundedVec::new(rows).unwrap();
+        let books = Books::of(&c);
+        // 1,920,005 a year, rounded up to 160,001, and 20,000 due.
+        assert_eq!(books.month_of_bills(&c), 180_001);
+        assert!(books.recovers(&c, 400_000));
+        // The recent surplus is only 160,000 against an annual 180,000 per month.
+        c.money -= 1;
+        assert!(!books.recovers(&c, 400_000));
+        c.money += 1;
+        c.loans = 2;
+        assert!(!books.recovers(&c, 400_000), "one instalment is unknown");
+        c.loans = 1;
+        let mut rows = c.lines.into_inner();
+        rows[0].income = None;
+        c.lines = BoundedVec::new(rows).unwrap();
+        assert!(!books.recovers(&c, 400_000), "operating costs unknown");
+        let mut rows = c.lines.into_inner();
+        rows[0].income = Some(4_200_005);
+        rows[0].recent = None;
+        c.lines = BoundedVec::new(rows).unwrap();
+        assert!(!books.recovers(&c, 400_000), "recent earnings unknown");
+    }
+
+    #[test]
+    fn operating_costs_outlast_the_loan_and_maturities_can_differ() {
+        let mut c = company(520_000, &[120_000], &[(70_000, 40_000), (120_000, 10_000)]);
+        let mut lines = c.lines.into_inner();
+        lines[0].income = Some(480_000);
+        c.lines = BoundedVec::new(lines).unwrap();
+        let mut loans = c.owed.into_inner();
+        loans[0].months_left = 2;
+        loans[1].months_left = 0; // No known maturity, keep its payments.
+        c.owed = BoundedVec::new(loans).unwrap();
+        let bills = Books::bills_before_fares(&c);
+        assert_eq!(&bills[..4], &[80_000, 160_000, 200_000, 240_000]);
+        assert_eq!(bills[11], 560_000);
+        assert_eq!(bills[0], Books::of(&c).month_of_bills(&c));
+    }
+
+    #[test]
+    fn bad_payment_data_cannot_invert_a_cash_reserve() {
+        let c = company(100, &[i64::MIN], &[(i64::MAX, i64::MAX), (i64::MAX, 1)]);
+        let b = Books::of(&c);
+        assert_eq!(b.owing, i64::MAX);
+        assert_eq!(b.cushion(), i64::MAX);
+        assert_eq!(b.month_of_bills(&c), i64::MAX);
+        assert_eq!(Books::bills_before_fares(&c), [i64::MAX; 12]);
+        assert!(offer_to_take(&c, &b, true, 1.0).is_none());
+        let c = company(-5, &[12_000], &[(i64::MAX, i64::MAX)]);
+        assert!(loan_to_repay(&c, &Books::of(&c)).is_none());
+    }
+
+    #[test]
+    fn money_earned_after_the_last_payment_cannot_make_it_on_time() {
+        // Earnings 80k/month. The larger payment ends after four
+        // months. By December the annual total has a 40k shortfall,
+        // but the balance first falls 280k by April.
+        let mut c = company(
+            390_000,
+            &[960_000],
+            &[(400_000, 100_000), (600_000, 50_000)],
+        );
+        let mut owed = c.owed.into_inner();
+        owed[0].months_left = 4;
+        owed[1].months_left = 12;
+        c.owed = BoundedVec::new(owed).unwrap();
+        assert_eq!(Books::of(&c).annual_shortfall(&c), 280_000);
+    }
+
+    #[test]
+    fn four_paying_lines_can_still_fall_short_after_station_and_depot_bills() {
+        // Ordinary 1960 start, month 35. The loan is still due every
+        // month. Four positive line journals hid a real overdraft.
+        let mut c = company(
+            -114_922,
+            &[761_957, 390_479, 22_075, 437_381],
+            &[(1_458_322, 108_334)],
+        );
+        c.infrastructure = Some(tpf3mp_bridge::ai::AiInfrastructure {
+            annual: 448_000,
+            construction_scale: 3_200,
+            maintenance_scale: 3_200,
+        });
+        let books = Books::of(&c);
+        assert_eq!(books.earning, (1_611_892 - 448_000) / 12);
+        assert!(!books.covered());
+        assert_eq!(offer_to_take(&c, &books, true, 1.0), None);
+        c.infrastructure.as_mut().unwrap().annual = 200_000;
+        assert!(Books::of(&c).covered());
+    }
+
+    #[test]
     fn loans_cost_the_two_rounded_shares_shown_in_the_finance_window() {
         assert_eq!(payment(&terms(27_000_000, 144, 10), 121_750), Some(206_250));
         assert_eq!(payment(&terms(61_000_000, 216, 10), 121_750), Some(310_648));
@@ -301,6 +623,18 @@ mod tests {
         assert_eq!(payment(&terms(1_000, 3, 5), 121_750), Some(350));
         assert_eq!(payment(&terms(500_000, 6, 5), 121_750), Some(87_500));
         assert_eq!(payment(&terms(500_000, 6, 5), 0), None, "a month unknown");
+    }
+
+    #[test]
+    fn closing_the_last_line_does_not_make_an_overdraft_a_fresh_start() {
+        let mut c = company(-1, &[], &[]);
+        let offer = |c: &AiCompany| offer_to_take(c, &Books::of(c), false, 3.0);
+        assert!(offer(&c).is_none());
+        c.money = 0;
+        assert!(offer(&c).is_some());
+        // A missing schedule does not make us debt free.
+        c.loans = 1;
+        assert!(offer(&c).is_none());
     }
 
     #[test]
@@ -373,6 +707,64 @@ mod tests {
     }
 
     #[test]
+    fn a_contested_opening_allows_a_year_for_the_first_fares_and_counts_the_full_fee() {
+        let mut c = company(0, &[], &[]);
+        let usual = terms(6_000_000, 36, 3);
+        let patient = terms(23_000_000, 168, 10);
+        let quote = |c: &AiCompany| contested_start(c, usual.clone(), 1_025_334.0, false);
+        // A longer term alone is no reason to pay a higher fee.
+        for candidate in [
+            terms(27_000_000, 72, 10), // too little time to recover its fee
+            terms(6_000_000, 40, 10),  // lower payment, higher required earnings
+            terms(26_000_000, 300, 30),
+            terms(80_000_000, 720, 1),
+        ] {
+            c.offers = BoundedVec::new(vec![usual.clone(), candidate]).unwrap();
+            assert_eq!(quote(&c), usual);
+        }
+        c.offers = BoundedVec::new(vec![usual.clone(), patient.clone()]).unwrap();
+        assert_eq!(quote(&c), patient);
+        // The bank can offer a long term with higher monthly payments.
+        // Its unspent principal can pay the bank during the first year.
+        // A shorter, dear offer must not win on the nominal rate alone.
+        let expensive = terms(25_000_000, 60, 9);
+        let longer = terms(26_000_000, 240, 12);
+        c.offers = BoundedVec::new(vec![expensive.clone(), longer.clone()]).unwrap();
+        assert_eq!(contested_start(&c, expensive, 1_025_334.0, false), longer);
+        let bigger = terms(27_000_000, 144, 10);
+        c.offers = BoundedVec::new(vec![usual.clone(), bigger.clone()]).unwrap();
+        assert!(payment(&bigger, c.month) > payment(&usual, c.month));
+        assert_eq!(quote(&c), bigger);
+        // Conversely a small, long-lived loan can be plenty.
+        let small = terms(3_000_000, 60, 4);
+        c.offers = BoundedVec::new(vec![usual.clone(), small.clone()]).unwrap();
+        assert_eq!(quote(&c), small);
+        c.loans = 1;
+        assert_eq!(quote(&c), usual);
+        c.loans = 0;
+        c.month = 0;
+        assert_eq!(quote(&c), usual);
+    }
+
+    #[test]
+    fn an_unknown_month_or_only_unusable_terms_do_not_trigger_a_fallback_loan() {
+        let mut c = company(0, &[], &[]);
+        let books = Books::of(&c);
+        c.month = 0;
+        assert!(offer_to_take(&c, &books, true, 1.25).is_none());
+        c.month = 121_750;
+        c.offers = BoundedVec::new(vec![
+            terms(5_000_000, 12, 4),
+            terms(0, 120, 0),
+            terms(3_000_000, 60, -1),
+        ])
+        .unwrap();
+        assert!(offer_to_take(&c, &books, false, 2.0).is_none());
+        c.offers = BoundedVec::new(vec![terms(5_000_000, 12, 4)]).unwrap();
+        assert!(offer_to_take(&c, &books, true, 1.25).is_none());
+    }
+
+    #[test]
     fn it_keeps_its_losses_in_hand_as_well_as_its_payments() {
         // Its lines lose 1.2 million a year together, 100,000 a month: four
         // months of that beside four of its loan's 300,000.
@@ -381,6 +773,113 @@ mod tests {
         // Earning, only the payments.
         let earning = company(5_000_000, &[1_200_000], &[(20_000_000, 300_000)]);
         assert_eq!(Books::of(&earning).cushion(), 1_200_000);
+    }
+
+    #[test]
+    fn only_a_proven_fleet_may_retire_its_last_loan_on_a_years_costs() {
+        use tpf3mp_bridge::ai::{AiInfrastructure, AiVehicle};
+        use tpf3mp_proto::action::VehicleId;
+        // The outstanding fee exceeds a year of actual running costs.
+        // Leave that whole year in cash even after paying off the bank.
+        let mut c = company(8_000_000 + 210_000, &[510_000], &[(8_000_000, 175_000)]);
+        c.owed = BoundedVec::new(vec![AiLoan {
+            terms: terms(16_000_000, 96, 5),
+            remaining: 8_000_000,
+            payment: 175_000,
+            months_left: 48,
+        }])
+        .unwrap();
+        c.infrastructure = Some(AiInfrastructure {
+            annual: 60_000,
+            construction_scale: 1000,
+            maintenance_scale: 1000,
+        });
+        let mut l = c.lines[0].clone();
+        l.income = Some(660_000);
+        l.recent = Some(100_000);
+        l.vehicles = BoundedVec::new(vec![VehicleId(7)]).unwrap();
+        c.lines = BoundedVec::new(vec![l.clone()]).unwrap();
+        let v = AiVehicle {
+            id: VehicleId(7),
+            line: Some(l.id),
+            model: Text::new("bus.mdl").unwrap(),
+            worn: 20,
+            idle: false,
+            age: 12,
+        };
+        c.vehicles = BoundedVec::new(vec![v.clone()]).unwrap();
+        let retires = |c: &AiCompany| loan_to_repay(c, &Books::of(c)).is_some();
+        assert!(retires(&c));
+        c.money -= 1;
+        assert!(!retires(&c));
+        c.money += 1;
+        for weak in [
+            AiLine {
+                income: None,
+                ..l.clone()
+            },
+            AiLine {
+                recent: Some(14_000),
+                ..l.clone()
+            },
+            AiLine {
+                problems: 1,
+                ..l.clone()
+            },
+        ] {
+            c.lines = BoundedVec::new(vec![weak]).unwrap();
+            assert!(!retires(&c));
+        }
+        // A vehicle can disappear from the second half of a sliced
+        // report, or be awaiting assignment in the depot. Neither
+        // supplies a full year of costs to the listed line.
+        c.lines = BoundedVec::new(vec![AiLine {
+            vehicles: BoundedVec::new(vec![v.id, VehicleId(8)]).unwrap(),
+            ..l.clone()
+        }])
+        .unwrap();
+        assert!(!retires(&c));
+        c.lines = BoundedVec::new(vec![l]).unwrap();
+        for other in [
+            AiVehicle {
+                id: VehicleId(8),
+                ..v.clone()
+            },
+            AiVehicle {
+                line: Some(LineId(4)),
+                ..v.clone()
+            },
+            AiVehicle {
+                idle: true,
+                line: None,
+                ..v.clone()
+            },
+        ] {
+            c.vehicles = BoundedVec::new(vec![other]).unwrap();
+            assert!(!retires(&c));
+        }
+        c.vehicles = BoundedVec::new(vec![v.clone(), v.clone()]).unwrap();
+        assert!(!retires(&c));
+        c.vehicles = BoundedVec::new(vec![AiVehicle { age: 11, ..v }]).unwrap();
+        assert!(!retires(&c));
+        c.vehicles = BoundedVec::default();
+        assert!(!retires(&c));
+    }
+
+    #[test]
+    fn retiring_the_last_debt_stops_the_instalments_that_earnings_cannot_yet_cover() {
+        let c = company(19_000_000, &[1_200_000], &[(15_000_000, 150_000)]);
+        assert!(!Books::of(&c).covered());
+        assert!(loan_to_repay(&c, &Books::of(&c)).is_some());
+        // Still leave the entire payment cushion plus the operating reserve.
+        let tight = company(18_500_000, &[1_200_000], &[(15_000_000, 150_000)]);
+        assert!(loan_to_repay(&tight, &Books::of(&tight)).is_none());
+        let several = company(
+            19_000_000,
+            &[1_200_000],
+            &[(15_000_000, 150_000), (1_000_000, 200_000)],
+        );
+        assert!(loan_to_repay(&several, &Books::of(&several)).is_none());
     }
 
     #[test]

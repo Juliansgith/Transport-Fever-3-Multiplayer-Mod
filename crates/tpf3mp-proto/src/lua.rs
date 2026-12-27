@@ -286,29 +286,47 @@ impl De<'_> {
     }
 
     /// The table's values in order, if its keys are exactly 1..=n.
-    fn sequence(&self) -> Result<Vec<&LuaValue>, LuaError> {
+    fn sequence(&self, scale: Scale) -> Result<Seq<'_>, LuaError> {
         let entries = self.table()?;
+        let index = |key: &LuaValue| match *key {
+            LuaValue::Integer(n) => usize::try_from(n).ok(),
+            LuaValue::Number(n) if n.fract() == 0.0 && (1.0..=EXACT).contains(&n) => {
+                Some(n as usize)
+            }
+            _ => None,
+        };
+        // Lua often visits an array in order. Validate *all* keys
+        // before taking that path, including any the visitor may skip.
+        let mut seq = Seq {
+            entries,
+            reordered: None,
+            next: 0,
+            scale,
+        };
+        if entries
+            .iter()
+            .enumerate()
+            .all(|(i, (key, _))| index(key) == Some(i + 1))
+        {
+            return Ok(seq);
+        }
         let mut items: Vec<Option<&LuaValue>> = vec![None; entries.len()];
         for (key, value) in entries {
-            let index = match *key {
-                LuaValue::Integer(n) => usize::try_from(n).ok(),
-                LuaValue::Number(n) if n.fract() == 0.0 && (1.0..=EXACT).contains(&n) => {
-                    Some(n as usize)
-                }
-                _ => None,
-            };
-            let slot = index
-                .filter(|&i| i >= 1 && i <= entries.len())
-                .and_then(|i| items.get_mut(i - 1))
+            let slot = index(key)
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| items.get_mut(i))
                 .ok_or_else(|| LuaError::new("expected a sequence { a, b, ... }"))?;
             if slot.replace(value).is_some() {
                 return Err(LuaError::new("a sequence index given twice"));
             }
         }
-        items
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| LuaError::new("expected a sequence { a, b, ... }"))
+        seq.reordered = Some(
+            items
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| LuaError::new("expected a sequence { a, b, ... }"))?,
+        );
+        Ok(seq)
     }
 
     fn string(&self) -> Result<String, LuaError> {
@@ -424,7 +442,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, LuaError> {
-        visitor.visit_seq(Seq::new(self.sequence()?, Scale::One))
+        visitor.visit_seq(self.sequence(Scale::One)?)
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(
@@ -432,15 +450,15 @@ impl<'de> de::Deserializer<'de> for De<'_> {
         len: usize,
         visitor: V,
     ) -> Result<V::Value, LuaError> {
-        let items = self.sequence()?;
-        if items.len() != len {
+        // A fixed-size array takes its unit from the field that holds it.
+        let seq = self.sequence(self.scale)?;
+        if seq.entries.len() != len {
             return Err(LuaError::new(format!(
                 "expected {len} values, found {}",
-                items.len()
+                seq.entries.len()
             )));
         }
-        // A fixed-size array takes its unit from the field that holds it.
-        visitor.visit_seq(Seq::new(items, self.scale))
+        visitor.visit_seq(seq)
     }
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
@@ -462,26 +480,39 @@ impl<'de> de::Deserializer<'de> for De<'_> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, LuaError> {
-        let mut found: Vec<(&'static str, &LuaValue)> = Vec::new();
+        // A fleet survey has hundreds of small records. Index by
+        // declaration once, instead of sorting every record and looking
+        // up the declaration on every comparison. The schema, never an
+        // incoming key, bounds the scratch space.
+        let mut local = [None; 16];
+        let mut large;
+        let values = if let Some(slice) = local.get_mut(..fields.len()) {
+            slice
+        } else {
+            large = vec![None; fields.len()];
+            large.as_mut_slice()
+        };
         for (key, value) in self.table()? {
             let key = match key {
-                LuaValue::String(bytes) => std::str::from_utf8(bytes).ok(),
+                LuaValue::String(bytes) => Some(bytes.as_slice()),
                 _ => None,
             };
-            let Some(field) = key.and_then(|k| fields.iter().find(|f| **f == k)) else {
-                let shown = key.map_or_else(|| "a non-string key".to_owned(), str::to_owned);
+            let Some(i) = key.and_then(|k| fields.iter().position(|f| f.as_bytes() == k)) else {
+                let shown = key
+                    .and_then(|k| std::str::from_utf8(k).ok())
+                    .unwrap_or("a non-string key");
                 return Err(LuaError::new(format!("{name} has no field {shown}")));
             };
-            if found.iter().any(|(f, _)| f == field) {
-                return Err(LuaError::new(format!("field {field} given twice")));
+            if values[i].replace(value).is_some() {
+                return Err(LuaError::new(format!("field {} given twice", fields[i])));
             }
-            found.push((field, value));
         }
-        // In declaration order, so errors come out the same every time.
-        found.sort_by_key(|(field, _)| fields.iter().position(|f| f == field));
+        // The visitor still sees declaration order, even when keys
+        // arrived out of order or some optional fields were absent.
         visitor.visit_map(Fields {
             owner: name,
-            entries: found.into_iter(),
+            fields,
+            values: values.iter().enumerate(),
             pending: None,
         })
     }
@@ -523,21 +554,10 @@ impl<'de> de::Deserializer<'de> for De<'_> {
 }
 
 struct Seq<'a> {
-    items: std::vec::IntoIter<&'a LuaValue>,
-    len: usize,
+    entries: &'a [(LuaValue, LuaValue)],
+    reordered: Option<Vec<&'a LuaValue>>,
     next: usize,
     scale: Scale,
-}
-
-impl<'a> Seq<'a> {
-    fn new(items: Vec<&'a LuaValue>, scale: Scale) -> Self {
-        Self {
-            len: items.len(),
-            items: items.into_iter(),
-            next: 0,
-            scale,
-        }
-    }
 }
 
 impl<'de> de::SeqAccess<'de> for Seq<'_> {
@@ -547,9 +567,13 @@ impl<'de> de::SeqAccess<'de> for Seq<'_> {
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, LuaError> {
-        let Some(value) = self.items.next() else {
+        let Some((_, entry)) = self.entries.get(self.next) else {
             return Ok(None);
         };
+        let value = self
+            .reordered
+            .as_ref()
+            .map_or(entry, |ordered| ordered[self.next]);
         self.next += 1;
         let index = self.next;
         seed.deserialize(De {
@@ -561,13 +585,14 @@ impl<'de> de::SeqAccess<'de> for Seq<'_> {
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some(self.len)
+        Some(self.entries.len() - self.next)
     }
 }
 
 struct Fields<'a> {
     owner: &'static str,
-    entries: std::vec::IntoIter<(&'static str, &'a LuaValue)>,
+    fields: &'static [&'static str],
+    values: std::iter::Enumerate<std::slice::Iter<'a, Option<&'a LuaValue>>>,
     pending: Option<(&'static str, &'a LuaValue)>,
 }
 
@@ -578,9 +603,10 @@ impl<'de> de::MapAccess<'de> for Fields<'_> {
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, LuaError> {
-        let Some((field, value)) = self.entries.next() else {
+        let Some((index, value)) = self.values.find_map(|(i, &v)| Some((i, v?))) else {
             return Ok(None);
         };
+        let field = self.fields[index];
         self.pending = Some((field, value));
         seed.deserialize(field.into_deserializer()).map(Some)
     }
@@ -1217,6 +1243,85 @@ mod tests {
                 ("resolve", s("Node"))
             ]))),
             "BuildRoad.polyline.vertices[1].resolve: Node needs a value: { Node = ... }"
+        );
+    }
+
+    #[test]
+    fn exact_field_and_index_checks_also_apply_to_out_of_order_tables() {
+        let p = t(vec![("z", n(4.0)), ("x", n(8.0)), ("y", n(5.0))]);
+        assert_eq!(
+            from_lua::<Pos>(&p).unwrap(),
+            Pos {
+                x: 8000,
+                y: 5000,
+                z: 4000
+            }
+        );
+        let bad = t(vec![("z", s("bad")), ("y", n(2.0)), ("x", n(f64::NAN))]);
+        assert!(
+            from_lua::<Pos>(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("x: not a finite number")
+        );
+        let twice = t(vec![("y", n(4.0)), ("x", n(1.0)), ("x", n(2.0))]);
+        assert_eq!(
+            from_lua::<Pos>(&twice).unwrap_err().to_string(),
+            "field x given twice"
+        );
+        let list = LuaValue::Table(vec![
+            (n(3.0), n(3.0)),
+            (LuaValue::Integer(1), n(7.0)),
+            (n(2.0), n(4.0)),
+        ]);
+        assert_eq!(from_lua::<[u8; 3]>(&list).unwrap(), [7, 4, 3]);
+        let dup = LuaValue::Table(vec![(n(1.0), n(4.0)), (LuaValue::Integer(1), n(2.0))]);
+        assert_eq!(
+            from_lua::<Vec<u8>>(&dup).unwrap_err().to_string(),
+            "a sequence index given twice"
+        );
+        for key in [
+            n(1.2),
+            n(f64::INFINITY),
+            n(-1.0),
+            s("1"),
+            LuaValue::Integer(0),
+        ] {
+            let bad = LuaValue::Table(vec![(key, n(3.0))]);
+            assert!(from_lua::<Vec<u8>>(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn large_records_keep_their_optional_fields_in_the_same_slots() {
+        #[derive(serde::Deserialize)]
+        struct Wide {
+            a: u8,
+            b: Option<u8>,
+            c: Option<u8>,
+            d: Option<u8>,
+            e: Option<u8>,
+            f: Option<u8>,
+            g: Option<u8>,
+            h: Option<u8>,
+            i: Option<u8>,
+            j: Option<u8>,
+            k: Option<u8>,
+            l: Option<u8>,
+            m: Option<u8>,
+            n: Option<u8>,
+            o: Option<u8>,
+            p: Option<u8>,
+            q: u8,
+        }
+        let w = from_lua::<Wide>(&t(vec![("q", n(23.0)), ("h", n(17.0)), ("a", n(4.0))])).unwrap();
+        assert_eq!((w.a, w.h, w.q), (4, Some(17), 23));
+        assert!(
+            [
+                w.b, w.c, w.d, w.e, w.f, w.g, w.i, w.j, w.k, w.l, w.m, w.n, w.o, w.p
+            ]
+            .into_iter()
+            .all(|v| v.is_none())
         );
     }
 

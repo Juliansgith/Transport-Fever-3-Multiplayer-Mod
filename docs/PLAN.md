@@ -524,10 +524,12 @@ Dev C:
 
 *Progress, 2026-12-26.* The v1.7.0 candidate includes route finance,
 loaded-train estimates, transfers and competing for visible unmet demand.
-In fast rooms an AI can group plain track orders and later add a
-signalled passing loop to a busy freight line opened on credit.
-See [offline scenarios](../investigation/AI_ECONOMY_1.7.0.md). The real
-multiplayer ladder, ordinary-start playtests and frame budget remain open.
+Normal and Hard can connect bus networks, serve a second freight buyer
+and expand busy railways with verified passing loops. Offline tests
+cover competing firms sharing the same riders and different loan offers.
+[Ordinary starts and network trials](../investigation/AI_NETWORKS_1.7.0.md)
+cover bus expansion and loan repayments on Steam build 40464.
+The real multiplayer ladder and frame budget remain open.
 
 *Added (D32, 2026-10-29).* Companies a computer plays, Easy, Normal or
 Hard, added by the room's owner in the lobby. The design, the difficulties

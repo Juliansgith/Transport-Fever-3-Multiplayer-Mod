@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use tpf3mp_bridge::ai::{
-    AiCompany, AiDepot, AiIndustry, AiLand, AiModel, AiQuestion, AiStreet, AiTown,
+    AiCompany, AiDepot, AiIndustry, AiLand, AiModel, AiQuestion, AiRailPath, AiStreet, AiTown,
 };
 use tpf3mp_proto::{
     BoundedVec, Text,
@@ -235,6 +235,123 @@ pub fn freight_engine<'a>(
         .max_by(|a, b| made(a).total_cmp(&made(b)))
 }
 
+impl Brain {
+    /// Choose the next train from the current public catalogue. An earlier
+    /// engine may have disappeared or become expensive. A busy station alone
+    /// cannot justify a train that loses money even on a full round.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn additional_train<'a>(
+        &self,
+        id: LineId,
+        engines: &'a [AiModel],
+        cars: &'a [AiModel],
+        previous: &ResName,
+    ) -> Option<(&'a AiModel, &'a AiModel, usize)> {
+        let company = self.company.as_ref()?;
+        let line = company.lines.iter().find(|l| l.id == id)?;
+        let long = self.memo.long.contains(&id.0);
+        let passengers = self.kind_of(line) == super::Kind::Passengers;
+        let money = self.spendable();
+        let station = |s: &StationId| {
+            company
+                .stations
+                .iter()
+                .find(|st| st.id == *s)
+                .map(|st| P::of(st.pos))
+        };
+        let distance = station(line.stops.first()?)?.flat_distance(station(line.stops.last()?)?);
+        let modules = if long {
+            STATION_MODULES_LONG
+        } else {
+            STATION_MODULES
+        };
+        // Three coaches protect an unproven opening. A paid service with a
+        // queue can fill a longer train without paying for another engine.
+        let most = if passengers && line.vehicles.is_empty() {
+            PASSENGER_COACHES
+        } else if long {
+            WAGONS_LONG
+        } else {
+            WAGONS_MOST
+        };
+        let platform = f64::from(modules) * rail::MODULE * 10.0;
+        let fare = distance
+            * if passengers {
+                econ::PASSENGER_FARE
+            } else {
+                econ::CARGO_FARE
+            };
+        let loads = if passengers { 2.0 } else { 1.0 };
+        let mut best = None;
+        let mut top = f64::NEG_INFINITY;
+        for engine in engines
+            .iter()
+            .filter(|m| m.power > 0 && !m.electric && m.price >= 0 && m.speed > 0)
+        {
+            for car in cars
+                .iter()
+                .filter(|m| m.capacity > 0 && m.power == 0 && m.price >= 0 && m.speed > 0)
+            {
+                for n in 1..=most {
+                    let count = n as f64;
+                    let price = engine.price as f64 + count * car.price as f64;
+                    if price > money as f64
+                        || f64::from(engine.length) + count * f64::from(car.length.max(1))
+                            > platform
+                    {
+                        break;
+                    }
+                    if passengers
+                        && !line.vehicles.is_empty()
+                        && n > 1
+                        && (count - 1.0) * f64::from(car.capacity) >= f64::from(line.waiting)
+                    {
+                        break;
+                    }
+                    if !(if passengers {
+                        pulls(engine, car, n)
+                    } else {
+                        hauls(engine, car, n)
+                    }) {
+                        continue;
+                    }
+                    let runs = econ::Runs {
+                        rail: true,
+                        price,
+                        capacity: count * f64::from(car.capacity),
+                        speed: f64::from(engine.speed.min(car.speed)),
+                        running: engine.running as f64 + count * car.running as f64,
+                    };
+                    // Include observed waiting and grades. Do not promise
+                    // faster trips than the catalogue train could manage.
+                    let round = f64::from(line.round).max(econ::YEAR / runs.rounds(distance));
+                    let income = runs.capacity * loads * fare * econ::YEAR / round;
+                    // Require the consist to repay its cost even when a
+                    // working line earns less per train than a perfect run.
+                    let supported = line
+                        .income
+                        .filter(|_| !line.vehicles.is_empty())
+                        .map_or(income, |receipts| {
+                            income.min(receipts as f64 / line.vehicles.len() as f64)
+                        });
+                    if supported <= runs.running
+                        || price > RAIL_PAYBACK * (supported - runs.running)
+                    {
+                        continue;
+                    }
+                    let profit = income - runs.running;
+                    let score = profit - price / PRICE_YEARS as f64;
+                    if score > top || (score.total_cmp(&top).is_eq() && &engine.model == previous) {
+                        best = Some((engine, car, n));
+                        top = score;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 /// A rail stop's waits, in the game's seconds in millionths: as the game's
 /// line window sets a rail stop's (`line_util.tl`, `makeNewStop`).
 pub const RAIL_MAX_WAIT: i64 = 600_000_000;
@@ -271,8 +388,8 @@ pub(super) struct RailProject {
     /// Its stations' track modules, and the most wagons its train has.
     pub modules: i32,
     pub wagons_most: usize,
-    /// Its money when it reckoned the line and began: what the line then
-    /// cost shows against it once it opens.
+    /// Company balance at the start of construction. Even in the same
+    /// year, the change includes earnings and payments on unrelated lines.
     pub money_before: Option<i64>,
     /// What the game would charge for its track as laid out, its pieces'
     /// verdicts together, before anything is built.
@@ -287,6 +404,8 @@ pub(super) struct RailProject {
     pub nodes: Vec<Node>,
     pub pieces: Vec<Piece>,
     pub piece: usize,
+    /// Revert to short sections for this layout after a failed long trial.
+    pub short_orders: bool,
     pub replans: u32,
     /// Pairs of station placements it laid the line out between.
     pub pairs_tried: u32,
@@ -307,7 +426,7 @@ pub(super) struct RailProject {
     /// and its side.
     pub looped: Vec<(usize, f64)>,
     /// One site kept for later when opening under debt pressure.
-    pub deferred: Option<(usize, f64)>,
+    pub deferred: Vec<(usize, f64)>,
     /// How many of them have both their signals.
     pub signalled: u8,
     /// It carries passengers between two towns, not a cargo: `from` stands
@@ -399,6 +518,19 @@ impl RailProject {
         } else {
             self.wagons_most
         };
+        let delivery = if self.passengers {
+            None
+        } else {
+            let seconds = self
+                .from
+                .outputs
+                .iter()
+                .find(|o| o.cargo == self.cargo)
+                .and_then(|o| o.delivery_seconds)
+                .filter(|&s| s > 0)
+                .ok_or("could not see the cargo's delivery time")?;
+            Some(f64::from(seconds))
+        };
         let mut best: Option<Choice> = None;
         let mut reason = "found no train for the grades and platforms";
         let mut affordable = false;
@@ -435,13 +567,22 @@ impl RailProject {
                     let approaches = f64::from(self.modules) * rail::MODULE * 2.0 * 3.6
                         / f64::from(engine.speed.min(car.speed).max(1));
                     let round = (trip.round + 2.0 * approaches) * 1.10;
+                    // A single train opens the route. Allow the mean
+                    // wait for its next call as well as the loaded run.
+                    let first_seconds = (trip.outbound + approaches) * 1.10;
+                    if delivery.is_some_and(|seconds| first_seconds + round * 0.5 > seconds) {
+                        if !viable {
+                            reason = "cannot deliver this cargo in time by train";
+                        }
+                        continue;
+                    }
                     let running = engine.running as f64 + n * car.running as f64;
                     let loads = if self.passengers { 2.0 } else { 1.0 };
                     let limit = n * f64::from(car.capacity) * loads * econ::YEAR / round
                         * distance
                         * price_per_unit;
-                    // Legacy worlds without destination counts and chain
-                    // feeders have no standalone demand forecast.
+                    // Legacy passenger surveys may lack destination counts.
+                    // Freight always has a bound from the public cargo market.
                     let fares = if self.fares > 0.0 {
                         limit.min(self.fares)
                     } else {
@@ -457,7 +598,7 @@ impl RailProject {
                     viable = true;
                     let opening = money::Opening {
                         build_seconds,
-                        first_seconds: (trip.outbound + approaches) * 1.10,
+                        first_seconds,
                         round_seconds: round / loads,
                         annual_fares: fares,
                         annual_running: running,
@@ -525,6 +666,11 @@ impl RailProject {
             self.from.pos
         });
         Some(self.tries[end].first()?.ends_toward(other).0)
+    }
+
+    fn loop_paths(&self, lp: usize, year: i32) -> Option<rail::LoopPaths> {
+        let (k, side) = *self.looped.get(lp)?;
+        rail::LoopPaths::new(&self.nodes, k, self.loop_edges(), side, year)
     }
 
     fn describe(&self) -> String {
@@ -613,19 +759,21 @@ pub(super) enum RailStage {
     LoopVerdict {
         lp: usize,
     },
+    /// Re-read the company after a build, then verify both paths. The
+    /// signal model is pinned to the year of the order across New Year.
     LoopBuilt {
         lp: usize,
+        signal_year: Option<i32>,
     },
-    /// Asking the verdict on that loop's signal number `n` (0 on the line's
-    /// track, 1 on the loop's), and reading after one is sent.
-    SignalVerdict {
+    LoopCheck {
         lp: usize,
-        n: usize,
+        signal_year: Option<i32>,
+        siding: bool,
         tries: u32,
     },
-    SignalBuilt {
+    SignalVerdict {
         lp: usize,
-        n: usize,
+        tries: u32,
     },
     /// Opening the line once its hands are free.
     Opening,
@@ -662,11 +810,35 @@ pub(super) enum RailStage {
 }
 
 impl Brain {
+    /// A lower bound in the same units as the terrain estimate. Even
+    /// free track needs the two shortest stations, a depot and the
+    /// train reserve. Re-evaluate on every survey as town demand grows.
+    pub(super) fn minimum_rail_fares(&self) -> f64 {
+        let prices = Prices {
+            scale: self.rail_scale,
+            trestle: false,
+        };
+        (prices.stations_and_depot(STATION_MODULES) * TRAIN_OVERRUN + TRAIN_RESERVE)
+            / (FARES_KEPT * RAIL_PAYBACK)
+    }
+
     /// Begins a rail line carrying a cargo from the industry that makes it
     /// to its taker, if it can afford one: true if it did.
-    pub(super) fn start_rail(&mut self, leg: Leg) -> bool {
+    pub(super) fn start_rail(&mut self, leg: Leg, fares: f64) -> bool {
+        if fares < self.minimum_rail_fares() {
+            return false;
+        }
         let key = route_key(leg.from.pos, leg.cargo.as_str());
-        self.start_rail_of(leg, false, key)
+        // A chain can arrive at an outlet previously tried on its own.
+        if self.memo.given_up.contains(&key)
+            || self
+                .memo
+                .given_up
+                .contains(&super::destination_key(key, &leg.to))
+        {
+            return false;
+        }
+        self.start_rail_of(leg, false, key, fares)
     }
 
     /// Begins a passenger rail line between two towns, if it can afford one:
@@ -682,6 +854,8 @@ impl Brain {
             station: None,
             terminals: 0,
             inputs: BoundedVec::default(),
+            stock_list: None,
+            input_room: BoundedVec::default(),
             outputs: BoundedVec::default(),
             water: false,
             carried: 0,
@@ -697,18 +871,16 @@ impl Brain {
             to,
         };
         let distance = P::of(at_a).flat_distance(P::of(at_b));
-        self.rail_fares = super::passenger_fares(a, b, distance);
-        let started = self.start_rail_of(leg, true, passenger_key(a.id, b.id));
-        self.rail_fares = 0.0;
-        started
+        let fares = super::passenger_fares(a, b, distance);
+        self.start_rail_of(leg, true, passenger_key(a.id, b.id), fares)
     }
 
-    fn start_rail_of(&mut self, leg: Leg, passengers: bool, key: u32) -> bool {
+    fn start_rail_of(&mut self, leg: Leg, passengers: bool, key: u32, fares: f64) -> bool {
         // A cargo railway waits on its lines' earnings; a passenger one on
         // stations that reach people enough (the Land stage).
         // One whose fares are reckoned to carry a train
         // ([`super::CARGO_TRAIN_FARES_LEAST`]) waits on neither.
-        let carried = self.trains_carried() || self.rail_fares >= super::CARGO_TRAIN_FARES_LEAST;
+        let carried = self.trains_carried() || fares >= super::CARGO_TRAIN_FARES_LEAST;
         if self.spendable() < RAIL_MONEY || (!passengers && !carried) {
             return false;
         }
@@ -727,6 +899,11 @@ impl Brain {
         {
             return false;
         }
+        // Only group a viable railway with the outlet it feeds.
+        // A rejected bid can still be followed by an unrelated road.
+        if !passengers && self.leg_now.is_none() {
+            self.join_outlets_chain(&leg.to);
+        }
         let Leg { cargo, from, to } = leg;
         let land = Land::around(P::of(from.pos), P::of(to.pos()));
         let project = RailProject {
@@ -741,7 +918,7 @@ impl Brain {
                 trestle: false,
             },
             estimate: 0.0,
-            fares: self.rail_fares,
+            fares,
             modules: STATION_MODULES,
             wagons_most: WAGONS_MOST,
             money_before: None,
@@ -753,6 +930,7 @@ impl Brain {
             nodes: Vec::new(),
             pieces: Vec::new(),
             piece: 0,
+            short_orders: false,
             replans: 0,
             pairs_tried: 1,
             planned: None,
@@ -762,7 +940,7 @@ impl Brain {
             engines: Vec::new(),
             train: None,
             looped: Vec::new(),
-            deferred: None,
+            deferred: Vec::new(),
             signalled: 0,
             share: None,
             passengers,
@@ -783,6 +961,12 @@ impl Brain {
     fn give_up_rail(&mut self, why: &str, now: Instant) {
         if let Some(project) = self.rail.take() {
             let key = project.key;
+            // Do not pay for another station beside an abandoned one
+            // when the usual delay expires or a new driver takes over.
+            // A truck can still use the industry's own terminal.
+            if project.built.iter().any(Option::is_some) && !self.memo.given_up.contains(&key) {
+                self.memo.given_up.push(key);
+            }
             self.say(format!("{why}; gave up on {}", project.describe()));
             // A chain's leg is tried by truck where trucks reach, before
             // the chain goes no further.
@@ -794,6 +978,17 @@ impl Brain {
                 self.no_rail.push(key);
                 self.chain.push_front(leg);
             } else {
+                // A failed survey has spent nothing. Keep other
+                // destinations and the truck alternative available.
+                // After any build, leave the whole project to settle.
+                let key = if !project.passengers
+                    && project.built.iter().all(Option::is_none)
+                    && self.chain_group.is_none()
+                {
+                    super::destination_key(key, &project.to)
+                } else {
+                    key
+                };
                 self.given_up.push((key, now + GIVE_UP_FOR));
                 // The land decides a route or a station's place, and the
                 // land stays: such a line is given up for good, in the memo
@@ -809,15 +1004,88 @@ impl Brain {
     }
 
     /// What its rail line wants now: one question or one action.
+    fn skip_new_loop(&mut self, lp: usize) {
+        self.say(
+            "could not confirm both paths and their signals, keeps the previous train limit".into(),
+        );
+        self.stage = Stage::Rail(
+            self.rail
+                .as_ref()
+                .map_or(RailStage::Opening, |p| next_loop(p, lp)),
+        );
+    }
+
+    /// The room accepting an order does not prove a switch or signal
+    /// appeared. Check both paths after each order without resending it.
+    pub(super) fn new_loop_answer(&mut self, state: AiRailPath, now: Instant) {
+        let Stage::Rail(RailStage::LoopCheck {
+            lp,
+            signal_year,
+            siding,
+            tries,
+        }) = self.stage
+        else {
+            return;
+        };
+        let expected = if signal_year.is_some() {
+            AiRailPath::Signalled
+        } else {
+            AiRailPath::Joined
+        };
+        if state != expected {
+            if tries < CONFIRM_TRIES {
+                self.retry(
+                    Stage::Rail(RailStage::LoopCheck {
+                        lp,
+                        signal_year,
+                        siding: false,
+                        tries: tries + 1,
+                    }),
+                    tries,
+                    now,
+                );
+            } else {
+                self.skip_new_loop(lp);
+            }
+        } else if !siding {
+            self.stage = Stage::Rail(RailStage::LoopCheck {
+                lp,
+                signal_year,
+                siding: true,
+                tries,
+            });
+        } else if signal_year.is_none() {
+            self.stage = Stage::Rail(RailStage::SignalVerdict { lp, tries: 0 });
+        } else if let Some(project) = self.rail.as_mut() {
+            let k = project.looped[lp].0;
+            let m = k + project.loop_edges();
+            let at = |i: usize| {
+                project
+                    .nodes
+                    .get(i)
+                    .map_or(String::new(), |n| format!(" {:.0},{:.0}", n.at.x, n.at.y))
+            };
+            let said = format!(
+                "signals its passing loop by{}{}{}",
+                at(m - 1),
+                at(m),
+                at(m + 1)
+            );
+            project.signalled += 1;
+            self.stage = Stage::Rail(next_loop(project, lp));
+            self.say(said);
+        }
+    }
+
     pub(super) fn rail_poll(&mut self, stage: RailStage, now: Instant) -> Option<Out> {
         match stage {
             RailStage::Land => {
                 let next = self.rail.as_ref()?.land.next_tile();
                 match next {
-                    Some((_, at)) => self.ask(
+                    Some((_, at, cells)) => self.ask(
                         AiQuestion::Land {
                             at,
-                            cells: rail::TILE,
+                            cells,
                             step: rail::STEP as u16,
                         },
                         now,
@@ -1118,14 +1386,32 @@ impl Brain {
                     rail::passing_loop(&project.nodes, k, project.loop_edges(), side, year)?;
                 self.verdict(&Action::BuildTrack(build), now)
             }
-            RailStage::SignalVerdict { lp, n, .. } => {
+            RailStage::LoopCheck {
+                lp,
+                signal_year,
+                siding,
+                ..
+            } => {
+                let year = signal_year.unwrap_or_else(|| self.year());
+                if let Some(paths) = self.rail.as_ref()?.loop_paths(lp, year) {
+                    self.ask(paths.question(siding, year), now)
+                } else {
+                    self.skip_new_loop(lp);
+                    None
+                }
+            }
+            RailStage::SignalVerdict { lp, .. } => {
                 let year = self.year();
-                let project = self.rail.as_ref()?;
-                let (k, side) = *project.looped.get(lp)?;
-                let signal =
-                    rail::loop_signals(&project.nodes, k, project.loop_edges(), side, year)[n]
-                        .clone();
-                self.verdict(&Action::PlaceStop(signal), now)
+                let Some(signals) = self
+                    .rail
+                    .as_ref()?
+                    .loop_paths(lp, year)
+                    .and_then(|p| p.signals(year))
+                else {
+                    self.skip_new_loop(lp);
+                    return None;
+                };
+                self.verdict(&Action::PlaceSignals(signals), now)
             }
             RailStage::Opening => self.open_rail(now),
             RailStage::Buying => self.buy_train(now),
@@ -1152,7 +1438,6 @@ impl Brain {
             | RailStage::LinkBuilt { .. }
             | RailStage::ShareBuilt { .. }
             | RailStage::LoopBuilt { .. }
-            | RailStage::SignalBuilt { .. }
             | RailStage::LineMade { .. }
             | RailStage::Bought { .. }
             | RailStage::Assigned { .. } => self.ask(AiQuestion::Company, now),
@@ -1160,11 +1445,12 @@ impl Brain {
     }
 
     /// A tile of the land read.
-    pub(super) fn rail_land(&mut self, answer: &AiLand) {
+    pub(super) fn rail_land(&mut self, answer: &AiLand, now: Instant) {
         if let Some(project) = self.rail.as_mut()
-            && let Some((n, _)) = project.land.next_tile()
+            && let Some((n, _, _)) = project.land.next_tile()
+            && !project.land.put(n, answer)
         {
-            project.land.put(n, answer);
+            self.give_up_rail("incomplete land survey", now);
         }
     }
 
@@ -1210,6 +1496,8 @@ impl Brain {
     fn lay_out(&mut self) -> bool {
         let year = self.year();
         let opening_on_credit = self.debt_pressure();
+        let expand_later = self.profile.difficulty != tpf3mp_proto::AiDifficulty::Easy;
+        let borrowing = self.company.as_ref().is_some_and(|c| !c.owed.is_empty());
         let Some(project) = self.rail.as_mut() else {
             return false;
         };
@@ -1231,7 +1519,9 @@ impl Brain {
         } else {
             nodes
         };
-        project.pieces = rail::split_pieces(&nodes, year, &project.prices, opening_on_credit);
+        let group = !project.short_orders
+            && (opening_on_credit || self.profile.difficulty != tpf3mp_proto::AiDifficulty::Easy);
+        project.pieces = rail::split_pieces(&nodes, year, &project.prices, group);
         project.piece = 0;
         let crossings = nodes.iter().filter(|n| n.crossing.is_some()).count();
         let (bridges, tunnels) = (
@@ -1244,15 +1534,27 @@ impl Brain {
                 .filter(|n| n.kind == rail::Kind::Tunnel)
                 .count(),
         );
-        // Passing loops on a long line, for more trains.
-        project.deferred = None;
+        // On credit, and on passenger lines where catchment is uncertain,
+        // let the first train earn before investing in sidings. Keep the
+        // actual surveyed spans for later upgrades.
+        project.deferred.clear();
         project.looped = if opening_on_credit {
-            if !project.passengers {
-                project.deferred = rail::middle_loop(&project.land, &nodes, project.loop_edges());
+            if !project.passengers || expand_later {
+                project.deferred.extend(rail::middle_loop(
+                    &project.land,
+                    &nodes,
+                    project.loop_edges(),
+                ));
             }
             Vec::new()
         } else {
-            rail::loop_sites(&project.land, &nodes, project.loop_edges())
+            let sites = rail::loop_sites(&project.land, &nodes, project.loop_edges());
+            if expand_later && (project.passengers || borrowing) {
+                project.deferred = sites;
+                Vec::new()
+            } else {
+                sites
+            }
         };
         let said = format!(
             "lays its track in {} pieces for about {:.0}: {crossings} level crossings, {bridges} bridge and {tunnels} tunnel edges{}",
@@ -1390,9 +1692,15 @@ impl Brain {
                 }
                 return out;
             }
-            (RailStage::LoopVerdict { lp }, Action::BuildTrack(_)) => RailStage::LoopBuilt { lp },
-            (RailStage::SignalVerdict { lp, n, .. }, Action::PlaceStop(_)) => {
-                RailStage::SignalBuilt { lp, n }
+            (RailStage::LoopVerdict { lp }, Action::BuildTrack(_)) => RailStage::LoopBuilt {
+                lp,
+                signal_year: None,
+            },
+            (RailStage::SignalVerdict { lp, .. }, Action::PlaceSignals(_)) => {
+                RailStage::LoopBuilt {
+                    lp,
+                    signal_year: Some(self.year()),
+                }
             }
             // A trial: nothing sent; the next piece, then its depot, then
             // the stations.
@@ -1412,7 +1720,7 @@ impl Brain {
             }
             (RailStage::StationTrial { end }, Action::BuildConstruction(_)) => {
                 let money = self.spendable();
-                let uncommitted = self.money() - self.committed();
+                let uncommitted = self.money().saturating_sub(self.committed());
                 let project = self.rail.as_mut()?;
                 project.facilities[end] = cost.max(0);
                 if end == 0 {
@@ -1422,7 +1730,7 @@ impl Brain {
                 // Track, station pair, depot, depot link, line, purchase,
                 // assignment and signalling each take room time. The
                 // driver cannot click faster when the game runs at 4x.
-                let actions = project.pieces.len() + 7 + 3 * project.looped.len();
+                let actions = project.pieces.len() + 7 + 2 * project.looped.len();
                 #[allow(clippy::cast_precision_loss)]
                 let build_seconds = actions as f64
                     * (self.profile.action_gap.as_secs_f64() + SETTLE.as_secs_f64())
@@ -1519,10 +1827,9 @@ impl Brain {
                 self.stage = Stage::Rail(next);
             }
             // Its loop's track not yet in every game, or refused.
-            RailStage::SignalVerdict { lp, n, tries } if tries < CONFIRM_TRIES => {
+            RailStage::SignalVerdict { lp, tries } if tries < CONFIRM_TRIES => {
                 self.stage = Stage::Rail(RailStage::SignalVerdict {
                     lp,
-                    n,
                     tries: tries + 1,
                 });
                 self.wake = Some(now + SETTLE);
@@ -1554,6 +1861,22 @@ impl Brain {
                 }
             }
             RailStage::Trial { piece } => {
+                // A long ground order can be refused as a whole even
+                // though its alignment fits. Reprice the same railway
+                // once in shorter pieces before blocking any terrain.
+                let year = self.year();
+                if let Some(p) = self.rail.as_mut()
+                    && !p.short_orders
+                    && p.pieces
+                        .get(piece)
+                        .is_some_and(|part| part.last - part.first > rail::PIECE_EDGES)
+                {
+                    p.short_orders = true;
+                    p.pieces = rail::pieces(&p.nodes, year, &p.prices);
+                    self.say("rechecks the same alignment with shorter track orders".into());
+                    self.stage = Stage::Rail(RailStage::Trial { piece: 0 });
+                    return;
+                }
                 let laid = self.rail.as_ref().and_then(|p| {
                     let piece = p.pieces.get(piece)?;
                     Some(rail::describe(p.nodes.get(piece.first..=piece.last)?))
@@ -1715,35 +2038,65 @@ impl Brain {
                     .stations
                     .iter()
                     .find(|s| P::of(s.pos).flat_distance(station.origin) <= 5.0);
+                // Remember an observed station even if its catchment
+                // has not settled. A subsequent missed read must never
+                // send another build for this end.
+                if let Some(s) = found {
+                    let other = P::of(if end == 0 {
+                        project.to.pos()
+                    } else {
+                        project.from.pos
+                    });
+                    let ((end_at, heading), _) = station.ends_toward(other);
+                    // The game's own end, where it reads within 3 m.
+                    let end_at = s
+                        .ends
+                        .iter()
+                        .map(|e| P::of(e.pos))
+                        .find(|e| e.flat_distance(end_at) <= 3.0)
+                        .unwrap_or(end_at);
+                    project.built[end] = Some(Built {
+                        station,
+                        id: s.id,
+                        end: end_at,
+                        heading,
+                    });
+                }
                 // By an industry, it must reach it: the game lists what
                 // stands in a station's catchment. Before any track.
-                let by_industry =
-                    !project.passengers && (end == 0 || matches!(project.to, Taker::Industry(_)));
-                if by_industry && found.is_some_and(|s| s.reach == Some(0)) {
-                    self.give_up_rail("built a station that reaches no industry", now);
+                let industry = match (&project.to, project.passengers, end) {
+                    (_, false, 0) => Some(&project.from),
+                    (Taker::Industry(i), false, _) => Some(i),
+                    _ => None,
+                };
+                if let (Some(i), Some(s)) = (industry, found)
+                    && (s.reach == Some(0)
+                        || i.stock_list.is_some_and(|id| !s.catchables.contains(&id)))
+                {
+                    // A neighboring works or a house is not the selected
+                    // cargo. Let a newly built station's catchment settle.
+                    // Never re-send its build in response to a missed read.
+                    if tries < CONFIRM_TRIES {
+                        self.retry(
+                            Stage::Rail(RailStage::StationBuilt {
+                                end,
+                                tries: tries + 1,
+                            }),
+                            tries,
+                            now,
+                        );
+                    } else if s.reach == Some(0) {
+                        self.give_up_rail("built a station that reaches no industry", now);
+                    } else {
+                        self.give_up_rail(
+                            "could not confirm the intended industry in its station catchment",
+                            now,
+                        );
+                    }
                     return None;
                 }
                 match found {
-                    Some(s) => {
-                        let other = P::of(if end == 0 {
-                            project.to.pos()
-                        } else {
-                            project.from.pos
-                        });
-                        let ((end_at, heading), _) = station.ends_toward(other);
-                        // The game's own end, where it reads within 3 m.
-                        let end_at = s
-                            .ends
-                            .iter()
-                            .map(|e| P::of(e.pos))
-                            .find(|e| e.flat_distance(end_at) <= 3.0)
-                            .unwrap_or(end_at);
-                        project.built[end] = Some(Built {
-                            station,
-                            id: s.id,
-                            end: end_at,
-                            heading,
-                        });
+                    Some(_) => {
                         if end == 0 {
                             self.stage = Stage::Rail(RailStage::StationVerdict { end: 1 });
                         } else {
@@ -1766,6 +2119,9 @@ impl Brain {
                                 self.give_up_rail("found no route for its track", now);
                             }
                         }
+                    }
+                    None if tries >= CONFIRM_TRIES && project.built[end].is_some() => {
+                        self.give_up_rail("lost sight of its rail station", now);
                     }
                     None if tries >= CONFIRM_TRIES => {
                         if !project.tries[end].is_empty() {
@@ -1852,37 +2208,13 @@ impl Brain {
                 }
                 None
             }
-            // Its loop laid: its signals next; both standing, the line.
-            RailStage::LoopBuilt { lp } => {
-                self.stage = Stage::Rail(RailStage::SignalVerdict { lp, n: 0, tries: 0 });
-                None
-            }
-            RailStage::SignalBuilt { lp, n: 0 } => {
-                self.stage = Stage::Rail(RailStage::SignalVerdict { lp, n: 1, tries: 0 });
-                None
-            }
-            RailStage::SignalBuilt { lp, .. } => {
-                let project = self.rail.as_mut()?;
-                project.signalled += 1;
-                // Where: the line's nodes either side of the loop's far end,
-                // for the log.
-                let (k, _) = *project.looped.get(lp)?;
-                let m = k + project.loop_edges();
-                let at = |i: usize| {
-                    project
-                        .nodes
-                        .get(i)
-                        .map_or(String::new(), |n| format!(" {:.0},{:.0}", n.at.x, n.at.y))
-                };
-                let said = format!(
-                    "signals its passing loop by{}{}{}",
-                    at(m - 1),
-                    at(m),
-                    at(m + 1)
-                );
-                let next = next_loop(project, lp);
-                self.say(said);
-                self.stage = Stage::Rail(next);
+            RailStage::LoopBuilt { lp, signal_year } => {
+                self.stage = Stage::Rail(RailStage::LoopCheck {
+                    lp,
+                    signal_year,
+                    siding: false,
+                    tries: 0,
+                });
                 None
             }
             // Its link to a depot it shares laid: seen when its first
@@ -1961,8 +2293,11 @@ impl Brain {
                     {
                         self.memo.looped.push((line.id.0, project.signalled));
                     }
-                    if let Some(site) = super::LoopSite::planned(project, line.id, stops) {
-                        self.memo.keep_loop(site);
+                    for &span in &project.deferred {
+                        if let Some(site) = super::LoopSite::planned(project, line.id, stops, span)
+                        {
+                            self.memo.keep_loop(site);
+                        }
                     }
                     if project.modules == STATION_MODULES_LONG
                         && !self.memo.long.contains(&line.id.0)
@@ -1972,16 +2307,18 @@ impl Brain {
                     if !self.memo.rail_lines.contains(&line.id.0) {
                         self.memo.rail_lines.push(line.id.0);
                     }
-                    let spent = project
-                        .money_before
-                        .map(|before| (before - company.money, project.estimate));
+                    let before = project.money_before;
+                    let reckoned = project.estimate;
+                    let quoted = project
+                        .facilities
+                        .iter()
+                        .fold(project.trialled, |v, &cost| v.saturating_add(cost));
                     self.chain_line(line.id.0);
                     self.say(format!("opened {described}"));
-                    // For its reckoning's keeping: what its money fell by,
-                    // its loans' payments over the building among it.
-                    if let Some((spent, reckoned)) = spent {
+                    if let Some(before) = before {
+                        let change = company.money.saturating_sub(before);
                         self.say(format!(
-                            "its line took {spent} of its money, reckoned at up to {reckoned:.0}"
+                            "track and facilities quoted at {quoted}, initially estimated up to {reckoned:.0}, company balance changed by {change:+} during construction"
                         ));
                     }
                     self.stage = Stage::Rail(RailStage::Buying);
@@ -1997,11 +2334,7 @@ impl Brain {
                 None
             }
             RailStage::Bought { before, tries } => {
-                let new = company
-                    .vehicles
-                    .iter()
-                    .find(|v| v.line.is_none() && !before.contains(&v.id))
-                    .map(|v| v.id);
+                let new = self.purchase(company, &before);
                 match new {
                     Some(vehicle) => {
                         let line = self.rail.as_ref()?.line?;
@@ -2019,6 +2352,9 @@ impl Brain {
                         out
                     }
                     None if tries >= CONFIRM_TRIES => {
+                        if let Some(line) = self.rail.as_ref().and_then(|p| p.line) {
+                            self.stop_fleet(line);
+                        }
                         self.give_up_rail("its train did not come", now);
                         None
                     }
@@ -2058,7 +2394,17 @@ impl Brain {
                     self.leg_now = None;
                     self.rest(now);
                 } else if tries >= CONFIRM_TRIES {
+                    if !self.may_act(now) {
+                        self.retry(
+                            Stage::Rail(RailStage::Assigned { vehicle, tries }),
+                            tries,
+                            now,
+                        );
+                        return None;
+                    }
+                    self.stop_fleet(line);
                     self.give_up_rail("its train did not take the line", now);
+                    return self.return_idle(company, line, vehicle, now);
                 } else {
                     self.retry(
                         Stage::Rail(RailStage::Assigned {
@@ -2185,6 +2531,7 @@ impl Brain {
             engine.model.as_str(),
             wagon.model.as_str()
         );
+        self.model = Some(engine);
         self.stage = Stage::Rail(RailStage::Bought { before, tries: 0 });
         let out = self.act(&action, now);
         // Said once it is sent: until its hands may act again, it is not.

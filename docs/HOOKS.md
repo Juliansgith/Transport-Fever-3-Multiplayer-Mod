@@ -417,6 +417,13 @@ commands are described in [tpfre](../tools/tpfre/README.md#game-update-workflow-
 at most 60 KiB each. It has no async runtime or network code, so the hook can
 link it. The agent's side is `tpf3mp_agent::bridge`.
 
+Bridge 47 carries a survey larger than one frame as consecutive
+`AiAnswerPart` messages. Each has a question ID, total length, offset and
+at most 48 KiB of data. The agent accepts only one answer at a time,
+up to 512 KiB. It checks all lengths, the order, the repeated ID and
+that the bytes encode exactly one successful `AiAnswer`. Other messages
+keep their existing size limits. This is local to the driver.
+
 - **From the agent (`ToHook`):**
   - `Hello`: always first.
   - `Begin`: a game starts, and saves go in this directory. It also names the
@@ -4056,7 +4063,47 @@ see (sent before the click, without the type); the cost of a type (the
 replay builds at the game's cost for its proposal).
 ### AI players' questions
 
-Bridge 45 adds `AiQuestion::RailPath`. The driver supplies up to five
+A question can enter the GUI queue while the hook reads releases
+ahead. It asks about the driver's current view. An earlier command,
+save, load or end still stops the read. The driver confirms the actual
+effect of its actions through subsequent company observations.
+
+Bridge 49 carries the optional adjusted delivery time of each output
+in games that expose it. The industry survey reads
+`api.engine.util.stock.getAdjustedDeliveryTime(id)`, as the cargo
+lifetime window does. Only positive whole seconds fit the answer.
+A missing or invalid read affects just that cargo type. The lookup
+runs once per ID per industry survey, including when a survey spans
+frames. The next survey picks up any change with the year. The value
+stays local to the driver.
+
+Bridge 48 adds local shopping and work trips, unused annual capacity
+for each input, and optional output stock and annual shipments by cargo.
+Only stock groups dedicated to a single product contribute to its
+stock count. A missing observation stays unknown. For station siting,
+the AI compares the industry's local stock list ID with up to 32 entries
+in the station's reported catchment. These IDs are used only within
+the driver's local observations. They never go into the AI memo or a
+room action. A missing list of inputs falls back to remaining output
+capacity. A known list reporting zero room stays zero.
+
+Bridge 46 adds the number of active rival passenger lines per town
+pair in `AiTravel.services`. A line that visits a town more than
+once counts once. The existing list of linked towns can also establish
+that at least one rival serves a corridor.
+
+Bridge 46 adds the optional `AiCompany.infrastructure` to the company
+answer. Annual maintenance covers the company's stations and depots,
+counting each construction once and both halves of a two-sided street
+stop. The estimate follows the facility window's year progression
+and cost settings. The construction and maintenance factors for new
+sites are in thousandths. If those reads fail, existing line journals
+and the fallback capital estimates are still available. The driver
+can log these same company observations locally with
+`RUST_LOG=info,tpf3mp_agent::ai::books=debug`. This adds no queries,
+seat messages, room protocol fields or log format changes.
+
+Bridge 45 added `AiQuestion::RailPath`. The driver supplies up to five
 positions in travel order and the expected exit signal. The mod checks
 nearby track through the octree, including ownership, objects and the
 number of tracks meeting each node. A clear path can be single or have
@@ -4141,8 +4188,10 @@ and shop in, how many do and how many of those by a line
 window's destinations; the whole answer 23 ms for the fixture's 55
 towns), or the game's verdict on an action), the session
 hands it on as `Notice::AiAsk`, and `crate::ai` keeps it until the GUI
-takes it. The mod's GUI state (`tpf3mp/ai.lua`, every frame within 1.5
-ms) calls `tpf3mp_native.aiAsk()` for the next question, a table
+takes it. A town survey can span frames, keeping only plain Lua data
+and preserving question order. Costs per question include all its slices.
+A single game operation can still exceed the 1.5 ms frame budget.
+The mod's GUI state (`tpf3mp/ai.lua`) calls `tpf3mp_native.aiAsk()` for the next question, a table
 `{ id, seat, question }` (a verdict's action as the table `apply` reads),
 and answers with `tpf3mp_native.aiAnswer(id, ok, answer)`: a table in the
 game's units, which the hook converts with `tpf3mp_proto::lua::from_lua`
@@ -4155,11 +4204,24 @@ The questions are dropped while a world loads; the agent asks again.
 A verdict is answered alone in its frame and at least 250 ms after the
 last (`ai.VERDICT_GAP`), the questions behind it waiting in their order,
 so several AIs' verdicts are spread over frames rather than stacked in
-one. Where the octree misses one of an edge's ends, the proposal reads
-the network's nodes whole (`tpf3mp/apply.lua`, 26 to 71 ms on the rig's
+one. AI street previews check the street junctions returned by the
+octree directly as well as both ends of nearby edges. A junction can
+be in the search box even when all its edges are absent. A candidate
+must belong to the street network and pass the existing position,
+height and ambiguity checks. If this local lookup fails the preview
+still reads the network's nodes whole (`tpf3mp/apply.lua`, 26 to 71 ms on the rig's
 big fixture); the verdicts share that read for 5 seconds
 (`ai.NODE_CACHE_FOR`, passed as `nodeCache`, dry runs only, never an
 applied action), and a node gone since only makes a verdict refuse.
+The optional Lua call `aiClock()` supplies monotonic seconds from the
+first read in this process. The HUD uses it to budget work in fractions
+of a millisecond. Older hooks use Lua's clock. Neither feeds back into
+the game simulation. The frame report counts survey frames that exceeded
+the budget separately from frames dedicated to build verdicts, including
+the cost of handing an answer back to the hook. The last question in the
+slowest survey frame identifies where work ended in that frame. A question
+can span several frames.
+
 Once a minute while it answers, the mod logs what the answers cost the
 frames, by kind of question (how many, the mean and the slowest, and for
 the slowest verdict its parts: its proposal, apply's parts of that, and

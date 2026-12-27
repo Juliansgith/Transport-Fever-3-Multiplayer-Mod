@@ -433,10 +433,15 @@ opponents wait.
 
 They can build buses within and between towns, feed railway stations,
 carry freight by truck or rail and supply factories with raw materials.
-Normal and Hard can share stops between their own bus lines. Hard may
-enter an existing market if it sees demand going unmet. These are
-experimental opponents. See [AI players](AI_PLAYERS.md) for what has
-been tested.
+Normal and Hard favour routes that connect more towns to their existing
+network. They can share quiet stops between their own bus lines, add
+passing loops to busy railways and deliver a producer's spare output to
+a second town. They may compete for riders on an existing route when
+they see substantial unmet demand. Hard considers more alternatives
+and a larger share of those riders.
+
+These opponents are experimental. See [AI players](AI_PLAYERS.md) for
+what has been tested.
 
 ## Updates
 

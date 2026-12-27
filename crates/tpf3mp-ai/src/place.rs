@@ -236,6 +236,13 @@ pub fn usable(street: &AiStreet) -> bool {
     !street.structure && street.objects == 0 && street.length >= STOP_EDGE_MIN
 }
 
+/// A depot or truck terminal splits its host street. The split also
+/// rebuilds configured junctions at the ends. A native placement
+/// preview alone cannot grant access to another company's edges.
+pub fn entrance_street(street: &AiStreet) -> bool {
+    usable(street) && !street.owned && !street.company_junction
+}
+
 /// A two-sided bus stop in the middle of `street`.
 #[allow(clippy::cast_possible_truncation)]
 pub fn stop(street: &AiStreet, year: i32) -> PlaceStop {

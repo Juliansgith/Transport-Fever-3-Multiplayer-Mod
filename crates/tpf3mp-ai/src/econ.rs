@@ -67,12 +67,84 @@ pub struct Runs {
 /// straight between its ends [`ROAD_PACE`] reckons 1,760 s).
 pub const ROAD_DRIVEN: f64 = 0.78;
 
-/// The longest a road vehicle may take one way, in the game's seconds:
-/// cargo not delivered within 2,250 s of being made is lost (every cargo's
-/// `timeToDeliverInSeconds`), and it waits at its station first: half of
-/// that. A truck of 1922, 25 km/h, would take 2,290 s over the 7.9 km run
-/// 66's AI chose for one.
+/// Conservative one-way limit for buses. Freight checks the load's
+/// actual time budget including the scheduled wait at the origin.
 pub const WAY_MOST: f64 = 1_100.0;
+
+/// Fares pay over the direct distance. Each direction of a road can
+/// take longer. A missing length (zero) never shortens the other leg.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Road {
+    direct: f64,
+    timed: f64,
+    longest: f64,
+}
+
+impl Road {
+    pub(crate) fn new(direct: f64, lengths: [u32; 2]) -> Self {
+        let [a, b] = lengths.map(|m| direct.max(f64::from(m) * ROAD_DRIVEN));
+        Self {
+            direct,
+            timed: (a + b) * 0.5,
+            longest: a.max(b),
+        }
+    }
+
+    pub(crate) fn round(self, runs: Runs) -> f64 {
+        YEAR / runs.rounds(self.timed)
+    }
+
+    pub(crate) fn bus_reaches(self, runs: Runs) -> bool {
+        runs.way(self.longest) <= WAY_MOST
+    }
+
+    /// The drive and a share of the stop time, after waiting at the
+    /// producer. A load that just missed a departure waits a full
+    /// interval. Before an idle mill starts, use the expected wait.
+    pub(crate) fn arrival(self, runs: Runs, wait: f64) -> f64 {
+        wait + runs.way(self.longest) + ROAD_ROUND * 0.5
+    }
+
+    pub(crate) fn delivers(self, runs: Runs, vehicles: u32, seconds: u32) -> bool {
+        vehicles > 0
+            && self.arrival(runs, self.round(runs) / f64::from(vehicles)) <= f64::from(seconds)
+    }
+
+    pub(crate) fn cargo(self, units: f64, runs: Runs, limit: u32, built: f64) -> Estimate {
+        one_way(
+            units,
+            self.direct,
+            self.timed,
+            runs,
+            limit,
+            built,
+            CARGO_FARE,
+            1.0,
+        )
+    }
+
+    pub(crate) fn passengers(
+        self,
+        people: f64,
+        share: f64,
+        runs: Runs,
+        limit: u32,
+        built: f64,
+    ) -> Estimate {
+        let rides = people.max(0.0) * share.clamp(0.0, 1.0) * LINK_RIDES;
+        // A passenger vehicle can carry riders both ways.
+        one_way(
+            rides * 0.5,
+            self.direct,
+            self.timed,
+            runs,
+            limit,
+            built,
+            PASSENGER_FARE,
+            2.0,
+        )
+    }
+}
 
 impl Runs {
     /// How long it takes one way over `distance`, driving, in seconds.
@@ -179,19 +251,7 @@ pub fn passengers(
     vehicles_most: u32,
     built: f64,
 ) -> Estimate {
-    let rides = people.max(0.0) * share.clamp(0.0, 1.0) * LINK_RIDES;
-    // Each way carries half the rides: a round of a vehicle carries two
-    // loads where a cargo's carries one.
-    one_way(
-        rides / 2.0,
-        distance,
-        distance,
-        runs,
-        vehicles_most,
-        built,
-        PASSENGER_FARE,
-        2.0,
-    )
+    Road::new(distance, [0; 2]).passengers(people, share, runs, vehicles_most, built)
 }
 
 /// `distance` is what a fare is paid over; `timed`, the straight line a
@@ -259,6 +319,28 @@ impl Learned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truck_delivery_includes_waiting_and_checks_a_one_sided_detour() {
+        let truck = Runs {
+            speed: 30.0,
+            capacity: 12.0,
+            price: 25_000.0,
+            running: 6_000.0,
+            rail: false,
+        };
+        let straight = Road::new(5620.0, [0; 2]);
+        assert!(!straight.delivers(truck, 3, 2_250));
+        assert!(straight.delivers(truck, 4, 2_250));
+        for roads in [[9000, 0], [0, 9000]] {
+            let path = Road::new(5620.0, roads);
+            assert!(path.round(truck) > straight.round(truck));
+            assert!(!path.delivers(truck, 4, 2_250));
+            assert!(
+                path.cargo(55.0, truck, 4, 0.0).income < straight.cargo(55.0, truck, 4, 0.0).income
+            );
+        }
+    }
 
     #[test]
     fn a_truck_line_is_reckoned_over_the_road_its_trucks_drive() {

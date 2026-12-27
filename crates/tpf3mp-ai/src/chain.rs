@@ -53,9 +53,59 @@ pub struct Leg {
 }
 
 impl Leg {
+    /// An idle mill may start up once its inputs arrive. Even then
+    /// it cannot make more than its rated output, nor can a town pay
+    /// for more than its unmet order. Do not price an empty train as
+    /// though every wagon had a customer.
+    pub(crate) fn rail_ceiling(&self) -> f64 {
+        let Some(output) = self.from.outputs.iter().find(|o| o.cargo == self.cargo) else {
+            return 0.0;
+        };
+        let supply = output.most.max(output.per_year);
+        let units = match &self.to {
+            Taker::Town { town, .. } => town
+                .needs
+                .iter()
+                .find(|n| n.cargo == self.cargo)
+                .map_or(0, |n| supply.min(n.limit.saturating_sub(n.supply))),
+            Taker::Industry(i) => supply.min(input_room(i, &self.cargo)),
+        };
+        f64::from(units) * self.distance() * crate::econ::CARGO_FARE
+    }
+
     pub fn distance(&self) -> f64 {
         P::of(self.from.pos).flat_distance(P::of(self.to.pos()))
     }
+}
+
+/// Use the actual cargo split when available. Only an older or
+/// incomplete industry view requires a proportional estimate.
+pub(crate) fn unshipped(from: &AiIndustry, output: &tpf3mp_bridge::ai::AiOutput) -> u32 {
+    let volume = output.per_year;
+    if let Some(sent) = output.shipped {
+        return volume.saturating_sub(sent);
+    }
+    let made = from
+        .outputs
+        .iter()
+        .map(|o| u64::from(o.per_year))
+        .sum::<u64>();
+    let taken = u64::from(from.shipped) * u64::from(volume) / made.max(1);
+    volume.saturating_sub(u32::try_from(taken).unwrap_or(u32::MAX))
+}
+
+/// Use the input's own unused capacity. For a legacy works that
+/// reports no consumption, fall back to the remaining output room.
+/// In particular, a by-product does not double a mill's real intake.
+pub(crate) fn input_room(works: &AiIndustry, cargo: &ResName) -> u32 {
+    if works.input_room.len() == works.inputs.len()
+        && let Some(i) = works.inputs.iter().position(|c| c == cargo)
+    {
+        return works.input_room[i];
+    }
+    works.outputs.iter().fold(0u32, |n, o| {
+        n.saturating_add(o.most.saturating_sub(o.per_year))
+    })
 }
 
 /// The least distance between a feeder and the industry it feeds worth a
@@ -80,75 +130,114 @@ pub struct Limits {
 /// The most legs a chain has.
 pub const MOST_LEGS: usize = 8;
 
-/// The legs that feed `maker` its inputs, each from the nearest industry
-/// in reach of it that makes enough of it, or, `depth` levels allowing,
-/// one that makes too little but can itself be fed; each leg after the one
-/// out of the industry it feeds. False if an input has no such feeder, or
-/// one `skip` leaves out. No industry is in a chain twice.
+/// A failed road eliminates one customer of a source, not every
+/// other place that could buy that cargo.
+#[derive(Clone, Copy)]
+pub(crate) enum Recipient {
+    Town(tpf3mp_proto::action::TownId),
+    Works(Pos),
+}
+
+/// Try usable suppliers nearest first. Every recursive attempt can
+/// reserve sites and append its own feeders. Roll those changes back
+/// when any input is missing before trying another supplier.
 fn feed(
     industries: &[AiIndustry],
     maker: &AiIndustry,
     depth: usize,
     limits: &Limits,
-    skip: &impl Fn(&AiIndustry, &ResName) -> bool,
+    skip: &impl Fn(&AiIndustry, &ResName, Recipient) -> bool,
     used: &mut Vec<Pos>,
     legs: &mut Vec<Leg>,
 ) -> bool {
-    let made = |i: &AiIndustry, cargo: &ResName| {
-        i.outputs
-            .iter()
-            .find(|o| &o.cargo == cargo)
-            .map_or(0, |o| o.per_year)
-    };
+    // A mill with a fully used input cannot accept another supply
+    // of that cargo. A missing breakdown is not a recorded zero.
+    if maker.input_room.len() == maker.inputs.len() && maker.input_room.contains(&0) {
+        return false;
+    }
     maker.inputs.iter().all(|input| {
-        let feeder = industries
-            .iter()
-            .filter(|i| i.station.is_some() && !i.water && !used.contains(&i.pos))
-            .filter(|i| i.outputs.iter().any(|o| &o.cargo == input))
-            // Making enough, or a maker itself to be fed, levels allowing.
-            .filter(|i| made(i, input) >= limits.least_made || depth >= 2 && !i.inputs.is_empty())
-            .map(|i| (P::of(i.pos).flat_distance(P::of(maker.pos)), i))
-            .filter(|(d, _)| *d >= FEED_NEAREST && *d <= limits.reach)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, i)| i);
-        let Some(feeder) = feeder else {
-            return false;
-        };
-        if skip(feeder, input) || legs.len() >= MOST_LEGS {
+        // Leave one place for the factory's outlet into town.
+        if legs.len() + 1 >= MOST_LEGS {
             return false;
         }
-        used.push(feeder.pos);
-        legs.push(Leg {
-            cargo: input.clone(),
-            from: feeder.clone(),
-            to: Taker::Industry(maker.clone()),
-        });
-        made(feeder, input) >= limits.least_made
-            || feed(
-                industries,
-                feeder,
-                depth.saturating_sub(1),
-                limits,
-                skip,
-                used,
-                legs,
-            )
+        let here = P::of(maker.pos);
+        let mut choices = Vec::new();
+        for i in industries {
+            if i.station.is_none() || i.water || used.contains(&i.pos) {
+                continue;
+            }
+            let Some(o) = i.outputs.iter().find(|o| o.cargo == *input) else {
+                continue;
+            };
+            if !o.delivery_seconds.is_some_and(|s| s > 0) {
+                continue;
+            }
+            let ready = unshipped(i, o) >= limits.least_made;
+            if !ready && (depth < 2 || i.inputs.is_empty() || o.per_year >= limits.least_made) {
+                continue;
+            }
+            let distance = P::of(i.pos).flat_distance(here);
+            if (FEED_NEAREST..=limits.reach).contains(&distance)
+                && !skip(i, input, Recipient::Works(maker.pos))
+            {
+                choices.push((distance, i, ready));
+            }
+        }
+        choices.sort_by(|a, b| a.0.total_cmp(&b.0));
+        choices.into_iter().any(|(_, feeder, ready)| {
+            let mark = legs.len();
+            let places = used.len();
+            used.push(feeder.pos);
+            legs.push(Leg {
+                cargo: input.clone(),
+                from: feeder.clone(),
+                to: Taker::Industry(maker.clone()),
+            });
+            if ready
+                || feed(
+                    industries,
+                    feeder,
+                    depth.saturating_sub(1),
+                    limits,
+                    skip,
+                    used,
+                    legs,
+                )
+            {
+                return true;
+            }
+            used.truncate(places);
+            legs.truncate(mark);
+            false
+        })
     })
 }
 
-/// Chains: a town's need whose nearest maker in reach makes too little of
-/// it, that maker carried to the town, and its inputs fed to it ([`feed`]),
-/// as many levels deep as `limits` allow. `skip` leaves out a leg (one
-/// carried already, given up on), and so any chain that needs it. The best
-/// first: the more the town lacks, the fewer kilometres of line.
+/// The nearest maker in reach that can get all its inputs. Keep its
+/// town delivery first and rank by need per kilometre of the whole
+/// chain. A producer already making enough is a standalone prospect.
 pub fn chains(
     industries: &[AiIndustry],
     towns: &[AiTown],
     limits: &Limits,
     skip: impl Fn(&AiIndustry, &ResName) -> bool,
 ) -> Vec<(f64, Vec<Leg>)> {
-    let usable = |i: &&AiIndustry| i.station.is_some() && !i.water;
+    for_routes(industries, towns, limits, |from, cargo, _| {
+        skip(from, cargo)
+    })
+}
+
+pub(crate) fn for_routes(
+    industries: &[AiIndustry],
+    towns: &[AiTown],
+    limits: &Limits,
+    skip: impl Fn(&AiIndustry, &ResName, Recipient) -> bool,
+) -> Vec<(f64, Vec<Leg>)> {
     let mut out = Vec::new();
+    // Different towns can ask for the same product. The search for
+    // inputs is the same for every customer of a particular factory.
+    let mut inputs = std::collections::BTreeMap::new();
+    let mut choices = Vec::new();
     for town in towns {
         for need in town.needs.iter() {
             let short = need.limit.saturating_sub(need.supply);
@@ -156,48 +245,58 @@ pub fn chains(
                 continue;
             }
             let at = P::of(need.at);
-            // Its maker: the nearest in reach.
-            let Some(maker) = industries
-                .iter()
-                .filter(usable)
-                .filter(|i| i.outputs.iter().any(|o| o.cargo == need.cargo))
-                .map(|i| (P::of(i.pos).flat_distance(at), i))
-                .filter(|(d, _)| *d >= limits.nearest && *d <= limits.reach)
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, i)| i)
-            else {
-                continue;
-            };
-            let made = maker
-                .outputs
-                .iter()
-                .find(|o| o.cargo == need.cargo)
-                .map_or(0, |o| o.per_year);
-            // Made enough already: a single line, not a chain.
-            if made >= limits.least_made || maker.inputs.is_empty() || skip(maker, &need.cargo) {
-                continue;
+            choices.clear();
+            for (index, i) in industries.iter().enumerate() {
+                if i.station.is_none()
+                    || i.water
+                    || i.inputs.is_empty()
+                    || !i.outputs.iter().any(|o| {
+                        o.cargo == need.cargo
+                            && o.per_year < limits.least_made
+                            && o.delivery_seconds.is_some_and(|s| s > 0)
+                    })
+                {
+                    continue;
+                }
+                let distance = P::of(i.pos).flat_distance(at);
+                if (limits.nearest..=limits.reach).contains(&distance)
+                    && !skip(i, &need.cargo, Recipient::Town(town.id))
+                {
+                    choices.push((distance, index));
+                }
             }
-            let mut legs = vec![Leg {
-                cargo: need.cargo.clone(),
-                from: maker.clone(),
-                to: Taker::Town {
-                    town: town.clone(),
-                    at: need.at,
-                },
-            }];
-            let mut used = vec![maker.pos];
-            let fed = feed(
-                industries,
-                maker,
-                limits.depth.saturating_sub(1),
-                limits,
-                &skip,
-                &mut used,
-                &mut legs,
-            );
-            if fed {
-                let km: f64 = legs.iter().map(Leg::distance).sum::<f64>() / 1000.0;
+            choices.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for &(distance, index) in &choices {
+                let maker = &industries[index];
+                let Some(tail) = inputs.entry(index).or_insert_with(|| {
+                    let mut legs = Vec::new();
+                    let mut used = vec![maker.pos];
+                    feed(
+                        industries,
+                        maker,
+                        limits.depth.saturating_sub(1),
+                        limits,
+                        &skip,
+                        &mut used,
+                        &mut legs,
+                    )
+                    .then_some(legs)
+                }) else {
+                    continue;
+                };
+                let km = (distance + tail.iter().map(Leg::distance).sum::<f64>()) / 1000.0;
+                let mut legs = Vec::with_capacity(tail.len() + 1);
+                legs.push(Leg {
+                    cargo: need.cargo.clone(),
+                    from: maker.clone(),
+                    to: Taker::Town {
+                        town: town.clone(),
+                        at: need.at,
+                    },
+                });
+                legs.extend_from_slice(tail);
                 out.push((f64::from(short) / (1.0 + km), legs));
+                break;
             }
         }
     }
@@ -230,6 +329,8 @@ mod tests {
             terminals: 2,
             inputs: BoundedVec::new(inputs.iter().map(|c| Text::new(*c).unwrap()).collect())
                 .unwrap(),
+            stock_list: None,
+            input_room: BoundedVec::default(),
             outputs: BoundedVec::new(
                 outputs
                     .iter()
@@ -238,6 +339,9 @@ mod tests {
                         index: 3,
                         per_year: *n,
                         most: 200,
+                        shipped: None,
+                        delivery_seconds: Some(2_250),
+                        stock: None,
                     })
                     .collect(),
             )
@@ -259,6 +363,7 @@ mod tests {
             linked: BoundedVec::default(),
             residents: 0,
             usage: 0,
+            local_travel: None,
             travel: BoundedVec::default(),
             needs: BoundedVec::new(
                 needs
@@ -282,6 +387,45 @@ mod tests {
         nearest: 800.0,
         depth: 2,
     };
+
+    #[test]
+    fn price_only_the_unused_capacity_of_the_input_we_carry() {
+        let mut works = industry(
+            "Food",
+            3_000.0,
+            0.0,
+            &["grain", "salt"],
+            &[("food", 1), ("meal", 1)],
+        );
+        works.input_room = BoundedVec::new(vec![125, 10]).unwrap();
+        let mut leg = Leg {
+            cargo: Text::new("salt").unwrap(),
+            from: industry("Saltern", 0.0, 0.0, &[], &[("salt", 180)]),
+            to: Taker::Industry(works.clone()),
+        };
+        assert_eq!(leg.rail_ceiling(), 10.0 * 3_000.0 * crate::econ::CARGO_FARE);
+        assert_eq!(input_room(&works, &Text::new("grain").unwrap()), 125);
+        works.input_room = BoundedVec::new(vec![125, 0]).unwrap();
+        leg.to = Taker::Industry(works);
+        assert_eq!(leg.rail_ceiling(), 0.0);
+    }
+
+    #[test]
+    fn use_a_free_supplier_and_leave_a_full_receiving_works_alone() {
+        let mut industries = vec![
+            industry("Mill", 2_000.0, 0.0, &["grain"], &[("food", 0)]),
+            industry("Committed", 1_000.0, 500.0, &[], &[("grain", 120)]),
+            industry("Free", -3_000.0, 0.0, &[], &[("grain", 300)]),
+        ];
+        // Only a total shipping figure is available for this farm.
+        industries[1].shipped = 120;
+        let market = [town(&[("food", 0, 80)])];
+        let found = chains(&industries, &market, &LIMITS, |_, _| false);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1[1].from.name.as_str(), "Free");
+        industries[0].input_room = BoundedVec::new(vec![0]).unwrap();
+        assert!(chains(&industries, &market, &LIMITS, |_, _| false).is_empty());
+    }
 
     #[test]
     fn a_starved_maker_is_carried_to_the_town_then_fed() {
@@ -328,6 +472,32 @@ mod tests {
         ];
         let skip = |i: &AiIndustry, c: &ResName| i.name.as_str() == "Farm" && c.as_str() == "grain";
         assert!(chains(&starved, &[town], &LIMITS, skip).is_empty());
+    }
+
+    #[test]
+    fn backtrack_from_an_unfed_mill_without_reserving_its_earlier_input() {
+        let industries = vec![
+            industry("Factory", 2_000.0, 0.0, &["planks"], &[("goods", 0)]),
+            industry(
+                "Dry mill",
+                1_000.0,
+                0.0,
+                &["logs", "chemicals"],
+                &[("planks", 0)],
+            ),
+            industry("Good mill", 500.0, 1_000.0, &["logs"], &[("planks", 0)]),
+            industry("Forest", -1_500.0, 1_000.0, &[], &[("logs", 150)]),
+        ];
+        let t = town(&[("goods", 0, 80)]);
+        let deeper = Limits { depth: 3, ..LIMITS };
+        let found = chains(&industries, &[t], &deeper, |_, _| false);
+        assert_eq!(found.len(), 1);
+        let makers = found[0]
+            .1
+            .iter()
+            .map(|l| l.from.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(makers, ["Factory", "Good mill", "Forest"]);
     }
 
     #[test]

@@ -5,12 +5,12 @@ enables `--ai-players`. The default remains off. The opponents use the same
 ordered actions, money, prices and visible information as human players
 ([D32](DECISIONS.md), [server setup](OPERATIONS.md#ai-players)).
 
-**v1.7.0 in development, 2026-12-21.** Companies operate town and intercity
+**v1.7.0 in development, 2026-12-26.** Companies operate town and intercity
 buses, trucks and trains. Each starts without cash, takes an offered loan
-and builds its own service. The route and finance changes below have
-[offline tests](#testing). No ordinary-start game on Steam 40464 has yet
-validated their profitability, the difficulty ladder, station connections
-or performance. Water and air remain planned work. The original measurements
+and builds its own service. In [ordinary starts on Steam build 40464](../investigation/AI_NETWORKS_1.7.0.md)
+Normal and Hard expanded bus networks and paid off their loans. The tests
+also uncovered early cash shortages. Broader playtests and the difficulty
+ladder remain open. Water and air remain planned work. The original measurements
 are in [the investigation](../investigation/AI_PLAYERS_2026-10-29.md).
 See [Part 5](PLAN.md#part-5-ai-players) for the remaining milestones.
 
@@ -70,11 +70,15 @@ that member's agent which seats it drives.
   seat's intent. Every game applies it as that player's action, so the
   mod books it to the AI's company (`companies.lua`), as it would a
   player's.
-- Opening surveys start twenty seconds apart, in seat order. Companies
-  can form while they wait, and defer borrowing until they can act. Each
-  planner receives only its own memo and visible observations from the
-  game. Two opponents can still choose the same opportunity before either
-  service appears in the world.
+- The driver spaces out the first surveys in seat order. The next
+  company waits 170 seconds after Easy, 60 after Normal or 30 after
+  Hard. Count from the first playable look, excluding initial map
+  loading. A later arrival waits only for the remaining time. These
+  are real seconds at any game speed. Companies can form
+  while waiting. They borrow only when it is their turn. Each planner
+  knows whether the public roster includes other AI seats. It gets no
+  other planner's memo, accounts, bids or intended construction.
+  Two opponents can still choose the same route before either opens.
 - When the driver leaves, falls behind or loses its game, the server hands
   its seats to the next member with each seat's memo. With no member to
   drive it, the AI rests: its company runs on; it decides nothing new.
@@ -103,16 +107,53 @@ another, in the order its mind made them.
   vehicles, the street and track graph, a coarse terrain (32 m heights
   and water), companies and their money. Built once, then kept current by
   what changed.
-- **The memo**: the AI's projects in progress, cooldowns and random seed.
-  The server keeps it per seat (at most 256 KiB, written with the room's
-  log), so a new driver carries on where the last one stopped.
+- **The memo** identifies committed routes, customers, garages and
+  chain members for a replacement driver. The room holds the latest
+  copy in memory, as described in [PROTOCOL.md](PROTOCOL.md#ai-players).
+  The driver checks idle seats once a second and sends changes at
+  most once every five seconds per seat. All seven fit the room's
+  burst of eight and sustained limit of two per second. A disconnect
+  can still precede the next update. An in-flight project or quote
+  cannot be reconstructed from a stale copy.
 - **Planners and an executor** (below).
 
 ### What the driver's game does
 
-The mod, in the HUD's Lua state (`tpf3mp/ai.lua`), answers the questions
-of the AIs its game drives, one after another while 1.5 ms of the frame
-lasts, and at least one a frame:
+The hook encodes each answer once. Modded resource paths and recipes
+can take a full industry report past a single 60 KiB frame. The agent
+checks and rejoins consecutive [local messages](HOOKS.md#the-bridge-what-travels-over-the-link)
+before it passes the report to the planner.
+
+The HUD's Lua state (`tpf3mp/ai.lua`) serves the driver's AI questions
+in order with a 1.5 ms frame budget. A town survey reads the game's
+building index once, works through the towns across frames, then
+checks each rival line. It can pause between individual buildings if
+that index is missing, between districts, and between queries for
+shopping and work trips. A freight survey works through the industries,
+nearby stations and lines in stages. If it finds no business it can use
+the town data for buses. Company observations reuse one clock reading
+and index each kind of registered object once. They can yield between
+stations, lines and vehicles. Checking which depots reach the road
+runs separately from the roster read. The reader stops starting work
+with up to 0.65 ms left for the last item and the answer. Only IDs and
+plain Lua values carry over. The mod can spread a large reply across
+up to 16 frames. The hook checks page order, company details, typed
+list limits and a shared Lua read limit before releasing one answer.
+This is separate from framing on the local link.
+Changing rooms discards unfinished work. Vehicle catalogs and terrain
+grids also resume across frames. The catalog restarts if the year changes
+during a read. Street surveys can pause after any edge. Fresh roster
+reads and route searches begin in a fresh frame. A search checks
+street membership once per entity while preserving all selected lane
+indices. It copies numeric edge references, then reads each transport
+network once, yielding between networks. An unreadable edge invalidates the
+route. Company-independent queries skip the roster. A single engine
+operation or build verdict can still overrun the frame budget.
+
+Terrain surveys keep the same 40 m spacing and boundaries. A complete
+48 by 48 block takes four 24 by 24 questions. Strips around it still
+use 16 by 16 tiles. Every cell is read once. A missing height or flag
+invalidates the survey before any build.
 
 - **Reads the world** the AI asks about: its company (money, the year,
   its loan offers from the game script's roster, its stations, its
@@ -172,18 +213,27 @@ for whom"):
 - **What it costs**: its vehicles' prices and running, its stops, and a
   depot where it has none by.
 
-It opens the line reckoned to bring most for its money
-(`Estimate::worth`), with the vehicles its load needs, four at most to
+It ranks routes by the estimated return on their cost
+(`Estimate::worth`), with a preference for filling gaps in its passenger
+network. It orders the vehicles the route needs, up to four at most to
 start, each leaving its depot a share of a round after the last (three
 bought at once ran one behind the other, run 63); the rest come as it
 runs full. It waits for none of them: the line is open with its first,
 the others are owed to it, their price laid by, and bought as their turns
 come while it looks to its next line (run 68's Normal AI, waiting on a
 truck line's four before anything else, planned nothing for a year of the
-game with six million in hand, its loan taking 300,000 a month). A line
-must be reckoned to make 50,000 a year and earn itself back in three and
-a half years, and a road line is begun only with half as much again as
-its reckoned cost in hand (run 68's Hard AI opened a line its stops left
+game with six million in hand, its loan taking 300,000 a month).
+
+A direct road service normally needs 50,000 annual profit and a
+3½-year payback. For an intercity bus paying recurring facility costs,
+the buses must recover their purchase price in 3½ years after all new
+upkeep, and the complete project including reusable facilities within
+10½ years. Normal and Hard compare the available buses on each route
+and check the quoted model is still for sale before purchase. While
+earnings fall short of loan payments, they discount a bus's return
+for the trip from the depot and the time to its first fare. This can
+favour a slightly dearer, faster bus when margins are similar. The
+opening requires a 50% margin over the forecast cost (run 68's Hard AI opened a line its stops left
 it no bus for); a town's own line, with what its stops, a depot where it
 has none by and its first bus are reckoned at (it began one with
 150,000 until runs 72 and 73 each left a town's line without a bus).
@@ -216,9 +266,16 @@ then asks for quotes on every track piece, the depot and connector and
 both stations before placing the first station. It keeps the larger of
 the facility quotes and the nominal facility cost, plus 10% on track.
 A changed site, a refused split or a change in terrain can still invalidate
-a quote. The game checks every actual build again. Cargo stations must reach
-a cargo taker when the game reports their catchment. Bridge 43 supplies
-the count, which does not identify a particular industry.
+a quote. The game checks every actual build again.
+
+On build 40464 the driver can check the intended industry's stock
+list against the cargo station's catchment. A neighbouring factory
+does not qualify. If the catchment takes time to settle, the driver
+checks again before laying track. An empty catchment also vetoes the
+build when only the count is available. If a built station is abandoned,
+the next driver remembers the failure and avoids paying for another
+railway at that source for the same product. Trucks can still use the
+industrial terminal. The game charges upkeep for the abandoned platform.
 
 **Choosing a train.** The planner compares affordable engines, car types
 and consist lengths on the proposed elevation profile. It limits speed by
@@ -227,10 +284,13 @@ and estimates time on grades, curves and station approaches. Freight
 returns empty. It assumes one tonne per cargo unit, 80 kg per passenger,
 rolling resistance of 0.0025, at most 1 m/s² lateral acceleration and
 10% extra time for stops and signals. These are forecasting assumptions.
-The train must fit the platform. For a known market, forecast fares are
-capped by both demand and throughput. The route must recover its capital
-within three years after annual running costs. A chain feeder without
-independent demand still depends on the outlet and its actual shipments.
+The train must fit the platform. Even an idle chain must have enough
+potential demand to justify the survey. The most it could earn is
+limited by production capacity and the remaining order in town or
+input capacity at the receiving works. The train's carrying capacity
+can reduce that estimate further. The route must recover its capital
+within three years after annual running costs. The estimate still
+depends on the other legs delivering their share.
 
 **Funding an opening.** A 13 million loan over 48 months with a 5%
 full-term fee takes 284,375 in a regular month. A forecast covers the
@@ -239,59 +299,302 @@ delivery. It counts only half of positive existing monthly earnings, 75%
 of the expected first receipt and all scheduled debt up to maturity. It
 keeps the minimum cash cushion and reserves the full purchase prices of
 vehicles still to come. Road fleet upkeep starts with each departure.
-Before building a freight terminal the planner prices the truck model
-for the cargo and any depot it needs. It can start with fewer trucks
-if they still pay and meet the delivery deadline.
+Normal and Hard check a low-cost truck alongside the one with the
+best throughput for its cost. On a shortlisted route they compare all
+models in the game's cargo-specific offer after pricing the terminal
+and any new garage. The investment includes the upkeep of both. If a
+last truck cannot recover its cost from the extra freight, the smaller
+fleet must still meet the delivery target. When buying the terminal
+and depot separately they also allow for a monthly debit between orders.
+A cash shortage delays this particular buyer for up to a quarter.
 
-**Fast rooms.** If the company earns less than the bank charges and
-two orders take at least one loan month, it reserves up to a year of
-payments, or more for a longer freight round. The planner ranks intercity
-bus routes by their eventual service and checks that one bus can open a
-paying service. A railway opened under this pressure starts with one
-track. On level straights it can lay three roughly 100 m edges as two of
-up to 160 m. On ordinary ground it can group up to nine edges in a
-kilometre into one order. The grouping preserves every planned height and
-bend. Bridges, tunnels and crossings keep their shorter builds. Every
-piece still goes through the game's price and collision checks. A build
-forecast of a year or more with outstanding debt allows 50% longer for
-deliveries without assuming any additional fares.
+The AI waits for its next action before fetching the vehicle offer and
+confirming a purchase. It skips malformed model entries, including
+resource names longer than 128 bytes and missing costs. A year
+with no usable bus suspends new bus routes, including local loops.
+Freight and rail surveys can still run. If a quoted bus disappears,
+the next route needs a fresh catalogue even within the same year.
+A substitute for a quoted road vehicle must match the capacity and speed without
+raising the purchase or running cost. If the **first** offer expires,
+the AI checks that it still owns the same newly created, unchanged
+and empty line before removing it. An expired later order frees that
+reservation. The working service stays in place.
 
-**Adding a passing loop later.** The company remembers a suitable stretch
-near the middle of a new single-track freight line. It waits until the
-loan is paid, the train has had time for a round, the line has earned
-a profit and at least a trainload of freight (60 units minimum) is
-waiting. It keeps enough money for the opening train's price or two
-million, whichever is more, beyond its normal reserves. It checks the
-stops, ownership and existing track before building the siding. Once it
-sees both routes through the switches, it submits both one-way exit
-signals in one order. Only seeing both exits working in the intended
-directions lets upkeep add a train. Missing or ambiguous track, a refused
-proposal or an unconfirmed signal leaves one train in service.
+A loan payment can land between the line order and purchase. While
+receipts catch up, the driver keeps the priced project for six game
+months at the current pace, at least one action interval. It checks
+the balance, order of stops, absence of vehicles, garage connection,
+fleet limit and latest offer before trying again. An expired wait
+still needs proof of an unchanged empty line before cancellation.
+A shortfall alone does not disqualify a route permanently. Only
+after a new company statement confirms the deletion can the AI
+survey that link again. Only claims made for that opening are
+released. The first customer of a shared supplier keeps its claim.
 
-The driver saves up to 32 sites with the company. A replacement driver
-waits out an action interval and checks the actual switches and signals
-again. It can pick up an upgrade even when the previous driver's last
-order reached the game ahead of its memo.
+A confirmed new line reserves the route and buyer in the memo
+before the first purchase. A replacement driver that sees a pending
+line has no quote and leaves it alone. This can leave an empty line
+on handover. The original driver can finish the job once it has cash.
+The first successful assignment records the road depot against the
+line in the driver's memo. A farm's loading stop belongs to the farm
+and can be missing from the operator's station list. A garage on
+another road network can take the money and leave the truck stranded.
+If the purchase or assignment stays unconfirmed, further purchases
+for that road or rail line stop, including after a handover. The AI
+sells the new vehicle only if a fresh company view still shows the
+identified model idle in the depot and absent from every line.
 
-**Expanding a fleet.** A queue can persist through several planning cycles.
-The AI lets the scheduled vehicles depart first. Where the timetable and
-accounts are available it waits until the newest vehicle has had time for
-a round and the line has made a profit. It skips lines with reported
-problems. A loaded train on a journey longer than a year can survive a
-gap between deliveries even when the last twelve months show no fares.
+**Opening under pressure.** When two orders cost a full loan month
+and earnings fall short of repayments, the planner reserves up to a
+year of payments, more for a longer freight round. It checks that one
+bus can open a paying intercity service. With other AI seats and a loan
+outstanding it also starts intercity routes with one bus and waits for
+observed loads before adding more. While earnings fall short the
+usual limit is two unproven routes. Normal and Hard can test a third
+intercity bus route once two other working routes earn money both
+over the year and in the latest quarter, earnings after facility bills
+are positive, and free cash can cover two launches with separate
+depots. This exception cannot start a railway or a supply chain.
+An unproven Easy company usually
+waits for its first line to settle. In competition it can also try
+two if the debt comes due within one bus lifetime and it can fund two
+separate services plus a year of payments. Feeding a station or
+completing a supply chain still takes priority.
 
-**Transfers and competition.** The planner checks a bus path both ways
-before building between towns. Normal and Hard can connect local and
-intercity routes at a common bus stop, up to three lines at one stop.
-Passenger feeders target a stop within 150 m of the railway station.
-This distance test cannot establish a walkable path through every street
-layout. Industries' own cargo terminals serve as transfer points between
-incoming and outgoing supply lines. The planner deducts shipped volume
-before sizing trucks. Hard can compete on a visibly operating corridor
-with at least 120 unserved trips and more than twice as many unserved as
-served. It assumes half the remaining market is available. It can also
-compete for unshipped output when a rival carries some production but
-less than a third. The planners exchange no private route intentions.
+On an uncovered loan with at most eight years left, Normal and Hard
+test a more expensive bus against lower demand. In competition with
+known infrastructure charges, a model over 1.5 times the standard
+choice must earn its keep with roughly two thirds of the expected
+travellers. Eight years allow one year to open and two 3.5-year
+recovery periods.
+
+**Building railways.** In a fast room, straight sections can use two
+edges up to 160 m in place of three roughly 100 m edges. Normal and
+Hard can combine up to nine ordinary ground edges within a kilometre
+in one order at any speed. The grouping preserves heights and curves.
+Crossings, tunnels and bridges keep their short pieces. The planner
+checks price and collisions and can retry a refused group in shorter
+pieces before committing to the stations. A build forecast of a year
+or more on credit allows 50% longer for deliveries at the same fares.
+
+**Passing loops.** Normal and Hard can open a passenger line or a
+railway built on credit with one train and add sidings as demand grows.
+The planner records up to 32 surveyed sites. It checks the current
+track and stations, allows a full round for each train and looks for
+a paying line with no reported problems. It needs a trainload waiting
+(at least 60 units), or 60 units with a high measured load. A falling
+passenger queue can postpone another train. Easy waits for its loan
+to end. Normal and Hard can expand while paying the bank if their
+earnings cover the payments and they can reserve the next round.
+
+The AI checks the cost of a suitable train before building a siding.
+It verifies both paths through the switches, orders the two one-way
+exit signals together and checks both directions again. Only verified
+loops count towards the limit of one more train than loops. This also
+applies to loops built before the railway opens. A replacement driver
+checks the world before continuing. An unconfirmed order cannot
+authorize an extra train.
+
+**Growing fleets.** Let the scheduled vehicles leave and the newest
+one complete a round before adding another. In addition to its load
+threshold, a Normal or Hard intercity operator checks whether the
+waiting riders can pay for the extra bus. It counts the queue just
+once for the whole line. It compares eligible models against the actual
+round time and can serve the better-paying queue first. With two or more
+buses in service it checks the largest monthly cash gap over the year
+ahead, including the end of each loan. When buying another bus would
+leave that gap uncovered, it waits for a whole busload. A single
+bus at half load on average may be full in one direction. Where
+a full load of passengers is waiting and the vehicle is known, it
+checks whether a second departure can pay.
+
+A paying delivery fleet can grow on repeated queues smaller than
+60 units when it has a known vehicle and order. The factory can also
+hold a surplus while its platform queue reads zero. Normal and Hard
+check actual shipments, receipts in town and room in both annual
+totals. The factory needs a truckload in output stock. For a factory
+making a single product, a truckload remaining in the line's queue
+can also qualify. This lets a new chain grow after production has
+started, even when its first survey saw zero output. A gap in that
+queue resets the observation. This needs one known outlet,
+no competing pickup at the source, two rounds of operation and
+observations at least one round apart with the same fleet size. The
+existing trucks must earn their keep. The next one must cover its
+price in 3½ years on the extra demand alone, accounting for empty
+returns and the observed round time. A recent delivery can protect
+a profitable fleet through one quiet round. After a driver change
+the large-queue rule still works without that local history.
+
+For another train the planner checks current prices, running costs,
+pulling power, platform length, observed round time and income per
+train. The initial passenger train takes up to three coaches. A busy
+line can justify a longer follow-up train. A loaded train on a journey
+longer than a year can survive a gap between receipts.
+
+**Public passenger networks.** The planner checks a bus path both ways.
+Normal examines up to three routes per survey and Hard up to five. A
+shortage of cash can reduce the opening fleet or delay a route without
+marking the road impassable. Normal and Hard favour a link to a new
+town or a bridge between their own separate networks. Only a shared
+stop on working lines connects them. The price test credits direct
+riders alone. A street stop can join up to three lines, provided it
+has two terminals, no broken service and fewer than 32 waiting.
+Easy shares a stop with just one other working service and only with
+fewer than 16 waiting. It buys the least expensive bus that can pay
+for the trip. In competition on an opening loan below 5 million, Easy
+also considers which end has more viable branches for its first depot.
+
+On credit with known upkeep, an intercity line opens with one
+district in each town. When both ends need a depot, potential later
+branches influence which town gets it. A subsequent service can use
+a connected road depot up to 3.5 km away, even if both towns are new
+to the network.
+The driver checks the dispatch route before the first build and
+requires a reported path length. The drive may take at most 40% of
+a game year and cover at most 4.5 km. The funding check includes
+that initial empty trip. A vehicle still needs to reach the actual
+stop from the depot after the line opens.
+
+When no single route can open on its own, Normal and Hard can look
+for two unserved branches with a common garage. This is an opening
+for a new road company with one loan and known prices. Both directions
+of both roads need usable lengths. Each line must pay for its bus,
+one outer stop and half of the common works. Both must still make
+at least 50,000 a year with all the garage bills charged to that line.
+Cash must cover both purchases with the usual margin and a year of
+bills before any ticket sales. The projected balance must also cover
+the last payment. A garage quote over that limit stops the project
+before either stop is ordered. The game prices the sites again after
+construction. The stronger branch starts first. Its partner must
+still win a fresh survey and have room at the interchange.
+
+On two-stop intercity routes Normal and Hard keep the first stop near
+the homes. At the outer end they prefer a stop within 260 m of homes
+and the centre of another district with reported trips, where possible.
+This is a siting preference. It adds no assumed fares and straight-line
+distance alone cannot guarantee a walkable path.
+
+An established operator with known costs checks whether local riders
+can support a new stand-alone depot. Even by an existing garage,
+Normal and Hard check the town window's own shopping and work
+destinations when both counts and all three district centres are
+known. After subtracting people already riding, they price the two
+direct distances by the remaining demand. A local loop needs a chance
+to cover at least two stops and one bus. Easy only runs to one other
+district. It checks each separately with its cheap bus and serves the
+one with the larger viable surplus. Normal and Hard also check the
+first local business. Railway feeders have their own rules. Before
+paying for a first stop the operator needs a site for a second one. If the usual intercity bids run out, two
+profitable direct routes with a year of evidence can justify trying a
+single bus on an unserved pair. This can extend an existing network
+via a shared stop or test a separate district. The driver uses one third of the
+observed improvement over its fare forecast, bounded by the weaker of
+the two results and the network average. The assumed share of trips
+cannot exceed 55% on Normal or 60% on Hard. A trial requires no debt
+and enough free cash for twice the planned investment.
+
+A single working stop near the residential centre need not rule out
+the rest of the town. Normal and Hard can connect that stop directly
+to distant shops or workplaces. They require a profitable company
+with no loan, an uncrowded transfer, a garage already nearby, their
+own year's costs and enough public demand for that specific district.
+They price both directions, the trip from the garage and one new
+stop. Only the local journeys enter the calculation. The first bus
+must leave another opening's cost in cash.
+
+Normal and Hard check a local loop's earnings per bus before adding
+capacity. On an intercity line with two or more buses, they allow
+for the next arrival's spare seats before pricing an extra departure.
+They use the smallest known bus and the reported load. A single
+bus can still need help on a busy outward leg. They reserve costs
+for the existing fleet and the new bus through the next leg, including
+a debit on arrival, up to 12 months. Clearing the last loan leaves
+running expenses in place. At high speed Easy can shorten its usual
+construction reserve to buy one bus for a profitable, full service.
+It needs at least a busload waiting, current accounts and cash for
+two orders, the first leg, running costs and scheduled repayments.
+
+Before selling a vehicle from a profitable fleet for low
+load, they require light loads over at least one full round trip.
+A truck that reports 1% on the way home can be full on the way out.
+Each difficulty also gives a loaded service whose round takes longer
+than the annual ledger a full round to collect fares again. If it
+still earns nothing, the usual loss checks apply. The clock uses
+vehicle age in game months and restarts if the first vehicle or the
+fleet size changes. Broken services get immediate consideration.
+
+A bus or truck near retirement can also be the last vehicle on
+an unprofitable line. If the annual loss exceeds a quarter of its
+costs, with no recent recovery, the AI defers renewal while it
+watches a whole round. A returning profit lets it replace the
+vehicle. A sustained loss lets it shrink or close the service
+before buying a replacement, even if it cannot currently afford
+one. The normal checks for a dead line with no income, load or
+queue still apply.
+
+A factory's outlet may finish three short trips while its first load
+of raw material is still on the road. If the supplier has cargo,
+a queue or a recent delivery, the unpaid outlet may wait for one
+supply round and another one and a half outlet rounds. This allows
+for a missed pickup and the onward journey. The extra wait is capped
+at 4,500 game seconds from the supplier's start. Known service
+problems or a missing timetable rule out this extension.
+
+A truck can be unloading when that allowance runs out. Once it
+shows more than 1% load and zero fares, the driver gives it one
+round to finish and collect the fare, even if it reads empty before
+the accounts update. Changes in load do not restart that clock.
+A continuing loss or reported fault still prompts a review.
+
+Passenger rail surveys consider up to 20 large towns on Normal and 160
+on Hard, using reported destinations where available. A bus serving the
+town does not preclude a later feeder to its railway. The feeder needs
+a stop within 150 m of the station. Distance alone cannot establish
+a walkable path through every street layout.
+
+**Competition.** A rival's newly opened corridor gets time to attract
+customers. With riders observed, at least 120 trips still unserved and
+more than twice as many unserved as served, Normal prices a third and
+Hard half of the unmet demand. Two existing passenger services rule
+out a third. Empty lines and freight services do not count. Easy
+leaves the route alone. Hard may
+also bid for unshipped freight where a rival takes some output but
+less than a third. When the current lines still fall short of loan
+payments, a new branch competing for passengers uses an existing
+garage once the first line is open. An operator can still build a
+new garage to reach an unserved corridor if it can cover the cost.
+
+**More than one buyer.** The planner indexes buyers by cargo and checks
+the outward and return roads. A failed road or an expensive terminal can
+leave a second customer viable. A stop order must produce a new
+confirmed station before the AI can open the line.
+
+**Delivery time.** Use the current target in the cargo lifetime
+window for that cargo, including custom types. The target changes
+with the year. Skip new routes for a cargo whose target is unknown.
+These forecasts guide investment. Traffic, queues and uneven departures
+can still delay a load. An existing service is judged on its results.
+
+For a producing industry allow one departure interval at the source,
+the longer of the two drives and half the stop allowance. Recheck
+the fleet the company can afford after getting actual prices. An
+idle mill has no queue to measure. Price the smallest opening fleet
+that can meet the target with half an interval of waiting and count
+no receipts from nonexistent production. On rail, compare the loaded
+journey plus half a round of waiting for the first train with the
+same target before buying either station.
+
+Normal and Hard can take spare output from a single-product supplier
+to another town by road. Earlier deliveries must be profitable and
+accounted for, with at least half the earlier order supplied. The AI
+reserves each buyer's full limit or total shipments, whichever is
+higher, and requires at least 30 units a year left over. Uncertain
+orders, shared producers, broken routes and supply chains are excluded.
+The memo identifies earlier customers across a driver change.
+A failed road or railway survey applies to one destination. Towns
+keep their identity as their delivery district moves. An independent
+rail project must be able to pay for a train, its stations and a depot
+even assuming free track before it requests any terrain.
 
 **What its lines then earn takes rounds to show.** A fare is paid where
 a rider gets off, and a round between two towns takes most of a year.
@@ -347,8 +650,24 @@ or one fewer shows in a line's load and money only over the next weeks.
      none of it if one is not: runs 43 and 48 built a meat railway from a
      farm that makes meat only of grain, and it ran empty when the grain
      leg found no road after it. A leg that fails ends its chain; one no
-     road joins is left out of its chains for an hour. Its memo keeps each
-     chain's lines (the latest 16 chains), and no line of a chain is sold
+     road joins rules out just that supplier and customer for two
+     nominal game years at the selected speed, at most an hour. The
+     next survey can choose a different supplier or town. A supplier
+     missing a necessary input can give way to a more distant one.
+     Skip a new chain when a required input is already at full
+     capacity. Check the supplier's spare output after shipments,
+     including when only an overall shipping figure is available.
+     It checks both road directions and asks for a real truck model
+     for each input. A remote supply without a shared garage also
+     needs a workable construction proposal on a public street.
+     Before placing the first terminal, it reserves enough trucks for
+     each input to meet its delivery target, the garages it still needs
+     and the expense of one round without receipts. The reservation follows the input
+     until the planner starts that leg. The company checks the actual
+     prices and vehicles again when it dispatches. A failed cash check
+     delays another attempt for up to a quarter of a game year. A
+     missing vehicle or road can send it to a different supplier.
+     Its memo keeps the latest 16 chains that opened a line, and no line of a chain is sold
      from or closed until every line of its chain has run a tenth of its
      life (twice a line's twentieth), its cargo first made, then carried
      on; till then its lines count as settled nowhere, holding nothing
@@ -357,8 +676,9 @@ or one fewer shows in a line's load and money only over the next weeks.
      aboard or waiting) is closed without waiting for its year (run 51's fuel
      railway and its crude oil trucks earned nothing for months, the railway
      losing 495,000): run 48 closed a fuel line six months in, eight minutes
-     after the crude oil line feeding its refinery opened. It takes chains in turn with single lines,
-     with at least 1.5 million to spend;
+     after the crude oil line feeding its refinery opened. It considers
+     chains when no standalone cargo prospect qualifies and at least
+     1.5 million is available to spend;
    - passengers, within a town (its districts) and between towns (their
      sizes, distance and how they are reached already). *Built so far
      (2026-10-31):* since bridge version 36 the towns answer says, for
@@ -410,10 +730,10 @@ or one fewer shows in a line's load and money only over the next weeks.
    its busy stops; doubles a busy single track or adds passing loops;
    extends lines that would earn more; and closes lines that lose money.
    *Built so far (2026-10-30), for its bus and truck lines:* at every look,
-   once its new lines have their first vehicles, it replaces the most worn
-   road vehicle past its life (Easy and Normal at 100 % of its lifespan,
-   Hard at 90 %, as the game's vehicle window reckons it: since bridge
-   version 34 the company answer says how worn each vehicle is) with the
+   after the opening fleet and any sales due before renewal, it
+   replaces the most worn road vehicle past its life (Easy and Normal
+   at 100 % of its lifespan, Hard at 90 %, as shown in the vehicle
+   window and reported by the game since bridge version 34) with the
    best model of the year, the vehicle window's replace, so it keeps its
    line; adds one vehicle to a bus line running at least 90, 80 or 70 %
    full with passengers waiting, or to a cargo line with 60 of its cargo
@@ -462,23 +782,31 @@ or one fewer shows in a line's load and money only over the next weeks.
    multiply this unrounded share by the full-term interest rate, then
    round the two parts independently. The final instalment settles rounding
    differences. The company reports outstanding principal and scheduled
-   payments for each loan. It keeps four months of its
+   payments for each loan. The game's line journals exclude station and
+   depot maintenance. Where reported, the planner subtracts the current
+   annual bill once when assessing loan cover, monthly earnings and
+   reserves. It keeps four months of its
    loans' payments in hand beyond its difficulty's reserve before it spends,
    and four months of what its lines lose where they lose money together.
-   It borrows to start out (a founded company has no money) what its first
-   lines need: of the offers paid back over two years or more that lend 5
-   to 15 million, the one that takes least a month for what it lends (a
-   line between two towns takes a year to show what it earns, and a loan
-   paid back over many years leaves it room); else the one at the lowest
-   rate that lends 5 million or more, the smallest of equals, else the
-   lowest rate of any; never a loan paid back
-   within the year, whose payment no new line carries (5 million over 12
-   months took 425,750 a month in the long run of 2026-10-31). A loan can
-   only be paid back whole, and what it does not build on it pays interest
-   on: run 52's AIs started on 27 and 23 million at 10 %, built bus lines for
-   about five, all of them paying, and by 1930 stood at 13.7 and 7.1 million
-   below nothing with 13.6 and 14.3 million still owed. After, only when what its
-   lines earn a month beyond what its loans take covers the new loan's
+   A new company needs a known payment schedule of at least two years.
+   It usually seeks 5 to 15 million with a low monthly payment per
+   unit borrowed, falling back to cheaper eligible offers. With other
+   AI seats it also compares how much two lines must earn to recover
+   the capital spent and the **entire** interest charge after allowing a
+   year for the first fares. Unspent principal can pay the bank. It
+   earns nothing. A long loan can lower the required monthly earnings
+   and still cost significantly more in total. The planner checks
+   that the alternative would cover the opening and a full year of
+   payments. The opening estimate includes two garages, four stops,
+   two buses and a year of facility bills. With known prices it reads
+   the current bus offer, then checks the bank again.
+   The comparison allows offers from 2.5 to 40 million, up to 24 years
+   and up to 12% over the term. Normal and Hard can consider up to
+   60 million with known vehicle and facility prices if it also lowers
+   the earnings required with only one opening. Missing loan schedules
+   block borrowing. Closing the last line in overdraft gives no new
+   startup credit. It borrows again only when what its lines earn a
+   month beyond what its loans take covers the new loan's
    payment 3, 2 or 1.25 times over (Easy, Normal, Hard); never to pay its
    loans. While its settled lines lose money together and its lines do not
    cover its loans it starts nothing new, its upkeep selling what loses;
@@ -489,24 +817,36 @@ or one fewer shows in a line's load and money only over the next weeks.
    together is passed over while the other pays, and no railway is begun
    while its railways lose; the lines it closed count, as its memo keeps
    them (the latest 16, each one's loss over its last year), and one
-   train of either kind that lost money is enough. No railway of either
-   kind is begun before its settled lines make 90,000 a month, what a train
-   costs to run: every AI train of the long runs lost money in its first
-   year, run 51's fuel train taking 146,000 against 930,000, its refinery
-   fed by one crude oil truck, and its company below nothing. One passenger
-   train that lost money was enough before: run 46's Hard AI closed one
-   that lost 695,803 in its first eight months and planned another at once.
-   It opens no new line while one, two or three of its lines (Easy,
-   Normal, Hard) are too young for their money to say anything (no
-   vehicle a twentieth through its life), twice as many once two or more
-   of its settled lines earn together (run 52's Hard AI, opening three at a
-   time, built some four lines a year, all paying), a production chain's later legs
-   and buses to its own stations excepted: the long run's Hard AI opened
-   nine lines in its first sixteen minutes, before any had earned, all of
-   them losing, and both AIs ran below nothing.
-   Flush, its lines covering its loans, it pays back the dearest loan whose
-   remainder its cash covers beyond its cushion by 3 million. In the long
-   run of 2026-10-30 it had borrowed whenever it ran short: 98 million at
+   train of either kind that lost money is enough. A freight railway
+   can start on its own forecast. Passenger trains need towns with
+   enough houses in reach of both station sites.
+
+   A cash dip below the borrowing threshold can resolve itself. The
+   company keeps a month of known facility bills, line expenses and
+   instalments in reserve. It can wait if it has this cash and both
+   recent and annual earnings after bills and payments would bring
+   it back above the threshold in a month.
+
+   Normally one, four or six young lines (Easy, Normal, Hard) can be
+   finding their first passengers or buyers at once. Evidence of profit,
+   the company's preferences and money sitting idle can change those
+   limits. Separate limits apply under competition as described above.
+   With scheduled orders filled, it can repay the most expensive
+   affordable loan while keeping the payment cushion and another
+   3 million. Earnings must cover repayments unless the company is
+   profitable and this clears its last debt. If that debt takes more
+   than the fleet earns, it can repay sooner with a full year of known
+   operating costs left in cash. This requires working lines, a fleet
+   at least a year old, positive annual and recent returns after upkeep
+   and an outstanding fee larger than the year's running costs. To use
+   this smaller reserve, every vehicle must appear exactly once on its
+   own line. An idle vehicle or an incomplete survey rules it out.
+   After an early repayment the driver waits for the loan to disappear
+   from the statement. A monthly debit can change its balance while
+   the order is still in transit. An unconfirmed order goes back to a
+   fresh survey after the usual retries. The log reports replacements
+   only when the company actually orders a vehicle.
+   In the long run of 2026-10-30 it had borrowed whenever it ran short: 98 million at
    Hard, 86 owed, 8 million in interest a month against under one earned.
 
 ### Building, mode by mode
@@ -528,7 +868,11 @@ or one fewer shows in a line's load and money only over the next weeks.
   prices up to six placements on the eight likeliest streets (a town's
   away from its middle, a cargo's nearest its industry), in an order of
   its own, and builds the one that touches nothing that stands (another
-  street, a track, an industry), the cheapest of those. A depot clears the
+  street, a track, an industry), the cheapest of those. When opening
+  two branches at a shared garage it also checks both sides of the
+  nearest eligible street among the six placements. The shorter
+  dispatch breaks ties between equally clear and affordable sites.
+  A depot clears the
   town buildings in its way and pays for them: in the fixture's towns the
   same depot cost 207,000 on open ground and up to a million among houses.
   The game says "Collision" of every depot, its own street's new halves
@@ -536,7 +880,12 @@ or one fewer shows in a line's load and money only over the next weeks.
   because its street changed under it (no edge left to split), it reads
   the streets again, twice at most (investigation, "Depots"). A truck
   station is priced the same way among the district's nearest streets,
-  the cheapest of up to six built. No construction is built whose verdict
+  the cheapest of up to six built. Before choosing the nearest four
+  streets for a terminal, it excludes company streets and those
+  whose split would rebuild a configured junction on a company edge.
+  Depots use the same test. A native construction quote can succeed
+  even when the room would refuse the junction change.
+  No construction is built whose verdict
   touches something that stands (another company's station, a street, a
   track): the game says "Collision" of it but builds it over that, as an
   AI rail depot once stood across a player's station. *Built so
@@ -679,22 +1028,16 @@ or one fewer shows in a line's load and money only over the next weeks.
   straight line on the ground (400 m for a train of twelve),
   crossing no street, on whichever side the land is free, leaving and
   rejoining the line at two of its nodes as switches; then two one-way
-  signals (the path signal of its year), each put to the verdict: one on
-  the line's own track by the loop's far end passing trains on, one on
-  the loop's track by its near end passing them back, so each direction
-  keeps to its own track and waits at its exit for the single track
-  ahead. A refused loop or signal is skipped. A line whose trains leave a
-  trainload (60) of cargo or passengers waiting gets another train at its
-  rail depot, up to one more than its signalled loops (n loops pass n + 1
-  trains on single track): its first train's engine where the year still
-  offers it, with as many of its cargo's roomiest wagons as the platforms
-  take. Normal and Hard also join two large towns (150 buildings or more
-  each, 3 to 10 km apart, the most people for the fewest kilometres, a
+  signals (the path signal of its year) in one order, one for each
+  direction on separate tracks. The planner verifies both exits before
+  increasing capacity and checks current train prices again before
+  buying. Normal and Hard also join two large towns (150 buildings or more
+  each, 3 to 10 km apart, ranked by forecast fares when available, a
   pair it has not joined or given up on, known by the two towns' ids; a
   pair given up for want of a route or a station's place stays given up,
   in the memo its next driver keeps, one given up for money is tried
   again) by
-  passenger train, in turn with buses, its stations among the towns'
+  passenger train, with its stations among the towns'
   houses: since bridge version 40 the land answer marks the cells built on
   by town houses alone, which a construction may clear for their price, as
   a player puts a station in town. Its station places run from 60 m out of
@@ -835,17 +1178,18 @@ for Part 3's lines, vehicles and stations where they need them.
 ## Testing
 
 Run `cargo test -p tpf3mp-ai` for the focused suite, including
-50-year regression scenarios, missing signals and driver changes. Run
-the offline matrix at 1× and 4× and the separate distance pricing test with
+50-year regression scenarios, missing signals and driver changes.
+Use the following command for the longer offline tests, including
+simultaneous opponents competing for the same passengers.
 
 ```sh
-cargo test -p tpf3mp-ai --test brain seasons:: -- --ignored --nocapture --test-threads=1
+cargo test --release -p tpf3mp-ai --test brain seasons:: -- --ignored --nocapture --test-threads=1
 ```
 
-[The offline test report](../investigation/AI_ECONOMY_1.7.0.md) describes
-its inputs, cash accounting, results and limits. It exercises each AI
-independently. The multiplayer ladder and ordinary player starts still need
-the game.
+[The network trials](../investigation/AI_NETWORKS_1.7.0.md) record
+the ordinary starts, accelerated timings and matched comparisons.
+[The earlier economic tests](../investigation/AI_ECONOMY_1.7.0.md)
+describe single-company inputs, cash accounting and limits.
 
 - **`tpf3mp-ai` on its own.** Planners on made-up terrain (a route
   around a hill, over a lake, between two towns), routes within the
@@ -878,5 +1222,5 @@ the game.
   closed); limits come from the game's templates, not from copies.
 - **Strength takes playing to tune.** The ladder runs unattended in the
   rig.
-- **Players may feel crowded out.** Easy and Normal leave what others
-  serve well alone; only Hard competes for it, and only by the rules.
+- **Players may feel crowded out.** Easy avoids a rival's passenger
+  corridor. Normal and Hard need visible unmet demand before entering.

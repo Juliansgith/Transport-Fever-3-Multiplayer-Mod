@@ -649,6 +649,7 @@ function data()
 	-- Its head (tpf3mp/companies.lua, DECISIONS.md D22, proposed) also sets
 	-- or takes away its password, sends players out, and opens or closes its
 	-- stations to other companies' lines.
+	local DIFFICULTY = { easy = "Easy", normal = "Normal", hard = "Hard" }
 	local function companyRows(rows, status, shared, drafts)
 		local roster = shared.companies
 		if not roster then return end
@@ -694,6 +695,10 @@ function data()
 			}
 		end
 		local function blank(text) return type(text) ~= "string" or text:match("^%s*$") end
+		local difficulties = {}
+		for _, seat in ipairs(status.ais or {}) do
+			difficulties[seat.id] = DIFFICULTY[seat.difficulty] or tostring(seat.difficulty)
+		end
 		local names, byId, companyOf, mine = {}, {}, {}, nil
 		for _, p in ipairs(status.players or {}) do byId[p.id] = p end
 		for _, m in ipairs(roster.members) do companyOf[m.player] = m.company end
@@ -743,10 +748,14 @@ function data()
 				end
 			end
 			card[#card + 1] = gap(6)
-			card[#card + 1] = label("Players  " .. (names[c.id] and table.concat(names[c.id], ", ") or "Nobody yet"),
-				"font-scale-annotation", nil, 38)
+			-- A removed seat can return to this company. It remains
+			-- reserved for the AI even without a current driver.
+			local ai = companies.isAi(c.founder)
+			local who = ai and ("AI player (" .. (difficulties[c.founder] or "inactive") .. ")")
+				or ("Players  " .. (names[c.id] and table.concat(names[c.id], ", ") or "Nobody yet"))
+			card[#card + 1] = label(who, "font-scale-annotation", nil, 38)
 			children = {}
-			if c.id ~= mine then
+			if not ai and c.id ~= mine then
 				if c.locked then
 					-- Its password, typed here; the room seals it, and only
 					-- the seal reaches the games.
@@ -767,7 +776,7 @@ function data()
 					companyOp(shared, { Join = c.id }, "Joining " .. c.name, nil, password)
 					drafts.joinPassword:set("")
 				end)
-			elseif c.id ~= 0 and #(names[c.id] or {}) <= 1 then
+			elseif not ai and c.id ~= 0 and #(names[c.id] or {}) <= 1 then
 				-- Its last player dissolves it, once it owns nothing.
 				children[#children + 1] = button("Dissolve", "Dissolve " .. tostring(c.name)
 					.. " once it owns nothing, and play for the room's first company again",
@@ -1019,7 +1028,6 @@ function data()
 		for _, p in ipairs(status.players or {}) do
 			if p.me and p.owner then owner = true end
 		end
-		local DIFFICULTY = { easy = "Easy", normal = "Normal", hard = "Hard" }
 		for _, ai in ipairs(status.ais or {}) do
 			local tags = { "AI", DIFFICULTY[ai.difficulty] or tostring(ai.difficulty) }
 			if ai.yours then tags[#tags + 1] = "your game drives it" end
@@ -1040,7 +1048,9 @@ function data()
 		end
 		-- Where the server seats them: off unless its operator turns them on.
 		if owner and status.ai_seats and #(status.ais or {}) < 7 then
-			local adds = { label("Add an AI player:", "font-scale-annotation") }
+			-- The 192-wide player list does not scroll sideways. A caption
+			-- on the same row as the three choices hides the Hard button.
+			local adds = {}
 			for _, d in ipairs({ { "easy", "Easy" }, { "normal", "Normal" }, { "hard", "Hard" } }) do
 				adds[#adds + 1] = builtin.Button{ meta = { class = "secondary", tooltip = "Seat a " .. d[2] .. " AI player" },
 					content = builtin.TextView{ meta = { class = "font-scale-annotation" }, text = d[2] },
@@ -1049,7 +1059,10 @@ function data()
 						notice = ok and ("Seating a " .. d[2] .. " AI player...") or ("Not seated: " .. tostring(why))
 					end }
 			end
-			players[#players + 1] = box(adds, true, PLAYERS_WIDTH - 24)
+			table.insert(players, 1, box({
+				label("Add an AI player:", "font-scale-annotation"), gap(4),
+				box(adds, true, PLAYERS_WIDTH - 24), gap(8),
+			}, false, PLAYERS_WIDTH - 24))
 		end
 		local companies = {}
 		companyRows(companies, status, shared, drafts)
@@ -1241,13 +1254,7 @@ function data()
 			-- The questions of the AI players this game drives
 			-- (tpf3mp/ai.lua; docs/AI_PLAYERS.md): a few a frame.
 			if link then
-				local served, why = pcall(require("tpf3mp.ai").serve, link, {
-					roster = function()
-						local state = scriptState()
-						return state and state.companies
-					end,
-					registry = registryNow,
-				})
+				local served, why = pcall(require("tpf3mp.ai").serve, link, { state = scriptState })
 				if not served then say("answering the AI players failed: " .. tostring(why)) end
 			end
 			if link and guardedCmd then

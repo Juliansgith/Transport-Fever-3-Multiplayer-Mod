@@ -168,6 +168,19 @@ impl Profile {
         }
     }
 
+    /// A competing passenger line only becomes visible once a bus
+    /// actually runs on it. Allow for founding, a loan, stops, a depot,
+    /// the line, purchase and assignment, plus survey and confirmation
+    /// time. No rival plan or reservation passes between companies.
+    pub fn opening_lead(&self) -> Duration {
+        let actions = if self.difficulty == AiDifficulty::Easy {
+            8
+        } else {
+            10
+        };
+        (self.action_gap * actions + Duration::from_secs(10)).max(Duration::from_secs(30))
+    }
+
     /// How long until the next look at the company, at a room speed in
     /// percent (100 is 1x): sooner the faster the room runs, never sooner
     /// than its actions may follow each other.
@@ -199,6 +212,20 @@ mod tests {
             hard.action_gap >= Duration::from_secs(1),
             "no faster than a quick player"
         );
+    }
+
+    #[test]
+    fn opening_surveys_leave_room_for_the_previous_operators_pace() {
+        for (difficulty, seconds) in [
+            (AiDifficulty::Easy, 170),
+            (AiDifficulty::Normal, 60),
+            (AiDifficulty::Hard, 30),
+        ] {
+            assert_eq!(
+                Profile::of(difficulty).opening_lead(),
+                Duration::from_secs(seconds)
+            );
+        }
     }
 
     #[test]

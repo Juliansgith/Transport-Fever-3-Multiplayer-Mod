@@ -1,9 +1,10 @@
 # Protocol
 
-Current integration: protocol **23**, bridge **29**, action schema **29**.
-This selective combination differs from both prior dev and PR #37; all
-participants and the relay must be upgraded together. Numbers in feature
-history below describe their original introduction.
+This revision uses protocol **26**, the local hook and agent bridge
+**49**, and action schema **29**. The hook and agent must agree on
+the bridge version. Cargo delivery targets are local observations
+and do not change the room protocol or its log. Numbers in feature
+history below describe the versions that introduced those features.
 
 This page defines the semantics and invariants of the TPF3-MP protocol. The
 exact fields live in `crates/tpf3mp-proto`, which is the source of truth; this
