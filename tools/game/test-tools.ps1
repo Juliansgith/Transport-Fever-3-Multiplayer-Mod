@@ -5,6 +5,17 @@ foreach ($file in Get-ChildItem $PSScriptRoot -Filter '*.ps1') {
   [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
   if ($errors.Count) { throw "$($file.Name): $errors" }
 }
+# Inspect the room parameters without evaluating any setup or launching a game.
+$room = Get-Command -Name "$PSScriptRoot\room.ps1"
+$range = $room.Parameters['StepRate'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateRangeAttribute] }
+if ($range.MinRange -ne 1 -or $range.MaxRange -ne 240) { throw 'Rig step rate must match RoomSettings::is_valid' }
+$batches = $room.Parameters['BatchLimits'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidatePatternAttribute] }
+foreach ($valid in '4','5','8','16','16,4','4,5,8,16') {
+  if ($valid -cnotmatch $batches.RegexPattern) { throw "Batch limit unexpectedly rejected: $valid" }
+}
+foreach ($invalid in '0','24','25','26','125','16,','25,26','25x',',25') {
+  if ($invalid -cmatch $batches.RegexPattern) { throw "Invalid batch limit accepted: $invalid" }
+}
 $root = Join-Path ([IO.Path]::GetTempPath()) ('tpf3mp-probe-tests-' + [guid]::NewGuid())
 $saved = @{}
 foreach ($name in @('TPF3MP_GAME_WORK','TPF3MP_GAME_LOCAL','TPF3MP_GAME_EXE')) {
@@ -15,6 +26,80 @@ try {
   $env:TPF3MP_GAME_LOCAL = $root
   $env:TPF3MP_GAME_EXE = Join-Path $root 'unused.exe'
   foreach ($player in @('p1','p2')) { New-Item -ItemType Directory -Force "$root\fixture\$player" | Out-Null }
+  # A console stand-in appends marked rows to a private fixture.
+  # Use the real flattening and log reader without touching a game.
+  $mock = Join-Path $root 'tools\game'
+  New-Item -ItemType Directory -Force $mock, "$root\crash_dump" | Out-Null
+  foreach ($file in 'env.ps1','console.ps1','company-lines.lua','company-value.lua','companies.ps1') {
+    Copy-Item -LiteralPath "$PSScriptRoot\$file" -Destination $mock
+  }
+  $stdout = Join-Path $root 'crash_dump\stdout.txt'
+  Set-Content -LiteralPath $stdout -Value '@@issue from before the command'
+  Set-Content -LiteralPath "$mock\gamewin.ps1" -Value @'
+param($cmd, $a, $GamePid, [switch]$Open, [switch]$ReportInput)
+if ($cmd -ne 'console' -or $GamePid -ne 11 -or -not $Open -or -not $ReportInput -or
+    $a -match "[\r\n]" -or $a -notmatch '@@clock.*@@operations.*@@lines.*@@time.*@@complete') { throw 'Malformed report command' }
+Add-Content -LiteralPath "$env:TPF3MP_GAME_LOCAL\crash_dump\stdout.txt" -Value (Get-Content -LiteralPath "$PSScriptRoot\reply.txt")
+'@
+  $reply = @("@@clock 100 50 1960","@@firm 1 local 0 0 0 0 33","@@operations 1 0 0 0 0 0")
+  foreach ($n in 1..33) {
+    $reply += "@@line 1 $n line 1 0 0 0 0 0 0", "@@calls 1 $n passengers 4,5"
+  }
+  $reply += '@@lines 33','@@time 100 50 1960','@@reference 1 0 0 0','@@assets 1 0 0 33 0 0 0 0','@@complete 1'
+  $reply = $reply -replace ' ', "`t"
+  $reportArgs = @{GamePid=11;Open=$true;CompanyReport=$true;Wait=0}
+  Set-Content -LiteralPath "$mock\reply.txt" -Value $reply
+  $answer = @(& "$mock\console.ps1" @reportArgs)
+  if (($answer -join '|') -ne ($reply -join '|')) { throw 'Incomplete company report' }
+  foreach ($bad in 'clock','count','partial','issue','duplicate','line','calls','company','assets','journal','balance') {
+    $sample = switch ($bad) {
+      'clock' { $reply -replace "@@time`t100","@@time`t200" }
+      'count' { $reply -replace "@@lines`t33","@@lines`t34" }
+      'line' { $reply -replace "@@line`t1`t33`t","@@line`t1`t32`t" }
+      'calls' { $reply -replace "@@calls`t1`t3`t","@@calls`t1`t37`t" }
+      'company' { $reply -replace "@@operations`t1","@@operations`t2" }
+      'assets' { $reply -replace "@@assets`t1`t0","@@assets`t1`t3" }
+      'journal' { $reply -replace "@@operations`t1`t0","@@operations`t1`t7" }
+      'balance' { $reply -replace "@@reference`t1`t0","@@reference`t1`t13" }
+      'partial' { $reply[0..($reply.Length-2)] }
+      'issue' { $reply + '@@issue missing data' }
+      'duplicate' { $reply + $reply }
+    }
+    Set-Content -LiteralPath "$mock\reply.txt" -Value $sample
+    $failed = $false
+    try { & "$mock\console.ps1" @reportArgs | Out-Null } catch { $failed = $true }
+    if (-not $failed) { throw "Accepted an invalid $bad report" }
+  }
+  'PASS complete company reports, large networks and inconsistent results'
+  # With no issues the first three passenger lines are linked only
+  # transitively. Neither the truck nor the broken line connects the
+  # separate fourth passenger service. A parked vehicle still counts
+  # towards assets, and the company's net includes facility costs.
+  $network = @(
+    '@@clock 30000 100 1985', '@@firm 7 Test 800 200 200 30 6',
+    '@@operations 7 110 -200 -30 370 -30'
+  )
+  $groups = '1,2','4,5','2,4,2','10,11','5,10','1,11'
+  foreach ($n in 1..6) {
+    $mode = if ($n -eq 5) { 'cargo' } else { 'passengers' }
+    $issues = [int]($n -eq 6)
+    $net = if ($n -eq 3) { -30 } else { 40 }
+    $network += "@@line 7 $n route 1 $net 60 3 12 199.5 $issues", "@@calls 7 $n $mode $($groups[$n-1])"
+  }
+  $network += '@@lines 6','@@time 30000 100 1985','@@reference 7 340 800 200','@@assets 7 800 200 7 140 1 200 940','@@complete 1'
+  $sample = "$root\network.txt"
+  $network -replace ' ', "`t" -replace 'Test', 'Test Lines' | Set-Content -LiteralPath $sample -Encoding UTF8
+  $score = & "$PSScriptRoot\companies.ps1" -Report $sample -AfterYears 25
+  if ($score.Company -ne 'Test Lines' -or $score.Years -ne 25 -or $score.Value -ne 940 -or
+      $score.Operating -ne 110 -or $score.Vehicles -ne 7 -or $score.Assigned -ne 6 -or
+      $score.Active -ne 5 -or $score.Paying -ne 4 -or $score.SharedStops -ne 2 -or
+      $score.ConnectedLines -ne 3 -or $score.ConnectedStops -ne 4) {
+    throw "Incorrect company results: $score"
+  }
+  $failed = $false
+  try { & "$PSScriptRoot\companies.ps1" -Report $sample -AfterYears 26 | Out-Null } catch { $failed = $true }
+  if (-not $failed) { throw 'Counted an early snapshot' }
+  'PASS operating result, company value and passenger connections'
   function Sample([int]$step, [string]$lane = 'ok') {
     "[tpf3mp-probe det] step=$step time=0 v=$lane p=ok e=ok c=ok t=ok m=ok n=ok"
   }
@@ -45,6 +130,51 @@ try {
   function Window([int]$start, [int]$end, [string]$hash = '1234567890-0098765432') {
     "[123] mod: rolling world check: steps=$start-$end tile=6/132 pending=5 last_ms=1.000 signature=$hash"
   }
+  $pace = "$PSScriptRoot\pace.ps1"
+  $log = "$root\fixture\p1\hook.log"
+  Set-Content $log @(
+    '[100] the room says: Speed(Speed(400))',
+    ((Window 1 50) -replace '123\]', '101]'), ((Window 51 450) -replace '123\]', '111]'),
+    '[112] the room says: Speed(Speed(200))',
+    ((Window 451 500) -replace '123\]', '114]'), ((Window 501 700) -replace '123\]', '124]'),
+    "[125] playing the room's world from its save, from step 1",
+    ((Window 1 50) -replace '123\]', '130]')
+  )
+  Set-Content "$root\fixture\step-rate.txt" '30'
+  $rates = @(& $pace -Run fixture)
+  if ($rates.Count -ne 2 -or $rates[0].EffectiveX -ne 8 -or $rates[0].SpeedPercent -ne 400 -or
+      $rates[1].EffectiveX -ne 4 -or $rates[1].SimSeconds -ne 40) { throw 'Incorrect pace after speed change or load' }
+  if ($rates[0].RequestedX -ne 24 -or $rates[1].RequestedX -ne 12) { throw 'Requested speed must include the local step rate' }
+  Remove-Item -LiteralPath "$root\fixture\step-rate.txt"
+  $progress = @(& $pace -Run fixture -Target4xMinutes 1)
+  if ($null -ne $progress[0].RequestedX -or $progress.Count -ne 2 -or $progress[0].RemainingSteps -ne 800 -or $progress[0].MinutesAt4x -ne 0.333 -or
+      $progress[0].EstimatedMinutesLeft -ne 0.33 -or $progress[1].RemainingSteps -ne 1000) {
+    throw 'The target mixed separate speed intervals'
+  }
+  Add-Content $log ((Window 51 1250) -replace '123\]', '145]')
+  $finished = @(& $pace -Run fixture -Target4xMinutes 1)[-1]
+  if ($finished.RemainingSteps -ne 0 -or $finished.MinutesAt4x -ne 1 -or $finished.EstimatedMinutesLeft -ne 0) {
+    throw 'A one-minute 4x run is exactly 1200 updates after the initial sample'
+  }
+  # Reading a longer log later should still time the first completed target.
+  Add-Content $log ((Window 1251 1300) -replace '123\]', '147]')
+  $later = @(& $pace -Run fixture -Target4xMinutes 1)
+  if ($null -ne $later[0].TargetAtStep -or $later[2].TargetAtStep -ne 1250 -or
+      $later[2].TargetWallSeconds -ne 15 -or $later[2].WallSeconds -ne 17) {
+    throw 'The target time must survive later windows and stay within its speed interval'
+  }
+  # The host can still be draining queued releases after a pause.
+  Add-Content $log @(
+    '[148] the room says: Speed(Speed(0))',
+    ((Window 1301 1350) -replace '123\]', '149]'), ((Window 1351 1400) -replace '123\]', '150]')
+  )
+  if (@(& $pace -Run fixture).Count -ne 3) { throw 'Queued updates after pause counted as a speed sample' }
+  'PASS independent progress and completed simulation target'
+  Add-Content $log ((Window 101 150) -replace '123\]', '135]')
+  $failed = $false
+  try { $null = & $pace -Run fixture } catch { $failed = $_ -match 'Nonconsecutive' }
+  if (!$failed) { throw 'An incomplete pace interval went unreported' }
+  'PASS speed change, load and incomplete pace interval'
   $a = Window 1 50
   $b = Window 51 100
   $c = Window 101 150

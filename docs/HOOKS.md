@@ -931,6 +931,15 @@ rules in order:
   (`4 3 3`, not `4 4 2`), over fewer calls while a backlog waits (`5 5`),
   so rooms with checkpoints only a few steps apart keep their pace.
 
+In fast rooms that request at least 16 updates per fixed batch, the
+driver can spread the next checkpoint or known order across the same
+number of calls. For example, 50 available updates in four calls become
+`13 13 12 12`. This avoids a two-update tail that would leave little
+time to compute the following batch while displaying it. When a queued
+order holds back new releases, the driver continues to balance the
+updates leading up to that order. Ordinary room
+rates, the replay cap and outstanding local commands keep their timing.
+
 A rate of steps per call within 0.15 of a whole number is taken as that
 number; a rate between (7 steps a second against 5 calls) carries its
 fraction to an even mix. Which steps run, in which order and with which

@@ -172,6 +172,52 @@ To make one by hand: set the world up, then run this in its console:
 app.saveGame("tpf3mp_fixture4", function() print("@@saved") end, false, true)
 ```
 
+### Accelerating a local simulation
+
+`room.ps1 -Players 1 -ManualRoom -StepRate 10 -Run ai-speed` doubles
+the rig's base rate from five to ten steps per wall second. The host can
+still pause or select 1x, 2x and 4x. At the 4x button the target is now
+40 updates a second, or 8x. The helper accepts the room protocol's
+range of 1 through 240 steps/s. A high setting is a request. The
+slowest active client, simulation cost and pending orders can limit it.
+This passes the existing `--step-rate` setting to the rig's local room.
+It leaves the native 200 ms update, action checks and checkpoints intact.
+It changes no install, production server or launcher setting.
+
+Measure what ran with `tools\game\pace.ps1 -Run ai-speed` (or add
+`-Player 2` for the guest). `RequestedX` combines the base rate recorded
+in the run directory with the HUD setting. It stays empty for older
+logs with no base rate. `EffectiveX` uses only completed updates.
+Each row spans the first and last complete
+rolling checks after a load or speed change. It omits queued checks
+that drain after a pause. The difference in completed
+steps divided by five gives simulated seconds. Divide by the elapsed wall
+seconds for the effective speed. Saves and stalls inside that span count.
+Timestamps resolve only whole seconds. Use a long interval and compare
+the same world and camera. Check agreement separately with `probes.ps1`
+in a room with multiple games.
+
+For the simulated duration of **two hours at 4x**, run
+`tools\game\pace.ps1 -Run ai-speed -Target4xMinutes 120`. This is
+144,000 completed updates or 28,800 simulated seconds after the first
+check. Stop only when `RemainingSteps` is zero for one continuous
+segment. `TargetAtStep` and `TargetWallSeconds` report the first
+check that reached the target, even when reading the log later.
+`EstimatedMinutesLeft` projects its average pace so far and can
+round down. At a sustained 8x this takes about an hour. At 16x
+(`-StepRate 20`, 4x in the HUD) it takes about half an hour. The helper
+only reads the selected log. It never stops a game.
+
+For a 24x target set `-StepRate 30` and select 4x. Leave the normal
+16-update batch cap in place. On build 40464 a trial of 25-update
+batches increased the longest gaps for at most four seconds gained over nearly six minutes.
+
+A higher request can exceed the PC's capacity. It also gives an AI fewer
+actions per game year, since its minimum action gap is in real seconds.
+Loan timing and departures use the combined pace, but a fast stress test
+does not establish the outcome of an ordinary 4x game. Keep a default-rate
+control for that comparison.
+
 ## Starting a room
 
 The helper waits for every game's main menu before typing the host's load
@@ -299,6 +345,59 @@ tools\game\console.ps1 -GamePid 43256 -File query.lua   # quotes survive in a fi
   state sees what.
 - The hook's own Lua functions are in `tpf3mp_native` (HOOKS.md). Read
   them; do not drive the room through them.
+
+For a local AI trial on build 40464, pause after the intended number
+of game months and let orders settle. Use the actual rig PID. Capture
+the line journals and headquarters on the same game clock with
+
+```powershell
+tools\game\console.ps1 -GamePid 43256 -Open -CompanyReport |
+  Set-Content -Encoding UTF8 .\accounts.txt
+tools\game\companies.ps1 -Report .\accounts.txt -AfterYears 25 |
+  Format-Table Company, Value, Debt, Operating, Active, Paying, ConnectedLines
+```
+
+The first command runs both read-only queries in one console call.
+Keep the console in focus until it returns. Both commands check for
+consistent clocks, distinct services, complete journals, matching
+accounts and a valid reference. Save the original tab-separated rows.
+The second command needs only the file. The optional `-AfterYears`
+requires that many elapsed game years on a fresh start. Omit it on
+older saves. `Active` counts lines with a vehicle and no reported issue.
+`Paying` counts those with a positive trailing result. `ConnectedLines`
+and `ConnectedStops` describe the largest connected passenger network
+by number of services, then stops. `SharedStops` counts distinct transfer
+points across all such networks within the company. For a separate
+headquarters check, substitute `-File tools\game\company-value.lua`.
+
+The headquarters call always describes the active company. The script
+checks that company's assets against the sum of its constructions'
+build costs and its vehicles' depreciated values and checks the balance
+and loan against the accounts. Each `@@assets` row gives the seat,
+balance, debt, vehicle count and value, construction count and value,
+then estimated company value (balance plus assets less debt). Keep the
+`@@reference`, `@@time` and `@@complete` rows with the results. Discard
+partial output or any sample with `@@issue`. This is a read for the
+tester. Opponents never get this access to one another's books.
+
+Use `tools/game/company-lines.lua` the same way for service details.
+`@@clock` must match `@@time` and the accounts must agree. Check
+`@@lines` against the number of `@@line` and `@@calls` records. The
+ordinary `-File` command displays only the last 60 lines. For a
+large network use `-CompanyReport` or read the complete marked block
+in stdout. Each line gives its
+company, line id, name, vehicle count, 12-month profit and income,
+used and available capacity, round time and issue count. Line profit
+excludes separate facility bills. For a company's operating result,
+use `@@operations`. The 12-month net must equal the sum of vehicle
+running costs, infrastructure, income and vehicle maintenance, in
+that order with costs negative. This includes vehicles outside the
+current lines. Purchases, loan payments and construction are separate.
+Calls identify passenger, cargo and
+empty services with their actual station groups. Only join passenger
+services with assigned vehicles, no issues and a common group. This
+counts possible connections without assuming anyone transferred.
+Orders can finish while paused. Recheck if the snapshots disagree.
 
 ## Did it work in every game?
 

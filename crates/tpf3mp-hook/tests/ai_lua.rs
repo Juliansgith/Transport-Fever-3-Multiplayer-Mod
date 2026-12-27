@@ -1077,3 +1077,151 @@ fn passing_tracks_require_unique_owned_edges_and_the_exact_exit() {
         lua.load(restore).exec().unwrap();
     }
 }
+
+/// Test the rig's read-only comparison on the same one-line input
+/// console.ps1 sends. One player has a building and a depreciated bus,
+/// one has only debt. A public construction contributes to neither.
+#[test]
+fn the_rig_checks_the_active_company_before_valuing_the_opponents() {
+    let lua = Lua::new();
+    lua.load(
+        r#"
+        local k={GAME_SCRIPT=1, CONSTRUCTION=2, TRANSPORT_VEHICLE=3,
+                 PLAYER_OWNED=4, BUILD_COST=5, GAME_TIME=6, ACCOUNT=7}
+        local companies={list={{id=1,entity=100},{id=0,entity=200}}}
+        local parts={
+            [1]={[1]={state={companies=companies}}},
+            [4]={[5]={player=200},[6]={player=200}},
+            [5]={[5]={buildCost=500},[7]={buildCost=750}},
+            [6]={[2]={gameTime=100}},
+            [7]={[100]={loan=40}, [200]={loan=25}}
+        }
+        total=550
+        rows={}
+        function print(...) rows[#rows+1]=table.concat({...},' ') end
+        api={
+            type={ ComponentType=k }, util={getDefaultMonthDuration=function() return 125 end},
+            engine={
+                system={gameScriptSystem={getEntityForGameScript=function() return 1 end}},
+                getEntitiesWithComponent=function(kind) return kind==2 and {5,7} or {6} end,
+                getComponent=function(e,kind) return parts[kind][e] end,
+                util={
+                    getYear=function() return 1960 end,
+                    getPlayer=function() return 200 end, getWorld=function() return 2 end,
+                    vehicle={getDepreciatedValue=function(v) assert(v==6) return 50 end},
+                    finance={getPlayersBalance=function(e) return e==100 and 30 or 20 end},
+                    headquarters={getCompaniesValue=function()
+                        return {totalAssets=total,balance=20,debt=25}
+                    end}
+                }
+            }
+        }
+        function remove_cost() parts[5][5]=nil end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let script = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/game/company-value.lua"),
+    )
+    .unwrap();
+    let line = script
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let run = || {
+        lua.load("rows={}").exec().unwrap();
+        lua.load(&line).exec().unwrap();
+        lua.load("return table.concat(rows,'|')")
+            .eval::<String>()
+            .unwrap()
+    };
+    assert_eq!(
+        run(),
+        "@@time 100 125 1960|@@assets 1 30 40 0 0 0 0 -10|@@reference 0 550 20 25|@@assets 0 20 25 1 50 1 500 545|@@complete 2"
+    );
+    lua.load("total=551").exec().unwrap();
+    assert!(run().starts_with("@@issue"));
+    lua.load("total=550 remove_cost()").exec().unwrap();
+    assert!(run().starts_with("@@issue"));
+}
+
+/// Exercise the rig's read-only network report as a single console line.
+/// Repeated calls and empty services remain visible to the scorer.
+#[test]
+fn the_line_report_records_real_calls_and_rejects_an_incomplete_read() {
+    let lua = Lua::new();
+    lua.load(r#"
+        local k={GAME_TIME=1,GAME_SCRIPT=2,ACCOUNT=3,LINE=4,TRANSPORT_VEHICLE=5,NAME=6}
+        local r={list={{id=1,entity=2,name='South'}},loans={{company=1,remaining=40,payment=5}}}
+        local parts={
+            [1]={[1]={gameTime=3000}},[2]={[1]={state={companies=r}}},[3]={[2]={loan=40}},
+            [4]={[4]={stops={{stationGroup=3},{stationGroup=7},{stationGroup=3}}},
+                [5]={stops={{stationGroup=7}}}},
+            [5]={[6]={config={capacities={8}}}},
+            [6]={[4]={name='Long'},[5]={name='Parked'}}
+        }
+        function remove_stop() parts[4][4].stops[1]={} end
+        rows={}
+        function print(...) rows[#rows+1]=table.concat({...},' ') end
+        api={
+            type={ ComponentType=k },util={getDefaultMonthDuration=function() return 125 end},
+            engine={
+                system={
+                    gameScriptSystem={getEntityForGameScript=function() return 1 end},
+                    lineSystem={getLinesForPlayer=function(e) assert(e==2) return {4,5} end},
+                    transportVehicleSystem={getLineVehicles=function(l) return l==4 and {6} or {} end}
+                },
+                getComponent=function(e,c) return parts[c][e] end,
+                util={
+                    getYear=function() return 1960 end,getWorld=function() return 1 end,
+                    finance={
+                        getPlayersBalance=function() return 400 end,
+                        calculateBalance=function(ids,a,b,active,kind)
+                            assert(a==1500 and b==3000 and active)
+                            if ids[1]==2 then
+                                if kind==nil then return balance or -4 end
+                                return ({[0]=-46,[1]=-36,[2]=80,[3]=-2})[kind]
+                            end
+                            return ids[1]==4 and (kind==2 and 80 or 35) or 0
+                        end
+                    },
+                    line={
+                        getMaxFrequency=function(l) return l==4 and 0.125 or 0 end,
+                        getLineIssues=function(l) return l==5 and {1} or {} end,
+                        getLineCapacityUsages=function(l) return l==4 and {{used=7,capacity=8}} or {} end
+                    }
+                }
+            }
+        }
+    "#).exec().unwrap();
+    let script = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/game/company-lines.lua"),
+    )
+    .unwrap();
+    let line = script
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let run = || {
+        lua.load("rows={}").exec().unwrap();
+        lua.load(&line).exec().unwrap();
+        lua.load("return table.concat(rows,'|')")
+            .eval::<String>()
+            .unwrap()
+    };
+    let rows = run();
+    assert!(rows.contains("@@operations 1 -4 -46 -36 80 -2"));
+    assert!(rows.contains("@@calls 1 4 passengers 3,7,3|@@line 1 4 Long 1 35 80 7 8 8"));
+    assert!(rows.contains("@@calls 1 5 empty 7|@@line 1 5 Parked 0 0 0 0 0 0 1|@@lines 2"));
+    lua.load("balance=0").exec().unwrap();
+    let rows = run();
+    assert!(rows.contains("@@issue") && !rows.contains("@@lines"));
+    lua.load("balance=nil remove_stop()").exec().unwrap();
+    let rows = run();
+    assert!(rows.contains("@@issue") && !rows.contains("@@lines"));
+}

@@ -19,7 +19,7 @@
 # -GamePid <pid> picks the game when several run (the rig prints each one's).
 # Every command but shot first brings the game to the front, and refuses
 # (throws, sends nothing) when it cannot.
-param([string]$cmd, [string]$a, [string]$b, [int]$GamePid = 0, [int]$Clicks = 0, [switch]$Open)
+param([string]$cmd, [string]$a, [string]$b, [int]$GamePid = 0, [int]$Clicks = 0, [switch]$Open, [switch]$ReportInput)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -62,14 +62,17 @@ public static class TpfWin {
   public static void Press(ushort code) { Scan(code, false); System.Threading.Thread.Sleep(40); Scan(code, true); System.Threading.Thread.Sleep(60); }
   // Text as characters, not keys: quotes and brackets arrive as written
   // whatever the layout.
-  public static void Unicode(string text, IntPtr window) {
+  public static void Unicode(string text, IntPtr window, bool report) {
+    int sent = 0;
     foreach (char c in text) {
       if (GetForegroundWindow() != window) throw new InvalidOperationException("Game lost focus while typing; Enter was not sent. Clear the partial console input before retrying.");
       INPUT down = new INPUT(); down.type = 1; down.ki.wScan = c; down.ki.dwFlags = 4;
       INPUT up = down; up.ki.dwFlags = 4 | 2;
       if (SendInput(2, new INPUT[] { down, up }, Marshal.SizeOf(typeof(INPUT))) != 2)
         throw new InvalidOperationException("Windows refused console input; Enter was not sent.");
-      System.Threading.Thread.Sleep(4);
+      // Long, read-only company reports still check focus at
+      // every character. Yield in small groups before Enter.
+      if (!report || ++sent % 8 == 0) System.Threading.Thread.Sleep(4);
     }
   }
 }
@@ -256,7 +259,8 @@ switch ($cmd) {
       Start-Sleep -Milliseconds 600
     }
     for ($i = 0; $i -lt 4; $i++) { [TpfWin]::Press(0x0E) }
-    [TpfWin]::Unicode($a, $h)
+    [TpfWin]::Unicode($a, $h, [bool]$ReportInput)
+    if ($ReportInput) { Start-Sleep -Milliseconds 150 }
     if ([TpfWin]::GetForegroundWindow() -ne $h) { throw 'Game lost focus; Enter was not sent' }
     [TpfWin]::Scan(0x1C, $false)
     Start-Sleep -Milliseconds 650

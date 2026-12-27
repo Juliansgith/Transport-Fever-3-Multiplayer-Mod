@@ -14,6 +14,7 @@
 # running until the games quit (quit.ps1).
 #
 #   room.ps1 [-Players 2 (1 for one game alone, e.g. measuring)] [-Run name] [-Fixture tpf3mp_fixture3] [-NoInstall]
+#            [-StepRate 10 (double the test room's steps per second; default 5)]
 #            [-Ai hard,normal (AI players the host seats and its game drives; docs/AI_PLAYERS.md)]
 #
 # Refuses while any Transport Fever 3, tpf3mp-rig or tpf3mp-server runs:
@@ -23,6 +24,7 @@ param(
   [ValidatePattern("^[A-Za-z0-9_-]+$")][string]$Run = ("run-" + (Get-Date -Format "MMdd-HHmmss")),
   [ValidatePattern("^[A-Za-z0-9_-]+$")][string]$Fixture = "tpf3mp_fixture3",
   [string]$GameBuild = "40464",
+  [ValidateRange(1,240)][int]$StepRate = 5,
   [int]$Stagger = 25,
   [int]$MenuWait = 180,
   [int]$MenuSettle = 5,
@@ -73,8 +75,12 @@ if (-not $NoInstall) {
 }
 
 New-Item -ItemType Directory -Force $runDir | Out-Null
+# The hook records the HUD multiplier. The room's base rate is a
+# separate setting, needed to distinguish a request from measured pace.
+Set-Content -LiteralPath "$runDir\step-rate.txt" -Value "$StepRate" -Encoding ASCII
 $rigArgs = @("--players", "$Players", "--stagger", "$Stagger", "--wait-for-games", "--server", "local",
-  "--game", "`"$GameExe`"", "--data-root", "`"$runDir`"", "--game-build", $GameBuild)
+  "--game", "`"$GameExe`"", "--data-root", "`"$runDir`"", "--game-build", $GameBuild,
+  "--step-rate", "$StepRate")
 if ($ManualRoom) { $rigArgs += '--manual-room' }
 if ($RelaunchGuest) { $rigArgs += @('--relaunch-guest', "$RelaunchGuest") }
 if ($BatchPeriods) { $rigArgs += @('--batch-periods', $BatchPeriods) }
