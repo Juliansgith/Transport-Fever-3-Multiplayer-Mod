@@ -131,14 +131,25 @@ checks each rival line. It can pause between individual buildings if
 that index is missing, between districts, and between queries for
 shopping and work trips. A freight survey works through the industries,
 nearby stations and lines in stages. If it finds no business it can use
-the town data for buses. Company observations reuse one clock reading
-and index each kind of registered object once. They can yield between
-stations, lines and vehicles. Checking which depots reach the road
-runs separately from the roster read. The reader stops starting work
-with up to 0.65 ms left for the last item and the answer. Only IDs and
-plain Lua values carry over. The mod can spread a large reply across
-up to 16 frames. The hook checks page order, company details, typed
-list limits and a shared Lua read limit before releasing one answer.
+the town data for buses. The reader can stop between platforms
+in one station group, between calls on one timetable and while
+counting links to rival stops. A later platform can supply the
+position when the first has none. Shared buildings are charged once,
+street stops once per side. The reader rechecks the calls and the
+vehicles on its own lines after yielding. A failed queue count discards
+the incomplete survey.
+
+Company observations reuse one clock reading, index each kind of
+registered object once and can yield while reading individual lines
+and their stops. A room update and AI question in the same HUD step
+can share the same company ledger. Only the acting seat's offers
+enter its answer. The next step reads the ledger afresh. Checking
+which depots reach the road runs separately from the roster read.
+The reader reserves up to 0.65 ms for the last item and the answer.
+Only IDs and plain Lua values carry over. The mod can spread a large
+reply across up to 16 frames. The hook checks page order, company
+details, typed list limits and a shared Lua read limit before releasing
+one answer.
 This is separate from framing on the local link.
 Changing rooms discards unfinished work. Vehicle catalogs and terrain
 grids also resume across frames. The catalog restarts if the year changes

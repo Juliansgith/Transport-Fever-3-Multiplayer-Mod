@@ -1024,6 +1024,500 @@ fn a_company_view_refuses_to_hide_an_extra_purchase() {
 }
 
 #[test]
+fn large_interchanges_and_cargo_queues_do_not_share_one_frame() {
+    let lua = lua();
+    let result: Value = lua
+        .load(
+            r#"
+        local now, lookups, calls, counts, result, reads = 0, 0, 0, 0, nil, 0
+        local get, ct = api.engine.getComponent, api.type.ComponentType
+        os.clock = function() return now end
+        local hub, all = {}, {}
+        for i = 1, 8 do hub[i] = 320 + i end
+        for i = 1, 12 do all[i] = i == 6 and 0 or 10 end
+        api.engine.getComponent = function(e,c)
+            if c == ct.STATION_GROUP and e == 320 then return { stations = hub } end
+            if c == ct.STATION and e > 321 and e <= 328 then return { terminals = {{}} } end
+            if c == ct.TRANSPORT_VEHICLE and e == 600 then
+                lookups = lookups + 1
+                local t = get(e,c)
+                t.config.capacities = all
+                return t
+            end
+            return get(e,c)
+        end
+        api.engine.system.catchmentAreaSystem.getStationCatchables = function(s)
+            calls, now = calls+1, now+.0003
+            return { s+1, s+2 }
+        end
+        api.engine.system.simEntityAtTerminalSystem.getLineStopSimEntitiesCount = function(l,s,c)
+            assert(l == 500 and (s == 0 or s == 1) and c ~= 5)
+            counts, now = counts + 1, now+.00015
+            return 2+s
+        end
+        local ask = { id=1, seat=SEAT, question="Company" }
+        local link = {
+            aiAsk = function() local q=ask ask=nil return q end,
+            aiAnswer = function(_,id,ok,answer)
+                assert(id == 1 and ok and not result, tostring(answer))
+                result = answer
+            end
+        }
+        local room = {state = function()
+            reads = reads+1
+            return {companies=ROSTER,registry=REGISTRY}
+        end}
+        local worst, frames = 0,0
+        for i=1,25 do
+            local before=now
+            AI.serve(link,room)
+            worst = math.max(worst,now-before)
+            frames = i
+            if result then break end
+        end
+        assert(result and reads == 1 and calls == 9 and counts == 22)
+        local c = result.Company
+        assert(c.lines[1].waiting == 55 and c.stations[1].waiting == 55)
+        assert(c.stations[2].reach == 16 and #c.stations[2].catchables == 16)
+        assert(#c.vehicles == 1 and c.vehicles[1].worn == 50)
+        assert(worst <= .0015, string.format("slowest frame %.2f ms",worst*1000))
+        assert(lookups == 1, "read the lead vehicle twice")
+        return result
+    "#,
+        )
+        .eval()
+        .unwrap();
+    let _ = tpf3mp_proto::lua::from_lua::<AiAnswer>(&tree(&result)).unwrap();
+}
+
+#[test]
+fn do_not_finish_an_old_queue_or_read_a_removed_platform_after_a_yield() {
+    let lua = lua();
+    let result: Value=lua.load(r#"
+        local current, calls, stale, now = 1, 0, 0, 0
+        local get, ct = api.engine.getComponent, api.type.ComponentType
+        os.clock = function() return now end
+        local split = "queue"
+        local function run(kind)
+            split = kind
+            current, calls, stale, now = 1, 0, 0, 0
+            api.engine.system.transportVehicleSystem.getLineVehicles = function()
+                return { (split == "leader" and current == 2) and 601 or 600 }
+            end
+            api.engine.getComponent = function(e,c)
+                if c == ct.TRANSPORT_VEHICLE and e == 601 then return get(600,c) end
+                if c == ct.STATION_GROUP and e == 320 and split == "group" and current == 1 then
+                    return { stations = { 321, 322 } }
+                end
+                if c == ct.STATION and e == 322 then
+                    if current == 2 then stale = stale+1 end
+                    return { terminals = {{}} }
+                end
+                if c == ct.LINE and e == 500 and current == 2 and split ~= "leader" then
+                    return { stops = { { stationGroup = 320 } } }
+                end
+                return get(e,c)
+            end
+            api.engine.system.catchmentAreaSystem.getStationCatchables = function(s)
+                if split == "group" and current == 1 and s == 321 then
+                    now, calls = now+.001, calls+1
+                end
+                return {}
+            end
+            api.engine.system.simEntityAtTerminalSystem.getLineStopSimEntitiesCount = function(_,stop)
+                if current == 2 and stop > 0 and split ~= "leader" then stale = stale+1 end
+                if current == 1 and split ~= "group" then
+                    now, calls = now+.001, calls+1
+                end
+                return 7
+            end
+            local asks = {{id=1,seat=SEAT,question="Company"},{id=2,seat=SEAT,question="Company"}}
+            local failed, nextResult
+            local link = {
+                aiAsk = function() return table.remove(asks,1) end,
+                aiAnswer = function(_,id,ok,answer)
+                    if id == 1 then failed = not ok else assert(ok) nextResult=answer end
+                end
+            }
+            local room = {roster=ROSTER,registry=REGISTRY}
+            AI.serve(link,room)
+            assert(calls==1 and failed==nil, "did not yield before next "..kind)
+            current = 2
+            for _=1,8 do if not nextResult then AI.serve(link,room) end end
+            assert(stale==0 and failed and nextResult, "continued across a changed "..kind)
+            local c=nextResult.Company
+            if split == "leader" then
+                assert(c.lines[1].waiting==14 and c.stations[1].waiting==14)
+                assert(#c.lines[1].vehicles==0 and #c.vehicles==0)
+            else
+                assert(c.lines[1].waiting==7 and c.stations[1].waiting==0 and c.stations[2].waiting==7)
+            end
+            return nextResult
+        end
+        run("queue")
+        run("leader")
+        return run("group")
+    "#).eval().unwrap();
+    let _ = tpf3mp_proto::lua::from_lua::<AiAnswer>(&tree(&result)).unwrap();
+}
+
+#[test]
+fn share_model_names_only_inside_this_survey_and_never_share_vehicle_age() {
+    let lua = lua();
+    let result: Value=lua.load(r#"
+        local lookups,names,round = 0,0,1
+        local get,ct = api.engine.getComponent,api.type.ComponentType
+        api.engine.getComponent = function(e,c)
+            if c==ct.TRANSPORT_VEHICLE then
+                lookups=lookups+1
+                local tv=get(600,c)
+                tv.transportVehicleConfig.vehicles[1].purchaseTime=e==600 and 1000 or 7500
+                return tv
+            end
+            return get(e,c)
+        end
+        api.res.modelRep.getName = function(id)
+            names=names+1
+            return "shared" .. tostring(round) .. ".mdl"
+        end
+        api.engine.system.transportVehicleSystem.getLineVehicles=function() return {600,601} end
+        api.engine.system.transportVehicleSystem.getDepotVehicles=function(d) return d==401 and {602} or {} end
+        REGISTRY.vehicles.bound = { {6,600},{7,601},{8,602} }
+        local got
+        for pass=1,2 do
+            round=pass
+            got=AI.answer({id=pass,seat=SEAT,question="Company"},ROSTER,REGISTRY)
+            local vs=got.Company.vehicles
+            assert(#vs==3 and vs[1].id==6 and vs[2].id==7 and vs[3].id==8)
+            assert(vs[1].worn==50 and vs[2].worn==24 and vs[3].idle)
+            assert(names==pass and lookups==pass*3, "expected one model lookup and three vehicles per survey")
+            for _,v in ipairs(vs) do assert(v.model=="shared"..pass..".mdl") end
+        end
+        return got
+    "#).eval().unwrap();
+    let _ = tpf3mp_proto::lua::from_lua::<AiAnswer>(&tree(&result)).unwrap();
+}
+
+#[test]
+fn the_town_reader_also_budgets_for_residents_and_transport_usage() {
+    let lua = lua();
+    lua.load(
+        r#"
+        local e=api.engine
+        local now, replies, scans, homes, shares=0,0,0,0,0
+        local system=e.system.townBuildingSystem
+        local read=system.getCargoSupplyAndLimit
+        system.getCargoSupplyAndLimit=function(t)
+            scans,now=scans+1,now+.00069
+            return read(t)
+        end
+        system.getLandUsePersonCapacities=function(t)
+            homes,now=homes+1,now+.00069
+            if t==700 then error("missing survey") end
+            return {520}
+        end
+        e.util.town.getTownLineUsage=function(t)
+            shares,now=shares+1,now+.00069
+            return t==701 and .65 or .05
+        end
+        local queries={{id=8,seat=SEAT,question="Towns"}}
+        local link={
+            native={aiClock=function()return now end},
+            aiAsk=function()return table.remove(queries,1)end,
+            aiAnswer=function(_,id,ok,answer)
+                assert(id==8 and ok and #answer.Towns==2)
+                local total=0
+                for _,t in ipairs(answer.Towns) do
+                    assert(t.usage==(t.residents==520 and 65 or 5))
+                    total=total+t.residents
+                end
+                assert(total==520)
+                replies=replies+1
+            end,
+        }
+        local peak=0
+        for i=1,10 do
+            local before=now
+            AI.serve(link,{registry=REGISTRY,roster=ROSTER})
+            peak=math.max(now-before,peak)
+            if replies==1 then break end
+        end
+        assert(peak<=.0015,"stacked town lookups: "..tostring(peak))
+        assert(replies==1 and scans==2 and homes==2 and shares==2,"replayed a town")
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_long_rival_line_yields_between_stops_and_cannot_mix_two_timetables() {
+    for change in [
+        "",
+        "truck",
+        "stop",
+        "error",
+        "member",
+        "unplaced",
+        "reordered",
+    ] {
+        let lua = lua();
+        if !change.is_empty() {
+            lua.globals().set("change", change).unwrap();
+        }
+        lua.load(
+            r#"
+        local clock, frame, reads, result, replies = 0, 0, 0, nil, 0
+        local get, CT, s = api.engine.getComponent, api.type.ComponentType, api.engine.system
+        api.engine.util.town.getTownDistrictCenter = function(t,use)
+            return {x = (t-700)*5000 + use,y=1,z=2}
+        end
+        api.engine.util.town.getSourceToDestinationCount = function(t)
+            return { [1401-t]={count=60,linesUseCount=8} }
+        end
+        s.lineSystem.getLines = function() return {500,510,511} end
+        s.transportVehicleSystem.getLineVehicles = function(l)
+            assert(l~=500,"our own line")
+            if changed=="error" then error("temporarily unavailable") end
+            return {changed=="truck" and 620 or 610}
+        end
+        api.engine.getComponent = function(id,ct)
+            if ct==CT.TRANSPORT_VEHICLE then return {config={capacities={id==610 and 20 or 0}}} end
+            if ct==CT.LINE and id~=500 then
+                local made,stops=frame,{}
+                for i=1,8 do
+                    local group=330+i
+                    if changed=="stop" and i==2 then group=331 end
+                    stops[i]=setmetatable({},{__index=function(_,k)
+                        assert(made==frame and k=="stationGroup","held a native stop")
+                        return group
+                    end})
+                end
+                stops[9]=stops[1]
+                return {stops=stops}
+            end
+            if ct==CT.STATION_GROUP and id>=331 and id<=338 then
+                clock,reads=clock+.00056,reads+1
+                if id==332 and (change=="member" or change=="unplaced" or change=="reordered") then
+                    if changed=="reordered" then return {stations={432,1700,1701,1702}} end
+                    local last = change=="unplaced" and 1703 or 432
+                    return {stations={1700,1701,1702,last}}
+                end
+                return {stations={id+100}}
+            end
+            if ct==CT.EDGE_OBJECT and id>=1700 then clock=clock+.00048 return nil end
+            if ct==CT.EDGE_OBJECT and id>=431 and id<=438 then
+                return {transf={[13]=100+(id%2)*5000,[14]=50,[15]=0}}
+            end
+            return get(id,ct)
+        end
+        local ask={id=41,seat=SEAT,question="Towns"}
+        local link={
+            native={aiClock=function()return clock end},
+            aiAsk=function()local a=ask ask=nil return a end,
+            aiAnswer=function(_,id,ok,answer)
+                assert(id==41)
+                replies,result=replies+1,ok and answer or false
+            end,
+        }
+        local peak=0
+        for i=1,24 do
+            frame=i
+            local before=clock
+            AI.serve(link,{registry=REGISTRY,roster=ROSTER})
+            peak=math.max(peak,clock-before)
+            if replies>0 then break end
+            if reads>0 then changed=change end
+        end
+        assert(peak<=.0015,"stops stacked in one frame: "..peak)
+        assert(replies==1,"lost survey")
+        if change and change~="member" then
+            assert(result==false,"answered with a partial service")
+        else
+            assert(result,"a connected platform should locate this interchange")
+            if not change then assert(reads==8,"looked up a stop twice") end
+            for _,t in ipairs(result.Towns) do
+                assert(t.rivals==4 and #t.linked==1 and t.travel[1].services==2)
+            end
+        end
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+}
+
+#[test]
+fn the_game_bar_and_ai_share_one_ledger_read_only_in_the_current_frame() {
+    let lua = lua();
+    let plugin = scripts().join("../../gui/tpf3mp/tpf3mp.script.lua");
+    lua.load(std::fs::read_to_string(plugin).unwrap())
+        .exec()
+        .unwrap();
+    lua.load(r#"
+        local frame, reads, step, asks, replies, failed = 0, 0, nil, {}, {}, false
+        local function nothing() end
+        local function ref(value)
+            local function get() return value end
+            return { old=get, get=get, set=function(_,v) value=v end }
+        end
+        local react = {
+            useState=ref, useRef=ref, onStep=function(f) step=f end,
+            RegisterPluginRecipe=function(_,_,f) return f end
+        }
+        local link = {
+            log=nothing, world=nothing, poll=nothing, note=nothing, chat=function() return {} end,
+            status=function() if failed then error("no status") end return {players={}} end,
+            aiAsk=function() return table.remove(asks,1) end,
+            aiAnswer=function(_,id,ok,answer) replies[id]=ok and answer end,
+            native={aiClock=function() return 0 end}
+        }
+        local modules = {
+            ai=AI, bridge={find=nothing,attach=function() return link end},
+            guard={install=nothing},previews={take=nothing},progression={follow=nothing},
+            companies={followPermits=nothing, followStations=function() return 0 end,
+                scriptState=function()
+                    reads=reads+1
+                    return {companies={list={}, observed=frame}, registry={tick=frame}}
+                end},
+            follow={companyOf=nothing, install=nothing, noteCompany=nothing, noteCompanies=nothing}
+        }
+        function ug_require(path)
+            if path=="::/gui/main/react.lua" then return react end
+            if path=="::/gui/main/builtin.lua" then
+                return { BoxLayout=nothing, type={Orientation={}} }
+            end
+            return modules[path:match("/tpf3mp/(%w+)%.lua$")] or {}
+        end
+        AI.company=function(_,companies,registry)
+            return {seen=companies.observed, tick=registry.tick}
+        end
+        data().Tpf3mpPlugin()
+        local function update(survey,expected)
+            frame=frame+1
+            if survey then asks[1]={id=frame, question="Company",seat=SEAT} end
+            local before=reads
+            step()
+            if survey then
+                local r=replies[frame]
+                assert(r and r.seen==frame and r.tick==frame,"missing or stale ledger in frame "..frame)
+            end
+            assert(reads-before==expected, "ledger reads in frame "..frame..": "..(reads-before))
+        end
+        update(true,1) -- room and survey
+        update(true,1) -- survey alone must get fresh data
+        for i=3,15 do update(false,0) end
+        update(false,1) -- room alone
+        for i=17,30 do update(false,0) end
+        failed=true
+        update(true,1) -- do not pass an error message to the AI as a ledger
+        failed=false
+        for i=32,45 do update(false,0) end
+        update(true,1)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn keep_the_whole_interchange_even_if_only_a_later_platform_has_a_position() {
+    let lua = lua();
+    lua.load(
+        r#"
+        NO_SCAN = true
+        local get, ct = api.engine.getComponent, api.type.ComponentType
+        ct.MAINTENANCE_COST = 50
+        local index = api.engine.system.streetConnectorSystem
+        local holder = index.getConstructionEntityForStation
+        index.getConstructionEntityForStation = function(s)
+            if s==323 or s==324 then return 330 end
+            return holder(s)
+        end
+        api.engine.getComponent = function(e,c)
+            if c==ct.MAINTENANCE_COST and e>=321 and e<=330 then
+                return { maintenanceCost = (e==330 and 8000 or 1000) }
+            end
+            if c==ct.CONSTRUCTION and e==330 then return get(300,c) end
+            if c==ct.STATION_GROUP and e==320 then return { stations={322,321,323,324} } end
+            if c==ct.STATION and e>=322 and e<=324 then return { terminals={{}} } end
+            return get(e,c)
+        end
+        api.res.getBaseConfig = function() return {costs={}} end
+        api.engine.util.construction = { getCostMultiplierForYear=function() return 1 end }
+        api.res.constructionRep = {find=function() return -1 end}
+        api.engine.system.catchmentAreaSystem.getStationCatchables = function(s) return {s} end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let AiAnswer::Company(company) = answer(&lua, "'Company'") else {
+        panic!("no company")
+    };
+    assert_eq!(company.stations.len(), 2);
+    let g = &company.stations[1];
+    assert_eq!((g.id.0, g.pos.x, g.pos.y), (5, 6_267_500, -5_560_000));
+    assert_eq!(g.terminals, 5);
+    assert_eq!(&g.catchables[..], &[322, 321, 323, 324]);
+    assert_eq!(
+        company.infrastructure.unwrap().annual,
+        10_000,
+        "one charge per street side or shared construction"
+    );
+}
+
+#[test]
+fn a_partial_queue_is_never_an_empty_or_complete_platform_count() {
+    let lua = lua();
+    lua.load(
+        r#"
+        local terminals = api.engine.system.simEntityAtTerminalSystem
+        local valid = false
+        terminals.getLineStopSimEntitiesCount = function(_,stop)
+            if not valid and stop==1 then error("station being edited") end
+            return 7+stop
+        end
+        local ok = pcall(AI.company, SEAT, ROSTER, REGISTRY)
+        assert(not ok, "reported a partial queue")
+        local count = terminals.getLineStopSimEntitiesCount
+        for _,bad in ipairs({-1, 0.5, 0/0, math.huge, "7"}) do
+            terminals.getLineStopSimEntitiesCount = function() return bad end
+            assert(not pcall(AI.company, SEAT, ROSTER, REGISTRY))
+        end
+        terminals.getLineStopSimEntitiesCount = count
+        valid = true
+        local c = AI.company(SEAT, ROSTER, REGISTRY).Company
+        assert(c.lines[1].waiting == 15 and c.stations[1].waiting == 15)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_change_behind_the_lead_vehicle_invalidates_the_sliced_queue_too() {
+    let lua = lua();
+    lua.load(
+        r#"
+        local now, changed = 0, false
+        os.clock = function() return now end
+        api.engine.system.transportVehicleSystem.getLineVehicles = function()
+            return changed and {600,601} or {600}
+        end
+        api.engine.system.simEntityAtTerminalSystem.getLineStopSimEntitiesCount = function()
+            now=now+.001
+            return 4
+        end
+        local slice={}
+        assert(AI.company(SEAT, ROSTER, REGISTRY, slice, .0008)==nil)
+        changed=true
+        local ok=pcall(AI.company, SEAT, ROSTER, REGISTRY, slice, .003)
+        assert(not ok, "continued with a different fleet")
+        assert(AI.company(SEAT, ROSTER, REGISTRY).Company.lines[1].waiting == 8)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
 fn one_company_view_reads_clocks_and_each_models_lifetime_once() {
     let lua = lua();
     let reply: Value = lua

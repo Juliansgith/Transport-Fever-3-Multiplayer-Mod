@@ -301,7 +301,299 @@ local function companySurvey(seat, roster, registry)
 		out = out, entity = entity, now = now, groupId = groupId, lineId = lineId, vehicleId = vehicleId,
 		companies = companies, groups = {}, nextGroup = 1, nextLine = 1, nextDepot = 1, seen = {},
 		idle = {}, fleet = {}, assigned = {}, lifetimes = {}, nextVehicle = 1, nextIdle = 1,
+		leaders = {}, names = {},
 	}
+end
+
+-- A single interchange can contain several platforms. Keep the
+-- member IDs and the plain station result, never a component view.
+local function beginGroup(survey, g)
+	local group = component(g, "STATION_GROUP")
+	local stations = group and group.stations
+	if not (stations and stations[1]) then return nil end
+	local row = { id = survey.groupId[g], terminals = 0, waiting = 0, ends = {}, catchables = {} }
+	return { row = row, stations = each(stations, #stations), index = 1 }
+end
+
+local function catchment(s, row)
+	local caught = api.engine.system.catchmentAreaSystem.getStationCatchables(s, true)
+	local n, ids = 0, row.catchables
+	for key, value in pairs(caught or {}) do
+		n = n + 1
+		-- Local comparison with industry.stockList only. Some
+		-- API versions return a set, 40464 returns a list.
+		local id = value == true and key or value
+		if #ids < ai.MAX_CATCHABLES and type(id) == "number"
+			and id >= 0 and id <= 4294967295 and id % 1 == 0 then
+			ids[#ids + 1] = id
+		end
+	end
+	row.reach = math.min((row.reach or 0) + n, 65535)
+end
+
+local function readGroup(survey, g, deadline)
+	local item = survey.group
+	if item then
+		local group = component(g, "STATION_GROUP")
+		local live = group and group.stations
+		if not live or #live ~= #item.stations then error("station group changed during survey", 0) end
+		for i, s in ipairs(item.stations) do
+			if live[i] ~= s then error("station group changed during survey", 0) end
+		end
+	else
+		if survey.companies.ownerOf(api, g) ~= survey.entity then return true end
+		item = beginGroup(survey, g)
+		if not item then return true end
+		survey.group = item
+		if deadline and clock() >= deadline then return false end
+	end
+	local row = item.row
+	for i = item.index, #item.stations do
+		local s = item.stations[i]
+		-- A group can combine street stops and a shared building.
+		-- Charge each construction once, even without a usable map pin.
+		local con, holder = constructionOf(s, { "getConstructionEntityForStation",
+			"getConstructionEntityForSubconstruction" })
+		survey.facility(con or s, holder and holder.fileName)
+		if row.id then
+			if not row.pos then
+				local at = holder and origin(holder) or objectAt(s)
+				if at then row.pos = pos(at) end
+			end
+			if holder and #row.ends == 0 and item.inspected ~= con then
+				row.ends = trackEnds(holder)
+				item.inspected = con
+			end
+			local station = component(s, "STATION")
+			row.terminals = row.terminals + #((station and station.terminals) or {})
+			if station then pcall(catchment, s, row) end
+		end
+		if i < #item.stations and deadline and clock() >= deadline then
+			item.index = i+1
+			return false
+		end
+	end
+	survey.group = nil
+	if not row.pos then return true end
+	if #survey.out.stations >= ai.MAX_OWNED then error("company exceeds station limit", 0) end
+	survey.groups[g] = row
+	survey.out.stations[#survey.out.stations + 1] = row
+	return true
+end
+
+-- Read capacities from the same component as the vehicle's age.
+-- Index i is cargo i-1. Retain only the positive indices.
+local function carried(tv)
+	local capacities = tv and tv.config and tv.config.capacities
+	local kinds = {}
+	for i = 1, (capacities and #capacities or 0) do
+		if capacities[i] > 0 then kinds[#kinds+1] = i-1 end
+	end
+	return kinds
+end
+
+-- A stop can handle many kinds of cargo. Resume at the next actual
+-- (cargo, stop) pair, even on a line calling at one group twice.
+local function waiting(survey, q, deadline)
+	local kinds = q.kinds
+	local at = api.engine.system.simEntityAtTerminalSystem
+	for i = q.kind, #kinds do
+		for j = q.stop, #q.groups do
+			local count
+			if at.getLineStopSimEntitiesCount then
+				count = at.getLineStopSimEntitiesCount(q.line, j-1, kinds[i])
+			else
+				count = #(at.getLineStopSimEntities(q.line, j-1, kinds[i]) or {})
+			end
+			if type(count) ~= "number" or count < 0 or count % 1 ~= 0 then
+				error("invalid waiting count", 0)
+			end
+			q.row.waiting = math.min(q.row.waiting + count, 4294967295)
+			local group = survey.groups[q.groups[j]]
+			if group then group.waiting = math.min(group.waiting + count, 4294967295) end
+			if (j < #q.groups or i < #kinds) and deadline and clock() >= deadline then
+				q.kind, q.stop = i, j+1
+				return false
+			end
+		end
+		q.stop = 1
+	end
+	return true
+end
+
+-- Reuse model names and lifetimes only inside this one company
+-- answer. The age and oldest part still belong to each vehicle.
+local function fleetModel(survey, tv)
+	local id = tv.transportVehicleConfig.vehicles[1].part.modelId
+	local known = survey.names[id]
+	if known then return known end
+	local name = text(api.res.modelRep.getName(id), 128)
+	if name ~= "" then survey.names[id] = name end
+	return name
+end
+
+local function fleetAge(survey, tv)
+	local now, month, lifetimes = survey.now, survey.out.month, survey.lifetimes
+	local worn, age = 0, 0
+	local first, span
+	for _, part in ipairs(tv.transportVehicleConfig.vehicles) do
+		local key = part.part.modelId
+		local life = lifetimes[key]
+		if not life then
+			life = api.res.modelRep.get(key).metadata.maintenance.lifespan * 1000
+			lifetimes[key] = life
+		end
+		if first == nil or part.purchaseTime < first or (part.purchaseTime == first and life < span) then
+			first, span = part.purchaseTime, life
+		end
+	end
+	if first and span and span > 0 then
+		worn = math.min(math.max(math.floor((now - first) / span * 100 + 0.5), 0), 65535)
+	end
+	-- How many of the game's months ago it was bought.
+	if first and month > 0 then
+		age = math.min(math.max(math.floor((now - first) / month), 0), 65535)
+	end
+	return worn, age
+end
+
+local function vehicleRow(survey, vid, tv, line)
+	local named, model = pcall(fleetModel, survey, tv)
+	local dated, worn, age = pcall(fleetAge, survey, tv)
+	return { id = vid, line = line, model = named and model or "", idle = line == nil,
+		worn = dated and worn or 0, age = dated and age or 0 }
+end
+
+local function readLine(survey, l)
+	local id = survey.lineId[l]
+	local line = component(l, "LINE")
+	if not (id and line) then return nil end
+	local out, now, month = survey.out, survey.now, survey.out.month
+	local groupId, vehicleId = survey.groupId, survey.vehicleId
+	local vehicles = api.engine.system.transportVehicleSystem
+	if #out.lines >= ai.MAX_OWNED then error("company exceeds line limit", 0) end
+	local stops, calls = {}, {}
+	for i, s in ipairs(line.stops or {}) do
+		-- Keep the game's stop index even for a missing group.
+		calls[i] = s.stationGroup or false
+		local sid = groupId[s.stationGroup]
+		if sid and #stops < 32 then stops[#stops + 1] = sid end
+	end
+	local fleet = {}
+	local assigned = vehicles.getLineVehicles(l) or {}
+	for _, v in ipairs(assigned) do
+		local vid = vehicleId[v]
+		if vid and not survey.assigned[v] then
+			if #survey.fleet >= ai.MAX_VEHICLES then error("company exceeds vehicle limit", 0) end
+			survey.assigned[v] = id
+			survey.fleet[#survey.fleet + 1] = v
+		end
+		if vid and #fleet < 64 then fleet[#fleet + 1] = vid end
+	end
+	local problems = 0
+	pcall(function() problems = #(api.engine.util.line.getLineIssues(l, false) or {}) end)
+	-- What it earned less what it cost over the last twelve months,
+	-- as the game's line window reads it.
+	local profit = 0
+	pcall(function()
+		profit = api.engine.util.finance.calculateBalance({ l }, math.max(0, now - 12 * month), now, true)
+	end)
+	-- What it earned over them, its costs not taken off: the journal's
+	-- income, kind 2 (its profit is its vehicles' maintenance, kind 0,
+	-- and this together, read from the console 2026-10-31); nil where
+	-- the game does not say.
+	local income
+	pcall(function()
+		local v = api.engine.util.finance.calculateBalance({ l }, math.max(0, now - 12 * month), now, true, 2)
+		if type(v) == "number" then income = whole(v) end
+	end)
+	-- What it made over its last three months: how it does now.
+	local recent
+	pcall(function()
+		local v = api.engine.util.finance.calculateBalance({ l }, math.max(0, now - 3 * month), now, true)
+		if type(v) == "number" then recent = whole(v) end
+	end)
+	-- How full it runs: the capacity its sections use, as the line
+	-- window's capacity chart (1 at least for a line with capacity,
+	-- 0 where unknown).
+	local load = 0
+	pcall(function()
+		local usages = api.engine.util.line.getLineCapacityUsages(l, false)
+		local capacity, used = 0, 0
+		for i = 1, #usages do
+			capacity = capacity + usages[i].capacity
+			used = used + usages[i].used
+		end
+		if capacity > 0 then load = math.max(1, math.min(100, whole(used * 100 / capacity))) end
+	end)
+	-- How long a vehicle takes round it: its vehicles over the
+	-- frequency the game reckons for it (vehicles a second).
+	local round = 0
+	pcall(function()
+		local frequency = api.engine.util.line.getMaxFrequency(l)
+		local running = #assigned
+		if type(frequency) == "number" and frequency > 0 and running > 0 then
+			round = math.max(0, math.min(whole(running / frequency), 4294967295))
+		end
+	end)
+	local name = component(l, "NAME")
+	local row = {
+		id = id, name = text(name and name.name, 64), stops = stops, vehicles = fleet,
+		load = load, waiting = 0, profit = whole(profit), income = income, recent = recent,
+		problems = math.min(problems, 65535), round = round,
+	}
+	out.lines[#out.lines+1] = row
+	local first = assigned[1]
+	if first and #calls > 0 then
+		return {first = first, line = l, row = row, groups = calls, kind = 1, stop = 1,
+			assigned = each(assigned, #assigned)}
+	end
+end
+
+-- The game can remove a stop between frames. Never use an old stop
+-- index with a new line. A failed view gets a fresh company survey.
+local function sameCalls(q)
+	local line = component(q.line, "LINE")
+	local stops = line and line.stops
+	if not stops or #stops ~= #q.groups then return false end
+	for i, group in ipairs(q.groups) do
+		if (stops[i].stationGroup or false) ~= group then return false end
+	end
+	-- An extra departure can change the purchase decision even
+	-- if the lead vehicle still carries the same cargoes.
+	local fleet = api.engine.system.transportVehicleSystem.getLineVehicles(q.line)
+	if not fleet or #fleet ~= #q.assigned then return false end
+	for i, v in ipairs(q.assigned) do
+		if fleet[i] ~= v then return false end
+	end
+	return true
+end
+
+local function readQueues(survey, l, deadline)
+	local q = survey.queue
+	if q then
+		if not sameCalls(q) then error("line changed during survey", 0) end
+	else
+		q = readLine(survey, l)
+		if not q then return true end
+		survey.queue = q
+		if deadline and clock() >= deadline then return false end
+	end
+	if not q.kinds then
+		local id = survey.vehicleId[q.first]
+		local tv = component(q.first, "TRANSPORT_VEHICLE")
+		if id and tv then
+			survey.leaders[q.first] = vehicleRow(survey, id, tv, survey.assigned[q.first])
+		end
+		if not tv then error("vehicle changed during survey", 0) end
+		q.kinds = carried(tv)
+		if deadline and clock() >= deadline then return false end
+	end
+	-- Discard the whole private survey if a later call fails. Some
+	-- of the counts may have reached both the line and station rows.
+	if not waiting(survey, q, deadline) then return false end
+	survey.queue = nil
+	return true
 end
 
 function ai.company(seat, roster, registry, slice, deadline)
@@ -366,204 +658,29 @@ function ai.company(seat, roster, registry, slice, deadline)
 		if deadline and clock() >= deadline then return nil end
 	end
 	-- Station groups: owned by the company, named by the room's ids.
-	local groups, groupId, facility = survey.groups, survey.groupId, survey.facility
 	for index = survey.nextGroup, #survey.stations do
 		local g = survey.stations[index]
-		if companies.ownerOf(api, g) == entity then
-			local id = groupId[g]
-			local group = component(g, "STATION_GROUP")
-			local first = group and group.stations and group.stations[1]
-			local holder
-			if first then
-				local con, c = constructionOf(first, { "getConstructionEntityForStation",
-					"getConstructionEntityForSubconstruction" })
-				holder = c
-				if con then facility(con, c.fileName) end
-			end
-			local at = first and (holder and origin(holder) or objectAt(first))
-			if id and at then
-				if #out.stations >= ai.MAX_OWNED then error("company exceeds station limit", 0) end
-				local terminals = 0
-				-- What cargo its catchment reaches: the industries (and
-				-- other takers) the game lists for each of its stations.
-				local reach, catchables = nil, {}
-				for _, s in ipairs(group.stations or {}) do
-					if not holder then facility(s) end
-					local station = component(s, "STATION")
-					terminals = terminals + #((station and station.terminals) or {})
-					pcall(function()
-						local caught = api.engine.system.catchmentAreaSystem.getStationCatchables(s, true)
-						local n = 0
-						for key, value in pairs(caught or {}) do
-							n = n + 1
-							-- Local comparison with industry.stockList only. Some
-							-- API versions return a set, 40464 returns a list.
-							local id = value == true and key or value
-							if #catchables < ai.MAX_CATCHABLES and type(id) == "number"
-								and id >= 0 and id <= 4294967295 and id % 1 == 0 then
-								catchables[#catchables + 1] = id
-							end
-						end
-						reach = (reach or 0) + n
-					end)
-				end
-				out.stations[#out.stations + 1] = { id = id, pos = pos(at), terminals = terminals, waiting = 0,
-					ends = holder and trackEnds(holder) or {}, catchables = catchables,
-					reach = reach and whole(math.min(reach, 65535)) }
-				groups[g] = out.stations[#out.stations]
-			end
-		end
+		if not readGroup(survey, g, deadline) then return nil end
 		survey.nextGroup = index + 1
 		if deadline and clock() >= deadline then return nil end
 	end
-	local vehicles = api.engine.system.transportVehicleSystem
-	local now, month = survey.now, out.month
-	local lineId, vehicleId = survey.lineId, survey.vehicleId
 	for index = survey.nextLine, #survey.lines do
-		local l = survey.lines[index]
-		local id = lineId[l]
-		local line = component(l, "LINE")
-		if id and line then
-			if #out.lines >= ai.MAX_OWNED then error("company exceeds line limit", 0) end
-			local stops = {}
-			for _, s in ipairs(line.stops or {}) do
-				local sid = groupId[s.stationGroup]
-				if sid and #stops < 32 then stops[#stops + 1] = sid end
-			end
-			local fleet = {}
-			local assigned = vehicles.getLineVehicles(l) or {}
-			for _, v in ipairs(assigned) do
-				local vid = vehicleId[v]
-				if vid and not survey.assigned[v] then
-					if #survey.fleet >= ai.MAX_VEHICLES then error("company exceeds vehicle limit", 0) end
-					survey.assigned[v] = id
-					survey.fleet[#survey.fleet + 1] = v
-				end
-				if vid and #fleet < 64 then fleet[#fleet + 1] = vid end
-			end
-			local problems = 0
-			pcall(function() problems = #(api.engine.util.line.getLineIssues(l, false) or {}) end)
-			-- What it earned less what it cost over the last twelve months,
-			-- as the game's line window reads it.
-			local profit = 0
-			pcall(function()
-				profit = api.engine.util.finance.calculateBalance({ l }, math.max(0, now - 12 * month), now, true)
-			end)
-			-- What it earned over them, its costs not taken off: the journal's
-			-- income, kind 2 (its profit is its vehicles' maintenance, kind 0,
-			-- and this together, read from the console 2026-10-31); nil where
-			-- the game does not say.
-			local income
-			pcall(function()
-				local v = api.engine.util.finance.calculateBalance({ l }, math.max(0, now - 12 * month), now, true, 2)
-				if type(v) == "number" then income = whole(v) end
-			end)
-			-- What it made over its last three months: how it does now.
-			local recent
-			pcall(function()
-				local v = api.engine.util.finance.calculateBalance({ l }, math.max(0, now - 3 * month), now, true)
-				if type(v) == "number" then recent = whole(v) end
-			end)
-			-- How full it runs: the capacity its sections use, as the line
-			-- window's capacity chart (1 at least for a line with capacity,
-			-- 0 where unknown).
-			local load = 0
-			pcall(function()
-				local usages = api.engine.util.line.getLineCapacityUsages(l, false)
-				local capacity, used = 0, 0
-				for i = 1, #usages do
-					capacity = capacity + usages[i].capacity
-					used = used + usages[i].used
-				end
-				if capacity > 0 then load = math.max(1, math.min(100, whole(used * 100 / capacity))) end
-			end)
-			-- What waits at its stops of the kinds its vehicles carry: a
-			-- vehicle's capacities list each cargo, entry i the cargo i - 1.
-			local waiting = 0
-			pcall(function()
-				local first = assigned[1]
-				local tv = first and component(first, "TRANSPORT_VEHICLE")
-				local capacities = tv and tv.config.capacities
-				local at = api.engine.system.simEntityAtTerminalSystem
-				for i = 1, (capacities and #capacities or 0) do
-					if capacities[i] > 0 then
-						for s, stop in ipairs(line.stops or {}) do
-							-- Do not allocate a Lua array of every waiting passenger
-							-- when the terminal system supplies the count directly.
-							local count
-							if at.getLineStopSimEntitiesCount then
-								count = at.getLineStopSimEntitiesCount(l, s - 1, i - 1)
-							else
-								count = #(at.getLineStopSimEntities(l, s - 1, i - 1) or {})
-							end
-							waiting = waiting + count
-							-- Count the same queues at their actual groups for
-							-- transfers, including a second call at one group.
-							local group = groups[stop.stationGroup]
-							if group then group.waiting = math.min(group.waiting + count, 4294967295) end
-						end
-					end
-				end
-			end)
-			-- How long a vehicle takes round it: its vehicles over the
-			-- frequency the game reckons for it (vehicles a second).
-			local round = 0
-			pcall(function()
-				local frequency = api.engine.util.line.getMaxFrequency(l)
-				local running = #assigned
-				if type(frequency) == "number" and frequency > 0 and running > 0 then
-					round = math.max(0, math.min(whole(running / frequency), 4294967295))
-				end
-			end)
-			local name = component(l, "NAME")
-			out.lines[#out.lines + 1] = {
-				id = id, name = text(name and name.name, 64), stops = stops, vehicles = fleet,
-				load = load, waiting = math.min(whole(waiting), 4294967295), profit = whole(profit), income = income, recent = recent,
-				problems = math.min(problems, 65535), round = round,
-			}
-		end
+		if not readQueues(survey, survey.lines[index], deadline) then return nil end
 		survey.nextLine = index + 1
 		if deadline and clock() >= deadline then return nil end
 	end
-	-- The fleet shares one clock and one lookup of each part's
-	-- lifespan. Discard these values after this company answer.
-	local lifetimes = survey.lifetimes
+	-- Keep the order of the fleet, using the plain values already
+	-- read for the first vehicle of each line.
 	local function vehicle(v, line)
-		local vid = vehicleId[v]
-		local tv = component(v, "TRANSPORT_VEHICLE")
-		if not (vid and tv) then return end
+		local row = survey.leaders[v]
+		if not row then
+			local vid = survey.vehicleId[v]
+			local tv = vid and component(v, "TRANSPORT_VEHICLE")
+			if not tv then return end
+			row = vehicleRow(survey, vid, tv, line)
+		end
 		if #out.vehicles >= ai.MAX_VEHICLES then error("company exceeds vehicle limit", 0) end
-		local model = ""
-		pcall(function()
-			model = api.res.modelRep.getName(tv.transportVehicleConfig.vehicles[1].part.modelId)
-		end)
-		-- How far through its life it is, in percent, as the vehicle window
-		-- reckons it (`vehicle_util.getAge`): its oldest part's purchase
-		-- against the game's time, over that part's lifespan.
-		local worn, age = 0, 0
-		pcall(function()
-			local first, span
-			for _, part in ipairs(tv.transportVehicleConfig.vehicles) do
-				local key = part.part.modelId
-				local life = lifetimes[key]
-				if not life then
-					life = api.res.modelRep.get(key).metadata.maintenance.lifespan * 1000
-					lifetimes[key] = life
-				end
-				if first == nil or part.purchaseTime < first or (part.purchaseTime == first and life < span) then
-					first, span = part.purchaseTime, life
-				end
-			end
-			if first and span and span > 0 then
-				worn = math.min(math.max(math.floor((now - first) / span * 100 + 0.5), 0), 65535)
-			end
-			-- How many of the game's months ago it was bought.
-			if first and month > 0 then
-				age = math.min(math.max(math.floor((now - first) / month), 0), 65535)
-			end
-		end)
-		out.vehicles[#out.vehicles + 1] = { id = vid, line = line, model = text(model, 128), worn = worn, idle = line == nil,
-			age = age }
+		out.vehicles[#out.vehicles+1] = row
 	end
 	for index = survey.nextVehicle, #survey.fleet do
 		local v = survey.fleet[index]
@@ -580,15 +697,38 @@ function ai.company(seat, roster, registry, slice, deadline)
 	return { Company = out }
 end
 
--- Where a station group stands: its first station's construction, else
--- that station's own place (a street stop).
-local function groupAt(g)
+-- Find the first placeable platform. Some mixed groups start with
+-- a station without a construction or a transform. Check the other
+-- members before giving up on the survey. Only copy ids on a yield.
+local function groupAt(g, row, deadline)
 	local group = component(g, "STATION_GROUP")
-	local first = group and group.stations and group.stations[1]
-	if not first then return nil end
-	local _, c = constructionOf(first, { "getConstructionEntityForStation",
-		"getConstructionEntityForSubconstruction" })
-	return c and origin(c) or objectAt(first)
+	local members = group and group.stations
+	if not members then error("rival's stop changed", 0) end
+	if row.members then
+		if #members ~= #row.members then error("rival's group changed", 0) end
+		for i, id in ipairs(row.members) do
+			if members[i] ~= id then error("rival's group changed", 0) end
+		end
+	elseif #members > 1 and deadline and clock() >= deadline then
+		row.members = each(members, #members)
+		return nil
+	end
+	for index = row.nextMember or 1, #members do
+		local id = members[index]
+		local _, c = constructionOf(id, { "getConstructionEntityForStation",
+			"getConstructionEntityForSubconstruction" })
+		local at = c and origin(c) or objectAt(id)
+		if at then
+			row.nextMember, row.members = nil, nil
+			return at
+		end
+		if deadline and clock() >= deadline and index < #members then
+			row.nextMember = index + 1
+			row.members = row.members or each(members, #members)
+			return nil
+		end
+	end
+	error("no position for a rival's stop", 0)
 end
 
 -- Other companies' passenger lines in `towns` (bridge 36): each town's
@@ -613,6 +753,94 @@ local function others(me)
 	return lines
 end
 
+-- A survey can straddle frames. Copy just the group ids, never the
+-- game's line, vehicle or stops. A failed read is not an empty market.
+local function passengerGroups(l)
+	local first = (api.engine.system.transportVehicleSystem.getLineVehicles(l) or {})[1]
+	if not first then return nil end
+	local tv = component(first, "TRANSPORT_VEHICLE")
+	if not tv then error("rival's fleet changed", 0) end
+	if (tv.config.capacities[1] or 0) <= 0 then return nil end
+	local line = component(l, "LINE")
+	if not line then error("rival's line changed", 0) end
+	local groups = {}
+	for i, stop in ipairs(line.stops or {}) do
+		local id = stop.stationGroup
+		if type(id) ~= "number" then error("no rival station group", 0) end
+		groups[i] = id
+	end
+	return groups
+end
+
+-- Count every competitor on a passenger's journey, even when the
+-- short list of linked towns is already full. Index the route once
+-- instead of scanning the destination list for each pair of stops.
+local function linkRival(towns, row, i)
+	local town = towns[i]
+	for _, trip in ipairs(town.travel) do
+		if trip.to ~= town.id and row.seen[trip.to] then
+			trip.services = math.min(255, trip.services + 1)
+		end
+	end
+	local linked = town.linked
+	for _, j in ipairs(row.on) do
+		if #linked >= ai.MAX_LINKED then break end
+		local known = i == j
+		for _, id in ipairs(linked) do if id == towns[j].id then known = true break end end
+		if not known then linked[#linked + 1] = towns[j].id end
+	end
+end
+
+local function rivalLine(survey, l, townOf, deadline)
+	local towns, at = survey.towns, survey.at
+	local row = survey.rival
+	if not row then
+		local groups = passengerGroups(l)
+		if not groups then return false end
+		row = { groups = groups, nextGroup = 1, on = {}, seen = {}, nextTown = 1 }
+		survey.rival = row
+		if deadline and clock() >= deadline then return true end
+	end
+	for index = row.nextGroup, #row.groups do
+		local g = row.groups[index]
+		if at[g] == nil then
+			local p = groupAt(g, row, deadline)
+			if not p then return true end
+			at[g] = townOf(p) or false
+		end
+		local i = at[g]
+		if i then
+			local town = towns[i]
+			if not survey.counted[g] then
+				survey.counted[g] = true
+				town.rivals = math.min(town.rivals + 1, 65535)
+			end
+			if not row.seen[town.id] then
+				row.seen[town.id] = true
+				row.on[#row.on + 1] = i
+			end
+		end
+		row.nextGroup = index + 1
+		if deadline and clock() >= deadline then return true end
+	end
+	for index = row.nextTown, #row.on do
+		linkRival(towns, row, row.on[index])
+		row.nextTown = index + 1
+		if deadline and clock() >= deadline then return true end
+	end
+	-- An edit during a sliced read invalidates the entire private
+	-- survey. Retry from a fresh snapshot through the usual answer.
+	if row.resumed then
+		local live = passengerGroups(l)
+		if not live or #live ~= #row.groups then error("rival's service changed", 0) end
+		for i, g in ipairs(live) do
+			if g ~= row.groups[i] then error("rival's route changed", 0) end
+		end
+	end
+	survey.rival = nil
+	return false
+end
+
 local function rivalsIn(survey, deadline)
 	local towns = survey.towns
 	if not survey.lines then
@@ -630,54 +858,10 @@ local function rivalsIn(survey, deadline)
 		end
 		return nil
 	end
-	local counted, at = survey.counted, survey.at
 	for index = survey.nextLine, #survey.lines do
-		local l, carries = survey.lines[index], false
-		pcall(function()
-			local first = (api.engine.system.transportVehicleSystem.getLineVehicles(l) or {})[1]
-			local tv = first and component(first, "TRANSPORT_VEHICLE")
-			carries = tv ~= nil and (tv.config.capacities[1] or 0) > 0
-		end)
-		local line = carries and component(l, "LINE")
-		if line then
-			local on, seen = {}, {}
-			for _, s in ipairs(line.stops or {}) do
-				local g = s.stationGroup
-				if at[g] == nil then
-					local p = groupAt(g)
-					at[g] = p and townOf(p) or false
-				end
-				local i = at[g]
-				if i then
-					if not counted[g] then
-						counted[g] = true
-						towns[i].rivals = math.min(towns[i].rivals + 1, 65535)
-					end
-					if not seen[i] then
-						seen[i] = true
-						on[#on + 1] = i
-					end
-				end
-			end
-			-- 'on' holds each town once per passenger line. A second
-			-- operator using the same two stops still counts, even when
-			-- the short list of linked towns is full.
-			for _, i in ipairs(on) do
-				for _, j in ipairs(on) do
-					if i ~= j then
-						for _, trip in ipairs(towns[i].travel) do
-							if trip.to == towns[j].id then
-								trip.services = math.min(255, trip.services + 1)
-								break
-							end
-						end
-					end
-					local linked = towns[i].linked
-					local known = i == j
-					for _, id in ipairs(linked) do if id == towns[j].id then known = true end end
-					if not known and #linked < ai.MAX_LINKED then linked[#linked + 1] = towns[j].id end
-				end
-			end
+		if rivalLine(survey, survey.lines[index], townOf, deadline) then
+			survey.rival.resumed = true
+			return true
 		end
 		survey.nextLine = index + 1
 		if deadline and clock() >= deadline then return true end
@@ -821,21 +1005,28 @@ function ai.towns(registry, seat, roster, slice, deadline)
 					buildings = buildings[t] or 0, centres = centres, needs = ai.needs(t, centreOf, centres[1]),
 					rivals = 0, linked = {}, residents = 0, usage = 0, travel = {},
 				}
-				local town = district.town
-				pcall(function()
-					town.residents = whole(api.engine.system.townBuildingSystem.getLandUsePersonCapacities(t)[1] or 0)
-				end)
-				pcall(function()
-					town.usage = math.max(0, math.min(100, whole((api.engine.util.town.getTownLineUsage(t) or 0) * 100)))
-				end)
-				-- Keep only plain totals. Each destination query can
-				-- consume the remaining frame in a busy town.
+				-- Keep only plain totals. Population, line usage and
+				-- either destination query can exhaust the frame.
 				district.nextUse, district.nextTrip = 3, 1
 				district.sums, district.localTrips = {}, {}
 				survey.district = district
 				if deadline and clock() >= deadline then return nil end
 			end
 			local town = district.town
+			if not district.populationRead then
+				pcall(function()
+					town.residents = whole(api.engine.system.townBuildingSystem.getLandUsePersonCapacities(t)[1] or 0)
+				end)
+				district.populationRead = true
+				if deadline and clock() >= deadline then return nil end
+			end
+			if not district.usageRead then
+				pcall(function()
+					town.usage = math.max(0, math.min(100, whole((api.engine.util.town.getTownLineUsage(t) or 0) * 100)))
+				end)
+				district.usageRead = true
+				if deadline and clock() >= deadline then return nil end
+			end
 			local ok, travel, localTrips = pcall(travelOf, t, isTown, idOf, district, deadline)
 			if ok then
 				if not travel then return nil end
@@ -848,8 +1039,7 @@ function ai.towns(registry, seat, roster, slice, deadline)
 		survey.nextTown = index + 1
 		if deadline and clock() >= deadline then return nil end
 	end
-	local ok, more = pcall(rivalsIn, survey, deadline)
-	if ok and more then return nil end
+	if rivalsIn(survey, deadline) then return nil end
 	table.sort(towns, function(a, b)
 		if a.buildings ~= b.buildings then return a.buildings > b.buildings end
 		return a.id < b.id
@@ -1605,7 +1795,9 @@ function ai.serve(link, room, budget)
 	local t0 = clock()
 	local served, worked = 0, false
 	local surveyKind
-	local snapshot
+	-- A status refresh can have read the full ledger earlier in this
+	-- same step. No native state is kept for the next step.
+	local snapshot = room and room.snapshot
 	-- A verdict can be waiting for its own frame even with no survey
 	-- in progress. Never answer the old link's request on a new one.
 	if heldLink and heldLink ~= link then heldAsk, heldLink, pending = nil, nil, nil end

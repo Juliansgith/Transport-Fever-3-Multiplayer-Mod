@@ -419,7 +419,7 @@ function data()
 	readCompanies = function()
 		local state = scriptState()
 		local roster = state and state.companies
-		if type(roster) ~= "table" or type(roster.list) ~= "table" then return nil, "" end
+		if type(roster) ~= "table" or type(roster.list) ~= "table" then return nil, "", state end
 		local out, sign = { list = {}, members = roster.members or {}, loans = roster.loans or {} }, {}
 		-- A founded company reads its own persisted offers. Company zero keeps
 		-- the native finance window and its loan script state.
@@ -480,7 +480,7 @@ function data()
 			end
 		end
 		for _, m in ipairs(out.members) do sign[#sign + 1] = tostring(m.player) .. "=" .. tostring(m.company) end
-		return out, table.concat(sign, "|")
+		return out, table.concat(sign, "|"), state
 	end
 
 	-- Reads the room and its chat from the hook into ui(): the room every
@@ -489,7 +489,7 @@ function data()
 	local function follow()
 		if not link then return end
 		local shared = ui()
-		local changed = false
+		local changed, snapshot = false, nil
 		statusFrames = statusFrames - 1
 		if statusFrames <= 0 then
 			statusFrames = STATUS_FRAMES
@@ -498,7 +498,8 @@ function data()
 			local after = status and summary(status) .. tostring(#(status.players or {}))
 			shared.status = status
 			if before ~= after then changed = true end
-			local companies, sign = readCompanies()
+			local companies, sign, state = readCompanies()
+			snapshot = state
 			shared.companies = companies
 			if sign ~= shared.companiesSign then
 				shared.companiesSign = sign
@@ -518,6 +519,7 @@ function data()
 			changed = true
 		end
 		if changed then shared.version = shared.version + 1 end
+		return snapshot
 	end
 
 	-- What the Multiplayer window shows: the room, its speed, whether this
@@ -1230,8 +1232,13 @@ function data()
 			end
 			local ok, err = pcall(serve)
 			if not ok then say("serving the hook failed: " .. tostring(err)) end
-			local followed, why = pcall(follow)
-			if not followed then say("reading the room failed: " .. tostring(why)) end
+			-- Keep the full GAME_SCRIPT read local to this step. The window
+			-- stores a smaller copy without the AI companies' bank offers.
+			local followed, snapshot = pcall(follow)
+			if not followed then
+				say("reading the room failed: " .. tostring(snapshot))
+				snapshot = nil
+			end
 			local copied = ui().copied
 			if copied and copied > 0 then
 				ui().copied = copied - 1
@@ -1254,7 +1261,7 @@ function data()
 			-- The questions of the AI players this game drives
 			-- (tpf3mp/ai.lua; docs/AI_PLAYERS.md): a few a frame.
 			if link then
-				local served, why = pcall(require("tpf3mp.ai").serve, link, { state = scriptState })
+				local served, why = pcall(require("tpf3mp.ai").serve, link, { state = scriptState, snapshot = snapshot })
 				if not served then say("answering the AI players failed: " .. tostring(why)) end
 			end
 			if link and guardedCmd then
