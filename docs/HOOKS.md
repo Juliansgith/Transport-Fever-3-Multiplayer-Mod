@@ -6260,6 +6260,36 @@ that still receives a fault outside the routines and a write fault
 inside them, and a child process whose stray fault still ends in its
 last-chance filter.
 
+### Wildlife grid boundaries on Steam build 40464
+
+In two [local games](../investigation/AI_NETWORKS_1.7.0.md#two-clients-disagree-on-a-single-row-of-the-wildlife-map)
+a bird chose a different destination before spatial allocations and
+vehicle traffic diverged. The underlying difference was a count of
+nearby fish. The movement notifier checks the 64 m cell of the
+midpoint of a bounding volume. Until the cell changes again, a removal
+must visit the same neighbours as the insertion. At a change of
+exponent, adding or subtracting 64 in single precision can round an
+endpoint onto an adjacent cell. That can leave a residual count or
+subtract from zero in one copy of the map.
+
+`wildlife.rs` checks the single precision calculation on both axes at
+the last instruction before the rectangle is passed to the rasterizer.
+It accepts only the owner's fish and predator grids, a scale and
+radius of 64, and the expected temporary rectangle. When an endpoint
+would give the wrong cell it uses the next lower representable float
+only if that reaches the exact neighbour of the centre cell. Unreadable
+or inconsistent inputs leave the call alone. The code writes only
+the two pairs of floats on that thread's stack. The engine still owns
+positions, map updates, placement scores and random choices.
+
+The selected profile requires the unique site at RVA `0x117df28`.
+The frame, registers, arithmetic, stores, call and start of the grid
+calculation are checked against the mapped image. A missing site or
+a failed installation refuses the hook. An older bundle has no such
+site. Validate its equivalent before enabling this on a different build.
+The hook logs the installation and counts at powers of two. It retains
+no actor identities or world data.
+
 ### The person-order fixes
 
 `crates/tpf3mp-hook/src/persons.rs` ports silver2127's TPF2 Multiplayer
@@ -6500,7 +6530,11 @@ across that gap without discarding earlier evidence.
   divergent checkpoint or its room-wide lane-dump request arrives, each
   game writes the latest 64 retained intervals up to that checkpoint to
   `hook.log`, newest interval first so the byte budget prioritizes the
-  failure. Proven no-op modifications remain in the aggregate counts but
+  failure. A faster peer may already have passed every requested
+  sample. For a valid recent request it still checks its retained
+  operations for the indicated divergence in the current world, subject
+  to the same diagnostic limits. Expired lane samples stay unavailable.
+  Proven no-op modifications remain in the aggregate counts but
   are counted as `unchanged` instead of consuming detail slots.
   This includes an allocator split well before the first lane mismatch,
   without continuously filling the hook's 192 KiB/minute diagnostic upload

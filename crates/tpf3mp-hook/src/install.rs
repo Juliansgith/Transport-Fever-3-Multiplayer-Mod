@@ -1246,6 +1246,10 @@ fn install_inner(profile: &Profile, link_name: &str) -> Result<u64, String> {
     if let Some(line) = crate::steptrace::configure_from_env() {
         log_line(&line);
     }
+    #[cfg(tpf3mp_native_wildlife)]
+    // SAFETY: the matched profile is resolved in this process, once,
+    // before loading the room's world. All context is verified at install.
+    log_line(unsafe { crate::wildlife::install(&absolute) }?);
     crate::seeds::install(&absolute);
     log_line(&crate::ticks::install(&absolute));
     for line in crate::roadtrace::configure_from_env() {

@@ -15,6 +15,7 @@ fn main() {
     let selected = bundle::Bundle::selected(&profiles).expect("valid selected native bundle");
     println!("cargo:rerun-if-changed={}", selected.directory.display());
     println!("cargo:rustc-check-cfg=cfg(tpf3mp_native_savefast)");
+    println!("cargo:rustc-check-cfg=cfg(tpf3mp_native_wildlife)");
     let native_source = std::fs::read_to_string(selected.directory.join("native.rs"))
         .expect("read selected native module");
     println!("cargo:rustc-check-cfg=cfg(tpf3mp_inline_renderers)");
@@ -32,6 +33,16 @@ fn main() {
             "selected native module declares savefast without its data file"
         );
         println!("cargo:rustc-cfg=tpf3mp_native_savefast");
+    }
+    if native_source
+        .lines()
+        .any(|line| line.trim() == "pub mod wildlife;")
+    {
+        assert!(
+            selected.directory.join("wildlife.rs").is_file(),
+            "selected native module declares wildlife without its data file"
+        );
+        println!("cargo:rustc-cfg=tpf3mp_native_wildlife");
     }
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("output dir"));
     println!("cargo:rustc-check-cfg=cfg(tpf3mp_industry_schedule)");

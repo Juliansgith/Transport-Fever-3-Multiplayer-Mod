@@ -33,3 +33,4 @@ pub mod toolchain;
 pub mod toolplayer;
 pub mod townfield;
 pub mod towntrace;
+pub mod wildlife;

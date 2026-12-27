@@ -11,6 +11,10 @@ use tpf3mp_hookcore::profile::{BuildIdentity, Profile};
 #[path = "../../../profiles/tf3_build40464_steam_windows/persons.rs"]
 mod persons;
 
+#[allow(dead_code)]
+#[path = "../../../profiles/tf3_build40464_steam_windows/wildlife.rs"]
+mod wildlife;
+
 const PROFILE: &str = include_str!("../../../profiles/tf3_build40464_steam_windows/hooks.toml");
 const EXE_ENV: &str = "TPF3MP_TF3_BUILD40464_EXE";
 const SHA256: &str = "9fd42e583faa20aab22bc4b3ebb2235604a56f23bff6091f9a27912c340d79c4";
@@ -81,6 +85,7 @@ const TARGETS: &[(&str, u64)] = &[
         "ecs::SimEntityAtBuildingSystem::Update2/leave batches",
         0x1091523,
     ),
+    ("ecs::BoundingVolumeCollisionHandler::vf4/rect", 0x117df28),
     ("ecs::PersonMoveSystem::Update2/arrival batch", 0x106a9b5),
     ("ecs::SimEntityNeedsPathSystem::Update/list", 0x10b0839),
     (
@@ -186,8 +191,8 @@ fn profile_pins_public_steam_build_40464_and_all_target_names() {
     assert_eq!(profile.build.size, Some(SIZE));
     assert_eq!(profile.build.pe_timestamp, Some(PE_TIMESTAMP));
     assert_eq!(profile.image_base, Some(0x0001_4000_0000));
-    assert_eq!(profile.targets.len(), 129);
-    assert_eq!(TARGETS.len(), 129);
+    assert_eq!(profile.targets.len(), 130);
+    assert_eq!(TARGETS.len(), 130);
     for &(name, _) in TARGETS {
         assert!(
             profile.targets.iter().any(|target| target.name == name),
@@ -375,6 +380,25 @@ fn supplied_40464_executable_has_the_exact_identity_and_all_sites() {
             0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x58, 0x89, 0xD1, 0xC1
         ]
     );
+
+    // Validate the frame layout and the rasterizer as well as the LEA.
+    let site = target_rva(wildlife::SITE);
+    assert_eq!(
+        rva_bytes(&image, &pe, site, wildlife::EXPECTED.len()),
+        wildlife::EXPECTED
+    );
+    for &(relative, bytes) in wildlife::CONTEXT {
+        let at = site.checked_add_signed(relative).unwrap();
+        assert_eq!(
+            rva_bytes(&image, &pe, at, bytes.len()),
+            bytes,
+            "wildlife context at {at:#x}"
+        );
+    }
+    assert_eq!(wildlife::RECT_AT_RSP, 0x20);
+    assert_eq!(wildlife::SCALE, 0x18);
+    assert_eq!(wildlife::OWNER, 8);
+    assert_eq!(wildlife::WILDLIFE_GRIDS, 0x38);
 
     // A matched free-list append is insufficient. A stale frame layout used
     // to silently switch off the trace on this build.

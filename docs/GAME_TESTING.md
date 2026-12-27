@@ -393,7 +393,13 @@ lines at the earliest differing checkpoint and the `free operations:` burst
 in both logs. A `complete=false` burst, missing peer interval or omitted log
 lines leaves the native operation order unproved; rerun with capture intact
 before changing an engine sort. Do not infer the first cause from a later
-vehicle position difference alone.
+vehicle position difference alone. A game already past the requested
+samples can still log allocator history for a recent divergence. Look
+for the matching incident header in both logs. No new lane dump can
+be made for those past steps. On a shared reload check for a slow
+player being demoted during loading, then compare both replay logs.
+Reports more than 30 seconds apart can miss the server's voting
+deadline even when both games log a rolling signature.
 
 ## Investigating without the room
 

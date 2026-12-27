@@ -424,6 +424,14 @@ events for `sealed_through + 1` at once, without running a step.
   announced.
 - **Loading.** The clock holds until every member has reported progress
   `0`, meaning it has loaded the world.
+- **Shared reloads.** A player who was pacing the room when it was
+  handed a replacement world still holds the clock. It acknowledges the
+  load with the save's executed step, then replays the already sealed
+  turns until within the pacing window. In the meantime the frontier
+  stays put. Progress for a different step and checkpoint or save votes
+  arriving before that acknowledgement can belong to the previous
+  world and are dropped. The load timeout runs from the new offer.
+  The normal stall timeout applies once replay starts.
 - **Catching up.** A member who reconnects does not hold the room until its
   progress is back within the pacing window.
 - **Stalls.** A member stops holding the room when either:

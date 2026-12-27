@@ -1175,10 +1175,21 @@ impl<G: RoomGate> StepDriver<G> {
                             ask.diverged
                         ));
                     }
-                    Some(Err(why)) => self.log.push(format!(
-                        "not taking the lane dump {} asks for: {why}",
-                        from.as_str()
-                    )),
+                    Some(Err(why)) => {
+                        if let lanedump::Refused::Past {
+                            history: Some(step),
+                            ..
+                        } = &why
+                        {
+                            crate::log::lines(&crate::persons::freed_ids::trace::retained_lines(
+                                *step,
+                            ));
+                        }
+                        self.log.push(format!(
+                            "not taking the lane dump {} asks for: {why}",
+                            from.as_str()
+                        ));
+                    }
                 }
             }
             _ => {}

@@ -92,6 +92,8 @@ pub mod toolchain;
 pub mod toolplayer;
 pub mod townfield;
 pub mod towntrace;
+#[cfg(tpf3mp_native_wildlife)]
+mod wildlife;
 pub mod worlds;
 
 /// The lobby as the main menu's Multiplayer window sees it (docs/LOBBY.md).
