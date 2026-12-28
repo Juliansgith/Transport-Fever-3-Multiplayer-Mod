@@ -114,7 +114,6 @@ impl ChainCheck<'_> {
             cash: money::Proceeds::default(),
             inputs: [None; chain::MOST_LEGS],
         };
-        let round = quote.road.round(quote.truck);
         let mut reserved = e;
         for (i, &(leg, bill, work)) in self.inputs.iter().enumerate().rev() {
             let Taker::Industry(plant) = &leg.to else {
@@ -125,7 +124,7 @@ impl ChainCheck<'_> {
                 return None;
             }
             let fleet = bill.funded(self.limit, &mut reserved, |next| {
-                budget.funds_trucks(next, round, self.both)
+                budget.funds_trucks(next, quote, self.both)
             })?;
             let q = bill.quote;
             let starts = (i + 2) as f64 * budget.build_seconds;
@@ -135,7 +134,7 @@ impl ChainCheck<'_> {
                 (q.units, starts)
             };
             let volume = q.road.cargo(units, q.truck, fleet.vehicles, 0.0);
-            let arrives = ready + q.road.round(q.truck) * 0.5;
+            let arrives = ready + q.first_delivery();
             sales.inputs[i] = Some(Input {
                 plant: plant.pos,
                 arrives,
@@ -146,7 +145,7 @@ impl ChainCheck<'_> {
         let (from, to, cargo) = self.outlet;
         let (units, ready) = sales.capacity(from, to, cargo, budget.build_seconds);
         let volume = quote.road.cargo(units, quote.truck, e.vehicles, 0.0);
-        sales.record(e, costs, volume.income, ready + 0.5 * round);
+        sales.record(e, costs, volume.income, ready + quote.first_delivery());
         sales
             .pays(self.opening)
             .then(|| econ::worth(sales.annual, sales.capital))
@@ -315,7 +314,7 @@ impl Brain {
         &mut self,
         leg: usize,
         road: econ::Road,
-        depot: Option<Pos>,
+        depot: Option<(Pos, f64)>,
         models: Vec<AiModel>,
         now: Instant,
     ) {
@@ -334,6 +333,7 @@ impl Brain {
             units: f64::from(output.map_or(0, |o| room.min(unshipped(&input.from, o)))),
             delivery_seconds: output.and_then(|o| o.delivery_seconds).unwrap_or_default(),
             truck: TRUCK_RECKONED,
+            dispatch_metres: depot.map_or(0.0, |(_, metres)| metres),
             road,
         };
         let Some((model, minimum)) = self.chain_truck(
@@ -361,7 +361,7 @@ impl Brain {
                 truck: road_runs(&model),
                 ..quote
             },
-            depot,
+            depot: depot.map(|(at, _)| at),
             vehicle: model
                 .price
                 .saturating_add((model.running as f64 * years).ceil() as i64),
@@ -480,6 +480,20 @@ pub(super) fn depot_street(s: &AiStreet) -> bool {
 }
 
 impl TruckQuote {
+    /// The empty trip to the source earns nothing. Allow the longer
+    /// direction of the measured road for the first loaded delivery.
+    pub(super) fn first_delivery(self) -> f64 {
+        // When the two street searches overlap, the pathfinder
+        // checked the road to the buyer. That is the paid leg, not
+        // a measured trip to the source. Keep the usual stop allowance.
+        let drive = if self.dispatch_metres > network::OVERLAP {
+            self.truck.way(self.dispatch_metres)
+        } else {
+            0.0
+        };
+        self.road.arrival(self.truck, drive)
+    }
+
     pub(super) fn for_model(self, model: &AiModel, limit: u32) -> Option<econ::Estimate> {
         Self {
             truck: road_runs(model),
@@ -492,13 +506,12 @@ impl TruckQuote {
         self,
         works: network::Works,
         limit: u32,
-        trim: bool,
         light: Option<econ::Runs>,
     ) -> Option<(Self, econ::Estimate)> {
-        let mut best = self.service(works, limit, trim).map(|e| (self, e));
+        let mut best = self.service(works, limit).map(|e| (self, e));
         if let Some(truck) = light {
             let alternative = Self { truck, ..self };
-            if let Some(e) = alternative.service(works, limit, trim)
+            if let Some(e) = alternative.service(works, limit)
                 && best.is_none_or(|(_, heavy)| e.worth() > heavy.worth())
             {
                 best = Some((alternative, e));
@@ -530,19 +543,14 @@ impl TruckQuote {
 
     /// Round up the fleet only if the last load can pay for the truck.
     /// A smaller fleet still has to get its cargo there within its delivery target.
-    pub(super) fn service(
-        self,
-        works: network::Works,
-        limit: u32,
-        trim: bool,
-    ) -> Option<econ::Estimate> {
+    pub(super) fn service(self, works: network::Works, limit: u32) -> Option<econ::Estimate> {
         let price = |n| {
             let mut e = self.road.cargo(self.units, self.truck, n, works.capital);
             e.running += works.annual;
             e
         };
         let mut e = price(limit);
-        if trim && e.vehicles > 1 {
+        if e.vehicles > 1 {
             let lean = price(e.vehicles - 1);
             if (e.profit() - lean.profit()) * PAYBACK_MOST < self.truck.price
                 && self
@@ -985,6 +993,27 @@ impl Brain {
         }
     }
 
+    /// An operating road business can try its existing garage
+    /// further out for a direct delivery. Production chains have
+    /// already budgeted for a local garage at each new source.
+    pub(super) fn pickup_reach(&self) -> f64 {
+        if self.chain_group.is_none()
+            && self.chain.is_empty()
+            && self.company.as_ref().is_some_and(|c| {
+                network::has_prices(c)
+                    && c.lines.iter().any(|l| {
+                        !l.vehicles.is_empty()
+                            && l.problems == 0
+                            && matches!(self.kind_of(l), Kind::Bus | Kind::Truck)
+                    })
+            })
+        {
+            network::REGIONAL_DEPOT
+        } else {
+            DEPOT_REACH
+        }
+    }
+
     pub(super) fn check_truck_access(
         &mut self,
         input: Option<usize>,
@@ -996,11 +1025,16 @@ impl Brain {
             None => &self.routes[0].leg,
         };
         let at = leg.from.pos;
+        let reach = if input.is_none() {
+            self.pickup_reach()
+        } else {
+            DEPOT_REACH
+        };
         if let Some(c) = self.company.as_ref()
-            && let Some((i, _)) = network::garage(c, at, None, DEPOT_REACH, None)
+            && let Some((i, _)) = network::garage(c, at, None, reach, None)
         {
-            let alternate = network::garage(c, at, None, DEPOT_REACH, Some(i))
-                .map(|(j, _)| c.depots[j].clone());
+            let alternate =
+                network::garage(c, at, None, reach, Some(i)).map(|(j, _)| c.depots[j].clone());
             self.stage = Stage::TruckAccess(Box::new(Access {
                 input,
                 lengths,
@@ -1017,12 +1051,14 @@ impl Brain {
         let Stage::TruckAccess(check) = &mut self.stage else {
             return;
         };
-        let reached = network::approach_metres(&check.depot, check.ends[0], route, 1.0).is_some();
-        if !reached && let Some(other) = check.alternate.take() {
+        let drive = network::approach_metres(&check.depot, check.ends[0], route, 1.0);
+        if drive.is_none()
+            && let Some(other) = check.alternate.take()
+        {
             check.depot = other;
             return;
         }
-        let depot = reached.then(|| check.depot.clone());
+        let depot = drive.map(|metres| (check.depot.clone(), metres));
         let (input, lengths) = (check.input, check.lengths);
         self.price_road(input, lengths, depot, now);
     }
@@ -1031,17 +1067,18 @@ impl Brain {
         &mut self,
         input: Option<usize>,
         lengths: [u32; 2],
-        depot: Option<AiDepot>,
+        depot: Option<(AiDepot, f64)>,
         now: Instant,
     ) {
         if let Some(leg) = input {
             self.stage = Stage::ChainModels {
                 leg,
                 road: econ::Road::new(self.chain[leg].distance(), lengths),
-                depot: depot.map(|d| d.at),
+                depot: depot.map(|(d, metres)| (d.at, metres)),
             };
             return;
         }
+        let (depot, dispatch_metres) = depot.map_or((None, 0.0), |(d, metres)| (Some(d), metres));
         let TruckRoute {
             leg: CargoRoute { cargo, from, to },
             available: made,
@@ -1080,6 +1117,7 @@ impl Brain {
         );
         let quote = TruckQuote {
             units: f64::from(units),
+            dispatch_metres,
             delivery_seconds: from
                 .outputs
                 .iter()
@@ -1090,12 +1128,7 @@ impl Brain {
             truck,
         };
         let estimate = if self.chain.is_empty() && self.chain_group.is_none() {
-            quote.survey(
-                works,
-                self.opening_limit(),
-                self.profile.difficulty != AiDifficulty::Easy,
-                self.light_truck,
-            )
+            quote.survey(works, self.opening_limit(), self.light_truck)
         } else {
             // The final buyer covers the chain. The first leg alone
             // cannot be required to carry the cost of the depot.

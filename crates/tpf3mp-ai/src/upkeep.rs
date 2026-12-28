@@ -27,7 +27,18 @@ use crate::{place::P, rail};
 pub(super) struct Renewal {
     vehicle: VehicleId,
     price: i64,
+    wait: WaitFor,
     retry: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WaitFor {
+    Cash,
+    Fares,
+    /// Age in months. Requoting the model cannot extend this wait.
+    SoleBus(u16),
+    /// Recheck the running cost before using the smaller reserve.
+    SameTruck(i64),
 }
 
 /// Age is reported in whole game months. A new driver observes the
@@ -303,11 +314,10 @@ impl Brain {
             let loaded = || line.load > 1 && self.kind_of(line) == super::Kind::Truck;
             // A rival's departure can leave a paying bus empty
             // until the timetable comes around again. On a measured
-            // service Normal and Hard watch that same last bus for
+            // service all three levels watch that same last bus for
             // one round. Small fares do not reset the loss clock.
             let watch = count == 1
                 && company.infrastructure.is_some()
-                && self.profile.difficulty != super::AiDifficulty::Easy
                 && self.kind_of(line) == super::Kind::Bus;
             let bus_paid = watch && line.profit > 0 && line.income.is_some_and(|x| x > 0);
             let trip = match line.income {
@@ -359,6 +369,28 @@ impl Brain {
                 .map_or(v.age, |s| s.since);
             // The first sample could be at the very end of its month.
             let elapsed = f64::from((v.age - since).saturating_sub(1)) * crate::econ::YEAR / 12.0;
+            // In overdraft, closing the only line can strand the
+            // company with site bills and no way to buy another
+            // bus. If those bills exceed the cost of this bus, give
+            // a previously paying service one more round against
+            // rivals, at most another year. Keep the same loss clock.
+            let round = f64::from(line.round);
+            let retry = trip == Some(Trip::RecoveringBus)
+                && self.competing
+                && company.lines.len() == 1
+                && company.money < 0
+                // A worn bus needs evidence of continued use.
+                && (v.worn < 100 || line.load > 0 && line.income.is_some_and(|x| x > 0))
+                && super::network::has_prices(company)
+                && company.infrastructure.is_some_and(|i| {
+                    line.income
+                        .is_some_and(|fares| i.annual > fares.saturating_sub(line.profit))
+                });
+            let duration = if retry {
+                round + round.min(crate::econ::YEAR)
+            } else {
+                round
+            };
             self.quiet_lines.insert(
                 line.id.0,
                 QuietPeriod {
@@ -368,7 +400,57 @@ impl Brain {
                     trip,
                     bus_paid,
                     renewal,
-                    sustained: elapsed >= f64::from(line.round),
+                    sustained: elapsed >= duration,
+                },
+            );
+        }
+    }
+
+    /// The line's annual costs still include the vehicle we just
+    /// sold. If its fares can pay for the one bus left, let that
+    /// same bus make a full round before closing the line too.
+    fn after_bus_sale(&mut self, c: &super::Report, id: LineId, sold: VehicleId) {
+        let Some(line) = c.lines.iter().find(|l| l.id == id) else {
+            return;
+        };
+        let [a, b] = &line.vehicles[..] else {
+            return;
+        };
+        let keep = if *a == sold { *b } else { *a };
+        if c.infrastructure.is_none()
+            || self.kind_of(line) != super::Kind::Bus
+            || line.round == 0
+            || line.problems != 0
+            || line.profit >= 0
+            || !line.vehicles.contains(&sold)
+            || keep == sold
+            || c.on(line).count() != 2
+        {
+            return;
+        }
+        let Some(v) = c.on(line).find(|v| v.id == keep && !v.idle) else {
+            return;
+        };
+        let Some(fares) = line.income else {
+            return;
+        };
+        if self
+            .bus_models
+            .iter()
+            .any(|m| m.model == v.model && m.running > 0 && fares >= m.running)
+        {
+            // A rejected sale or a different survivor will not
+            // match the vehicle and count at the next observation.
+            self.quiet_lines.insert(
+                id.0,
+                QuietPeriod {
+                    first: keep,
+                    count: 1,
+                    since: v.age,
+                    trip: Some(Trip::RecoveringBus),
+                    bus_paid: false,
+                    renewal: false,
+                    sustained: false,
                 },
             );
         }
@@ -558,6 +640,20 @@ impl Brain {
             if self.chain_young(company, line) && !self.chain_dead(company, line) {
                 continue;
             }
+            // Zero load is unknown. A new bus can leave the depot
+            // behind a rival and reach the next queue first on its
+            // second return. Wait for the usual third round to price
+            // those tickets before giving up the only vehicle.
+            let rounds = if line.problems == 0
+                && line.vehicles.len() == 1
+                && self.competing
+                && super::network::has_prices(company)
+                && self.kind_of(line) == super::Kind::Bus
+            {
+                super::ROUNDS_JUDGED
+            } else {
+                super::ROUNDS_DEAD
+            };
             if oldest.worn < DEAD_AFTER
                 || line.income.is_none_or(|i| i > 0)
                 || line.load > 0
@@ -566,7 +662,7 @@ impl Brain {
                     .quiet_lines
                     .get(&line.id.0)
                     .is_some_and(|s| s.delivery() && !s.sustained)
-                || !Brain::seasoned(company, line, super::ROUNDS_DEAD)
+                || !Brain::seasoned(company, line, rounds)
             {
                 continue;
             }
@@ -688,13 +784,20 @@ impl Brain {
                 // spare cash we need no catalogue to know that.
                 let budget = self.renewal_budget();
                 if budget <= 0 {
-                    self.wait_to_replace(vehicle, 1, now);
+                    self.wait_to_replace(vehicle, 1, WaitFor::Cash, now);
                     return Some(None);
                 }
-                if self
-                    .renewal
-                    .is_some_and(|r| r.vehicle == vehicle && now < r.retry && budget < r.price)
-                {
+                if self.renewal.is_some_and(|r| {
+                    r.vehicle == vehicle
+                        && now < r.retry
+                        && budget < r.price
+                        && match r.wait {
+                            WaitFor::Cash => true,
+                            WaitFor::Fares => self.can_wait_for_fares(),
+                            WaitFor::SoleBus(end) => self.can_wait_for_bus(end),
+                            WaitFor::SameTruck(running) => !self.can_keep_truck(r.price, running),
+                        }
+                }) {
                     self.rest(now);
                     return Some(None);
                 }
@@ -763,7 +866,10 @@ impl Brain {
                 Some(None)
             }
             Task::Sell {
-                vehicle, line, why, ..
+                vehicle,
+                line,
+                why,
+                id,
             } => {
                 self.say(format!("sells a vehicle from {line}, {why}"));
                 let action = Action::SellVehicle {
@@ -771,7 +877,9 @@ impl Brain {
                 };
                 self.stage = Stage::Upkeep(Upkeep::Sold { vehicle, tries: 0 });
                 let out = self.act(&action, now);
-                if out.is_none() {
+                if out.is_some() {
+                    self.after_bus_sale(company, id, vehicle);
+                } else {
                     self.rest(now);
                 }
                 Some(out)
@@ -858,13 +966,100 @@ impl Brain {
         cash.min(crate::money::Books::of(c).renewal_limit(c, available))
     }
 
-    fn wait_to_replace(&mut self, vehicle: VehicleId, price: i64, now: Instant) {
+    /// Hard starts renewing at 90%. When one bus earns the whole
+    /// company's living, a slower replacement can cost it the route.
+    /// Wait for fares only while the bus has life left, its earnings
+    /// cover all the buildings and there are no other commitments.
+    fn can_wait_for_fares(&self) -> bool {
+        self.competing
+            && self.company.as_ref().is_some_and(|c| {
+                c.loans == 0
+                    && c.owed.is_empty()
+                    && c.lines.len() == 1
+                    && c.vehicles.len() == 1
+                    && c.vehicles[0].worn < 100
+                    && crate::money::Books::of(c).earning > 0
+            })
+    }
+
+    fn can_wait_for_bus(&self, end: u16) -> bool {
+        self.committed() == 0
+            && self.company.as_ref().is_some_and(|c| {
+                let ([v], [l]) = (&c.vehicles[..], &c.lines[..]) else {
+                    return false;
+                };
+                // Once even a bus bought at the first retirement would
+                // be worn out, take the affordable replacement now.
+                c.loans == 0
+                    && c.owed.is_empty()
+                    && v.age > 0
+                    && v.age < end
+                    && (100..200).contains(&v.worn)
+                    && !v.idle
+                    && v.line == Some(l.id)
+                    && l.load >= 50
+                    && l.problems == 0
+                    && l.income.is_some_and(|x| x > 0)
+                    && c.infrastructure.is_some_and(|i| l.profit > i.annual)
+            })
+    }
+
+    /// The cheaper bus is affordable now. Wait only if the
+    /// measured annual surplus could close the gap in one round
+    /// after the usual reserve. Allow two rounds for fares to
+    /// arrive in batches. Always check actual cash before buying.
+    #[allow(clippy::cast_precision_loss)]
+    fn wait_for_bus(&self, price: i64, budget: i64) -> Option<WaitFor> {
+        let c = self.company.as_ref()?;
+        let ([v], [line]) = (&c.vehicles[..], &c.lines[..]) else {
+            return None;
+        };
+        let end = if let Some(r) = self.renewal
+            && r.vehicle == v.id
+            && let WaitFor::SoleBus(end) = r.wait
+        {
+            end
+        } else {
+            let net = line.profit.saturating_sub(c.infrastructure?.annual);
+            let free = net as f64 * (100 - self.profile.reserve_percent) as f64 / 100.0;
+            if c.month == 0
+                || free * f64::from(line.round) / crate::econ::YEAR < (price - budget) as f64
+            {
+                return None;
+            }
+            let months = (2_000 * u64::from(line.round)).div_ceil(u64::from(c.month));
+            v.age.checked_add(u16::try_from(months).ok()?)?
+        };
+        self.can_wait_for_bus(end).then_some(WaitFor::SoleBus(end))
+    }
+
+    fn can_keep_truck(&self, price: i64, running: i64) -> bool {
+        self.company.as_ref().is_some_and(|c| {
+            self.committed() == 0
+                && self.profile.action_gap.as_millis() * u128::from(self.speed.max(100))
+                    <= u128::from(c.month) * 100
+                && crate::money::Books::keep_truck(c, price, running)
+        })
+    }
+
+    fn wait_to_replace(&mut self, vehicle: VehicleId, price: i64, wait: WaitFor, now: Instant) {
         if self.renewal.is_none_or(|r| r.vehicle != vehicle) {
             self.say("waits for money to replace a vehicle".into());
         }
+        // A bill can temporarily put even the cheaper bus out of
+        // reach. Keep the original deadline across that cash retry.
+        let wait = match (wait, self.renewal) {
+            (WaitFor::Cash, Some(r))
+                if r.vehicle == vehicle && matches!(r.wait, WaitFor::SoleBus(_)) =>
+            {
+                r.wait
+            }
+            _ => wait,
+        };
         self.renewal = Some(Renewal {
             vehicle,
             price,
+            wait,
             retry: now + std::time::Duration::from_secs(180),
         });
         self.rest(now);
@@ -948,13 +1143,50 @@ impl Brain {
             return None;
         };
         let budget = self.renewal_budget();
+        let keep = bus.and_then(|l| self.keep_bus(l, vehicle, usual, &models));
+        if let Some(bid) = &keep
+            && bid.model.price > budget
+            && usual.price <= budget
+        {
+            let wait = if self.can_wait_for_fares() {
+                Some(WaitFor::Fares)
+            } else if bid.may_wait {
+                self.wait_for_bus(bid.model.price, budget)
+            } else {
+                None
+            };
+            if let Some(wait) = wait {
+                self.wait_to_replace(vehicle, bid.model.price, wait, now);
+                return None;
+            }
+        }
+        let usual = keep
+            .map(|b| b.model)
+            .filter(|m| m.price <= budget)
+            .unwrap_or(usual);
         let model = bus
             .and_then(|l| self.larger_bus(l, usual, &models))
             .filter(|m| m.price <= budget)
             .unwrap_or(usual);
         if model.price > budget {
-            self.wait_to_replace(vehicle, model.price, now);
-            return None;
+            let same = self.company.as_ref().is_some_and(|c| {
+                let ([v], [line]) = (&c.vehicles[..], &c.lines[..]) else {
+                    return false;
+                };
+                v.id == vehicle
+                    && v.worn >= 100
+                    && v.model == model.model
+                    && self.kind_of(line) == super::Kind::Truck
+            });
+            if !same || !self.can_keep_truck(model.price, model.running) {
+                let wait = if same {
+                    WaitFor::SameTruck(model.running)
+                } else {
+                    WaitFor::Cash
+                };
+                self.wait_to_replace(vehicle, model.price, wait, now);
+                return None;
+            }
         }
         self.renewal = None;
         let action = Action::ReplaceVehicle(ReplaceVehicle {

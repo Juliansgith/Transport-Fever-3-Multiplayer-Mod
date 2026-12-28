@@ -40,15 +40,8 @@ impl Opening {
     /// income and payments only once for the survey.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn reserve_with(self, company: &AiCompany, books: Books) -> f64 {
-        let month = if company.month > 0 {
-            f64::from(company.month) / 1000.0
-        } else {
-            econ::YEAR / 12.0
-        };
-        let existing = books.earning as f64;
-        let shortfall = |seconds: f64| {
-            let months = ((self.build_seconds + seconds) / month).ceil() + 1.0;
-            let debt = company
+        self.reserve_on(company.month, books, |months| {
+            company
                 .owed
                 .iter()
                 .map(|loan| {
@@ -59,7 +52,34 @@ impl Opening {
                     };
                     due * loan.payment as f64
                 })
-                .sum::<f64>();
+                .sum::<f64>()
+        })
+    }
+
+    /// The proposed loan is the first and only debt of a new
+    /// company. Use the same construction time and wait for fares
+    /// as the actual purchase. Do not count unearned income.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn starter_reserve(self, month: u32, term: &LoanTerms, payment: i64) -> f64 {
+        let books = Books {
+            earning: 0,
+            owing: payment,
+        };
+        let duration = term.duration as f64 / f64::from(month.max(1));
+        self.reserve_on(month, books, |months| months.min(duration) * payment as f64)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn reserve_on(self, month: u32, books: Books, due: impl Fn(f64) -> f64) -> f64 {
+        let month = if month > 0 {
+            f64::from(month) / 1000.0
+        } else {
+            econ::YEAR / 12.0
+        };
+        let existing = books.earning as f64;
+        let shortfall = |seconds: f64| {
+            let months = ((self.build_seconds + seconds) / month).ceil() + 1.0;
+            let debt = due(months);
             // The first vehicle runs now, the others are bought as
             // they depart. Set aside every purchase price in full but
             // charge running costs only for time in service.
@@ -131,11 +151,15 @@ impl Schedule {
     /// A growing operator can improve a projected shortfall, but
     /// cannot spend it as available cash.
     #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn permits(&self, receipts: Proceeds) -> bool {
+    pub(crate) fn margins(&self, receipts: Proceeds) -> impl Iterator<Item = f64> + '_ {
         self.due
             .iter()
             .zip(receipts)
-            .all(|(d, net)| d.balance.max(0) as f64 + net >= 0.0)
+            .map(|(d, net)| d.balance.max(0) as f64 + net)
+    }
+
+    pub(crate) fn permits(&self, receipts: Proceeds) -> bool {
+        self.margins(receipts).all(|margin| margin >= 0.0)
     }
 
     /// A new business has no other lines to cover the fee.
@@ -254,6 +278,40 @@ impl Books {
             sum.saturating_add(spent)
         });
         annual / 12 + i64::from(annual % 12 != 0)
+    }
+
+    /// After the last payment a small company may be able to
+    /// replace its only truck between receipts. Keep a full year
+    /// of bills plus the debit while placing the order. The new
+    /// quote cannot make the service more expensive to run.
+    pub(crate) fn keep_truck(c: &AiCompany, price: i64, running: i64) -> bool {
+        let [line] = &c.lines[..] else {
+            return false;
+        };
+        let Some(fees) = c.infrastructure else {
+            return false;
+        };
+        let Some(income) = line.income else {
+            return false;
+        };
+        if c.loans != 0
+            || !c.owed.is_empty()
+            || c.vehicles.len() != 1
+            || fees.maintenance_scale == 0
+            || fees.annual <= 0
+            || price <= 0
+            || running <= 0
+            || line.round == 0
+            || u64::from(line.round) * 1000 > u64::from(c.month) * 12
+            || income.saturating_sub(line.profit) < running
+            || Self::of(c).earning <= 0
+            || Self::recent(c).is_none_or(|net| net <= 0)
+        {
+            return false;
+        }
+        // The bank can round the vehicle and facilities separately.
+        let bills = Self::month_of_costs(c).saturating_add(1).saturating_mul(13);
+        c.money.saturating_sub(price) >= bills && proven_fleet(c)
     }
 
     /// Cash to get through each of the next twelve months without
@@ -459,48 +517,260 @@ pub(crate) fn lighter(candidate: &LoanTerms, usual: &LoanTerms, month: u32) -> b
         && annual(candidate) < annual(usual)
 }
 
+/// The evidence needed before an opening loan above the usual cap
+/// can displace an ordinary offer.
+#[derive(Clone, Copy)]
+pub(crate) enum LargeLoan {
+    Exclude,
+    OneLine,
+    TwoLines,
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn term_fee(t: &LoanTerms) -> f64 {
+    t.amount as f64 * t.percentage as f64 / 1e6
+}
+
+/// Earnings per month needed after a year to open the services.
+#[allow(clippy::cast_precision_loss)]
+fn hurdle(t: &LoanTerms, spend: f64, month: u32) -> f64 {
+    (spend + term_fee(t)) / (t.duration as f64 / f64::from(month) - 12.0).max(1.0)
+}
+
+/// Cover construction and the first twelve instalments in cash.
+/// Keep the term and fee bounds even in modded markets.
+#[allow(clippy::cast_precision_loss)]
+fn openings(c: &AiCompany, spend: f64) -> impl Iterator<Item = (&LoanTerms, i64)> {
+    c.offers.iter().filter_map(move |o| {
+        let p = payment(o, c.month)?;
+        ((START_NEED / 2..=60_000_000).contains(&o.amount)
+            && (START_MONTHS..=24 * 12).contains(&(o.duration / i64::from(c.month)))
+            && (0..=120_000).contains(&o.percentage)
+            && p > 0
+            && o.amount as f64 >= spend + 12.0 * p as f64)
+            .then_some((o, p))
+    })
+}
+
+/// When rail is the only prospect, even the ordinary loan must
+/// reach the survey threshold after withholding the cash reserve.
+/// Prefer the usual offer. Compare smaller eligible fees if it fails.
+pub(crate) fn for_minimum(
+    c: &AiCompany,
+    usual: LoanTerms,
+    minimum: i64,
+    reserve: i64,
+) -> Option<LoanTerms> {
+    let enough = |o: &LoanTerms, p: i64| {
+        let cash = c.money.saturating_add(o.amount);
+        let held = (cash.max(0) / 100 * reserve).max(p.saturating_mul(CUSHION_MONTHS));
+        cash.saturating_sub(held) >= minimum
+    };
+    for_opening(c, usual, enough)
+}
+
+/// Preserve the original financing if it fits. If it cannot
+/// get service started, compare fees within the ordinary tiers.
+pub(crate) fn for_opening(
+    c: &AiCompany,
+    usual: LoanTerms,
+    enough: impl Fn(&LoanTerms, i64) -> bool,
+) -> Option<LoanTerms> {
+    if payment(&usual, c.month).is_some_and(|p| enough(&usual, p)) {
+        return Some(usual);
+    }
+    least_fee(c, enough)
+}
+
+/// A lone delivery earns nothing on unused capital. Require a year
+/// of payments beside the construction margin and running costs.
+/// A long round can need even more before the second receipt.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn for_delivery(
+    c: &AiCompany,
+    usual: LoanTerms,
+    choices: impl Iterator<Item = (f64, Opening)> + Clone,
+    margin: f64,
+) -> Option<LoanTerms> {
+    let enough = |term: &LoanTerms, p: i64| {
+        let cash = c.money.saturating_add(term.amount) as f64;
+        choices.clone().any(|(capital, forecast)| {
+            // The bank can also collect between station and depot.
+            let reserve = forecast.starter_reserve(c.month, term, p) + p as f64;
+            cash >= capital + reserve
+                && cash >= margin * capital + forecast.annual_running + 12.0 * p as f64
+        })
+    };
+    let best = least_fee(c, enough);
+    if best
+        .as_ref()
+        .is_none_or(|o| term_fee(o) >= term_fee(&usual))
+        && payment(&usual, c.month).is_some_and(|p| enough(&usual, p))
+    {
+        Some(usual)
+    } else {
+        best
+    }
+}
+
+fn least_fee(c: &AiCompany, enough: impl Fn(&LoanTerms, i64) -> bool) -> Option<LoanTerms> {
+    openings(c, 0.0)
+        .filter(|(o, p)| o.amount <= LARGE_START && enough(o, *p))
+        .map(|(o, _)| o)
+        .min_by(|a, b| {
+            term_fee(a)
+                .total_cmp(&term_fee(b))
+                .then(a.amount.cmp(&b.amount))
+        })
+        .cloned()
+}
+
+/// With few independent markets the company may
+/// never use a large loan. Save over a third of the fee,
+/// reduce the monthly bill and leave at least three years after
+/// construction to recover the investment.
+pub(crate) fn modest_start(c: &AiCompany, usual: &LoanTerms, spend: f64) -> Option<LoanTerms> {
+    if usual.amount <= START_MOST || !c.lines.is_empty() || c.loans != 0 || !c.owed.is_empty() {
+        return None;
+    }
+    let old = payment(usual, c.month)?;
+    openings(c, spend)
+        .filter(|(o, p)| {
+            (START_NEED..=START_MOST).contains(&o.amount)
+                && o.duration / i64::from(c.month) >= 48
+                && *p < old
+                && term_fee(o) * 1.5 < term_fee(usual)
+        })
+        .map(|(o, _)| o)
+        .min_by(|a, b| {
+            hurdle(a, spend, c.month)
+                .total_cmp(&hurdle(b, spend, c.month))
+                .then(a.amount.cmp(&b.amount))
+        })
+        .cloned()
+}
+
+/// The sole AI usually takes the ordinary loan. Two priced,
+/// unserved markets can justify a longer term. The fee itself
+/// must cost less than opening the two services, and the annual
+/// earnings needed to repay the bank must fall.
+pub(crate) fn for_pair(c: &AiCompany, usual: &LoanTerms, spend: f64) -> Option<LoanTerms> {
+    if c.month == 0 || !c.lines.is_empty() || c.loans != 0 || !c.owed.is_empty() {
+        return None;
+    }
+    let target = hurdle(usual, spend, c.month);
+    openings(c, spend)
+        .map(|(o, _)| o)
+        .filter(|o| {
+            (START_NEED..=LARGE_START).contains(&o.amount)
+                && o.duration > usual.duration
+                && term_fee(o) < spend
+                && hurdle(o, spend, c.month) < target
+        })
+        .min_by(|a, b| {
+            hurdle(a, spend, c.month)
+                .total_cmp(&hurdle(b, spend, c.month))
+                .then(a.amount.cmp(&b.amount))
+        })
+        .cloned()
+}
+
+pub(crate) struct OpeningIncome {
+    pub annual: f64,
+    /// Optional shorter outlook in game seconds and annual profit.
+    pub before_renewal: Option<(u32, f64)>,
+}
+
+/// A longer schedule can cost more in extra interest than the
+/// additional years of service could earn. Allow a year for the
+/// first fares. Where the company has to rely on the original
+/// buses, count their income only up to the first renewal.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn for_small_market(
+    c: &AiCompany,
+    usual: &LoanTerms,
+    spend: f64,
+    three_years: bool,
+    forecast: impl FnOnce() -> OpeningIncome,
+) -> Option<LoanTerms> {
+    if c.month == 0 || !c.lines.is_empty() || c.loans != 0 || !c.owed.is_empty() {
+        return None;
+    }
+    let months = if three_years { 36 } else { 48 };
+    let alternatives = || {
+        openings(c, spend).map(|(o, _)| o).filter(|o| {
+            (START_NEED..=LARGE_START).contains(&o.amount)
+                && o.amount < usual.amount
+                && o.duration / i64::from(c.month) >= months
+                && term_fee(o) < term_fee(usual)
+        })
+    };
+    alternatives().next()?;
+    let income = forecast();
+    let choose = |annual: f64, life: Option<u32>| {
+        if annual <= 0.0 {
+            return None;
+        }
+        let gap = |terms: &LoanTerms| {
+            let years = terms.duration as f64 / f64::from(c.month) / 12.0;
+            let until = life.map_or(years, |s| years.min(f64::from(s) / crate::econ::YEAR));
+            (spend + term_fee(terms) - (until - 1.0).max(0.0) * annual).max(0.0)
+        };
+        let original = gap(usual);
+        alternatives()
+            .filter(|o| life.is_none() || term_fee(o) < spend)
+            .filter(|o| gap(o) < original)
+            .min_by(|a, b| {
+                gap(a)
+                    .total_cmp(&gap(b))
+                    .then_with(|| term_fee(a).total_cmp(&term_fee(b)))
+                    .then(a.amount.cmp(&b.amount))
+            })
+            .cloned()
+    };
+    // Only trade a long repayment schedule for protection against
+    // renewal costs if the new fee is below the cost of opening.
+    // If both fees are high, compare them over their full terms.
+    income
+        .before_renewal
+        .and_then(|(life, annual)| choose(annual, Some(life)))
+        .or_else(|| choose(income.annual, None))
+}
+
 /// Rival startups can initially chase the same travellers. Compare the
 /// surplus needed to pay for two lines and the full fee after allowing
 /// one year for construction and the first receipts. Unspent principal
 /// is available for repayments. Never count it as income.
-#[allow(clippy::cast_precision_loss)]
 pub(crate) fn contested_start(
     company: &AiCompany,
     usual: LoanTerms,
     opening: f64,
-    priced_network: bool,
+    large: LargeLoan,
 ) -> LoanTerms {
     let month = i64::from(company.month);
     if month == 0 || !company.lines.is_empty() || company.loans != 0 || !company.owed.is_empty() {
         return usual;
     }
-    let hurdle = |terms: &LoanTerms, spend: f64| {
-        let fee = terms.amount as f64 * terms.percentage as f64 / 1e6;
-        (spend + fee) / (terms.duration as f64 / month as f64 - 12.0).max(1.0)
-    };
-    // A longer term can cost more per month and still be safer, but
-    // the initial cash has to cover both lines *and* those first twelve
-    // instalments. Bound larger loans and fees even in modded markets.
-    let target = hurdle(&usual, opening);
+    let target = hurdle(&usual, opening, company.month);
     // Some later starts only offer long terms above 40 million.
-    // The full fee must still be worth paying if a rival takes our
-    // second market and we only open one line.
-    let small = hurdle(&usual, opening * 0.5);
-    company
-        .offers
-        .iter()
+    // Usually require the lower hurdle even if a rival takes our
+    // second market. A two-line comparison is only a candidate for
+    // a separate check of the actual markets before borrowing.
+    let small = hurdle(&usual, opening * 0.5, company.month);
+    openings(company, opening)
+        .map(|(o, _)| o)
         .filter(|o| {
-            (START_NEED / 2..=60_000_000).contains(&o.amount)
-                && (o.amount <= LARGE_START || (priced_network && hurdle(o, opening * 0.5) < small))
-                && (START_MONTHS..=24 * 12).contains(&(o.duration / month))
-                && (0..=120_000).contains(&o.percentage)
-                && payment(o, company.month)
-                    .is_some_and(|p| p > 0 && o.amount as f64 >= opening + 12.0 * p as f64)
-                && hurdle(o, opening) < target
+            (o.amount <= LARGE_START
+                || match large {
+                    LargeLoan::Exclude => false,
+                    LargeLoan::OneLine => hurdle(o, opening * 0.5, company.month) < small,
+                    LargeLoan::TwoLines => true,
+                })
+                && hurdle(o, opening, company.month) < target
         })
         .min_by(|a, b| {
-            hurdle(a, opening)
-                .total_cmp(&hurdle(b, opening))
+            hurdle(a, opening, company.month)
+                .total_cmp(&hurdle(b, opening, company.month))
                 .then(a.amount.cmp(&b.amount))
         })
         .cloned()
@@ -887,7 +1157,8 @@ mod tests {
         let mut c = company(0, &[], &[]);
         let usual = terms(6_000_000, 36, 3);
         let patient = terms(23_000_000, 168, 10);
-        let quote = |c: &AiCompany| contested_start(c, usual.clone(), 1_025_334.0, false);
+        let quote =
+            |c: &AiCompany| contested_start(c, usual.clone(), 1_025_334.0, LargeLoan::Exclude);
         // A longer term alone is no reason to pay a higher fee.
         for candidate in [
             terms(27_000_000, 72, 10), // too little time to recover its fee
@@ -906,7 +1177,10 @@ mod tests {
         let expensive = terms(25_000_000, 60, 9);
         let longer = terms(26_000_000, 240, 12);
         c.offers = BoundedVec::new(vec![expensive.clone(), longer.clone()]).unwrap();
-        assert_eq!(contested_start(&c, expensive, 1_025_334.0, false), longer);
+        assert_eq!(
+            contested_start(&c, expensive, 1_025_334.0, LargeLoan::Exclude),
+            longer
+        );
         let bigger = terms(27_000_000, 144, 10);
         c.offers = BoundedVec::new(vec![usual.clone(), bigger.clone()]).unwrap();
         assert!(payment(&bigger, c.month) > payment(&usual, c.month));

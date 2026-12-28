@@ -5,12 +5,14 @@ enables `--ai-players`. The default remains off. The opponents use the same
 ordered actions, money, prices and visible information as human players
 ([D32](DECISIONS.md), [server setup](OPERATIONS.md#ai-players)).
 
-**v1.7.0 in development, 2026-12-27.** Companies operate town and intercity
-buses, trucks and trains. Each starts without cash, takes an offered loan
-and builds its own service. In [ordinary starts on Steam build 40464](../investigation/AI_NETWORKS_1.7.0.md)
+**v1.7.0 in development, 2026-12-28.** Companies operate town and intercity
+buses, trucks and trains. Each starts without cash. It can wait for a
+paying service before taking a loan. In the [earlier game tests](../investigation/AI_NETWORKS_1.7.0.md#ordinary-starts-on-steam-build-40464)
 Normal and Hard expanded bus networks and paid off their loans. The tests
-also uncovered early cash shortages. Broader playtests and the difficulty
-ladder remain open. Water and air remain planned work. The original measurements
+also uncovered early cash shortages. The latest [small-map results](../investigation/AI_NETWORKS_1.7.0.md#small-map-results-after-the-changes)
+are from offline simulations. Some companies still run at a loss or
+never find a paying route. Broader playtests and the difficulty ladder
+remain open. Water and air remain planned work. The original measurements
 are in [the investigation](../investigation/AI_PLAYERS_2026-10-29.md).
 See [Part 5](PLAN.md#part-5-ai-players) for the remaining milestones.
 
@@ -329,18 +331,64 @@ vehicles still to come. Road fleet upkeep starts with each departure.
 Normal and Hard check a low-cost truck alongside the one with the
 best throughput for its cost. On a shortlisted route they compare all
 models in the game's cargo-specific offer after pricing the terminal
-and any new garage. The investment includes the upkeep of both. If a
-last truck cannot recover its cost from the extra freight, the smaller
-fleet must still meet the delivery target. When buying the terminal
-and depot separately they also allow for a monthly debit between orders.
-A cash shortage delays this particular buyer for up to a quarter.
+and any new garage. The investment includes the upkeep of both. All
+three difficulties leave out the last truck if the extra freight
+cannot repay it and the smaller fleet still meets the delivery
+target. When buying the terminal and depot separately they also
+allow for a monthly debit between orders.
+A new truck garage can get two regular quotes and stop looking.
+Include the nearest eligible street among those quotes, with the
+driver's usual variation in the side of the road. Prefer the
+shorter drive to the supplier on equal clearance and price.
+When a truck leaves an existing garage, the opening reserve includes
+a separate drive to the supplier at the quoted road length and the
+proposed truck's speed. Where the entrance and supplier are within
+400 metres, the street searches overlap. The road check there is to
+the buyer, so only the normal stop allowance applies at pickup.
+For the first load the planner allows the longer of the two delivery
+legs. Later trips still use the full round. A cash shortage delays
+this particular buyer for up to a quarter.
+
+When there is only one intercity pair with reported demand,
+a passenger-first operator can compare a direct delivery with its
+bus before building a garage. It needs one active loan, no existing
+works, no competition on the link, actual bus and truck models,
+facility prices and an unmet order. It compares expected annual net
+earnings divided by the investment plus 500,000, using the existing
+first estimates for both. A missing supplier goes straight back
+to the same town survey. The selected route still needs both
+road directions, compatible vehicles and its ordinary construction
+and financing checks.
+
+With no other AI, a company can also compare the order of the
+two investments. This needs one truck, a supplier within reach
+of a bus town, full terms and room for both services at the usual
+capital margin with one garage. Easy needs at least 3 million
+free after the trucking investment so it can consider a second
+line while the first is young. Keep a stronger passenger opening
+if even the upper estimate of its fares could pay for the service
+and the fee before maturity. Otherwise, try the truck first if
+only the bus could cover its cost as a second line. Price just
+the second line's share of construction and upkeep and its own
+forecast fares. Allow time for both builds, the garage drive,
+one paid leg and one more bank debit. No extra passengers or
+cargo from this comparison can finance a purchase.
+
+If the passenger survey finds no opening while the first loan runs,
+a company without a depot can look for freight on the same survey.
+It needs an outstanding order in the town window, a truck offer and
+room in the budget. It asks for suppliers once. If neither business
+is available, it waits until its next survey. This never changes the
+time between construction or purchase orders.
 
 **Loans and expansion.** When earnings fall short of repayments,
 the AI projects cash at each loan's last instalment. A later surplus
 cannot pay an earlier bill. It charges purchases and running costs
-before crediting sales. A bus expansion on known accounts or an
-additional departure must keep a forecast surplus above zero or at
-least avoid increasing an existing shortfall. This check supplements
+before crediting sales. On an existing network with known charges,
+a standalone truck route, a bus expansion or a relief bus must keep
+the forecast balance nonnegative or at least avoid increasing an
+existing shortfall. The check covers construction, the first trip and
+a billing month for the debit before receipts. It supplements
 the opening reserve. It cannot guarantee the balance between payments
 or predict the effect of a new competitor.
 
@@ -353,9 +401,10 @@ at the tonnage they can actually carry.
 
 For a chain with truck quotes and known charges or uncovered debt,
 the driver works back from the raw materials. An idle plant waits for
-the last input. The least supplied share of its free input capacity
-limits the estimate of its output. The town's open order and each
-fleet's carrying capacity can limit it further. This is an estimate
+the last input. The forecast includes the trip from an existing garage
+for each supplier and for the outlet. The least supplied share of its
+free input capacity limits its estimated output. The town's open
+order and each fleet's capacity can limit it further. This is an estimate
 where the game does not report a recipe. The driver compares outlet
 trucks by the return on the whole chain. It needs a positive annual
 surplus. A new company also needs to cover its scheduled payments.
@@ -366,8 +415,11 @@ The AI waits for its next action before fetching the vehicle offer and
 confirming a purchase. It skips malformed model entries, including
 resource names longer than 128 bytes and missing costs. A year
 with no usable bus suspends new bus routes, including local loops.
-Freight and rail surveys can still run. If a quoted bus disappears,
-the next route needs a fresh catalogue even within the same year.
+With current facility prices, a new company cannot justify a loan
+on bus fares during that gap, even if a town reports many riders.
+It can still borrow for a suitable freight or rail project. If a
+quoted bus disappears, the next route needs a fresh catalogue
+even within the same year.
 A substitute for a quoted road vehicle must match the capacity and speed without
 raising the purchase or running cost. If the **first** offer expires,
 the AI checks that it still owns the same newly created, unchanged
@@ -409,15 +461,50 @@ intercity bus route once two other working routes earn money both
 over the year and in the latest quarter, earnings after facility bills
 are positive, and free cash can cover two launches with separate
 depots. This exception cannot start a railway or a supply chain.
-An unproven Easy company usually
-waits for its first line to settle. In competition it can also try
-two on credit within one bus lifetime or on a larger loan with known
-facility and vehicle prices. Both services and a year of payments
-must fit. Feeding a station or
-completing a supply chain still takes priority.
+
+If Easy is the only AI and a fast clock would limit it to
+one bus, it can schedule a second departure on its only candidate
+route. No other operator can already serve the pair. Both roads
+must be measured, the prices known and the opening loan must have
+more than a year left. At the expected ridership share, the quieter
+town must supply at least two loads a year for the chosen model.
+Easy prices both directions at this lower demand. The second bus
+must recover its own price in 3.5 years and both have to fit
+beside construction, the usual margin and a year of bills. The
+first bus alone must still justify the loan and win the route.
+
+Hard can also try one early branch before its two starter buses
+report fares. Both must be working, with one vehicle and two stops
+each. Hard needs full facility prices, one loan with over four years
+left and spare cash for four independent starts after reserves.
+The survey for the second line can prompt one more look. At least
+three remaining routes with no towns in common must each justify
+a garage and bus. Hard then checks for a direct, unserved route
+from a working interchange to a new town. It must reuse a garage
+with a verified approach. Neither a failed road nor a busy stop
+authorizes a new garage.
+
+Easy usually waits for its first line to settle. In competition it
+can also try two on credit within one bus lifetime or on a larger
+loan with known facility and vehicle prices. Both services and a
+year of payments must fit. If there are already two or more rival
+passenger stops across the two towns, Easy checks for a second
+opportunity on its next turn after opening. It still waits at
+least 20 seconds between orders. Feeding a station or completing
+a supply chain still takes priority.
+
+In competition Normal and Hard check the next opportunity as soon
+as their first direct intercity bus starts, if they have priced both
+openings and can afford them alongside a year of repayments.
+When an ordinary loan of up to 40 million outlasts the first bus,
+they also check for cash to replace both starter buses. The
+usual wait between orders still applies.
 
 On an uncovered loan with at most eight years left, Normal and Hard
-test a more expensive bus against lower demand. In competition with
+test a more expensive bus against lower demand. On longer loans with
+known prices Normal also applies this check to the first service.
+Hard keeps it until two working lines report a positive result,
+as it can spend faster while its network is new. In competition with
 known infrastructure charges, a model over 1.5 times the standard
 choice must earn its keep with roughly two thirds of the expected
 travellers. Eight years allow one year to open and two 3.5-year
@@ -510,15 +597,34 @@ stop on working lines connects them. The price test credits direct
 riders alone. A street stop can join up to three lines, provided it
 has two terminals, no broken service and fewer than 32 waiting.
 Easy shares a stop with just one other working service and only with
-fewer than 16 waiting. It buys the least expensive bus that can pay
-for the trip. In competition on an opening loan below 5 million, Easy
-also considers which end has more viable branches for its first depot.
+fewer than 16 waiting. It usually buys the cheapest bus that can pay
+for the trip. When competition or a fast clock limits it to
+one bus on credit, Easy compares the extra profit over 3.5 years
+with the extra price of a better bus. It needs one loan and
+known facility prices. Each town must have enough unmet demand for a load
+of the light bus at the assumed ridership share. Easy limits the
+comparison to models costing at most twice as much as that bus.
+On its first line it allows for one leg's receipts to be
+outstanding at the end of those 3.5 years, even in competition.
+In competition on an opening loan below 5 million, Easy also considers
+which end has more viable branches for its first depot.
+As the only AI on a starter loan with at most two years left,
+Easy does this when it sees two or three possible routes.
+It counts connections the ordinary bus can serve, including
+the one-year limit outside its usual radius. The first garage
+can then serve both branches. Each service still has to pay
+for itself on a checked road.
 
 On credit with known upkeep, an intercity line opens with one
 district in each town. When both ends need a depot, potential later
 branches influence which town gets it. A subsequent service can use
 a connected road depot up to 3.5 km away, even if both towns are new
-to the network.
+to the network. When Hard enters an occupied corridor on credit,
+its usual bus may fail the cost test while a cheaper model pays.
+If the branch estimates tie on this first garage, Hard favours
+the end within 3.5 km of more towns with outstanding journeys.
+The count helps place the garage. It gives no extra fares and
+cannot justify a loan.
 
 Before building, the driver checks the road from the garage. The
 bus must be able to reach the route within 40% of a game year. When
@@ -534,7 +640,11 @@ checks the path from the entrance to the next stop. A blocked garage
 can give way to a second one at either end. With just one garage,
 Normal and Hard can also try dispatching to the farther terminus.
 That road can be shorter. Trucks check a second garage near the
-source and keep the full approach length. The build rechecks the
+source and keep the full approach length. With facility prices
+and a working bus or truck line, a direct delivery can look up to
+3.5 km from the supplier for a road garage. A production chain
+still budgets for one within 1.5 km. The actual drive to the
+first pickup must fit within 4.5 km. The build rechecks the
 chosen depot.
 
 When the usual routes do not pay, a profitable, debt-free Normal or
@@ -544,11 +654,57 @@ recent results on a working line, enough cash for two openings and
 a measured road in each direction. It cannot count extra passengers
 from past success or build another depot if the drive fails.
 
-Easy can extend a two-line network from a garage up to 3.5 km away
-to reach a new town. If it cannot get there on an uncovered loan,
-it leaves the route for later.
+With facility prices available, Easy can send a bus from a garage
+up to 3.5 km away to extend its first line to a new town. To start
+that far away with two new towns, it needs two working lines. It
+allows for the empty drive before the first fare. If it cannot get
+there on an uncovered loan, it leaves the route for later.
 
-**Branch lines.** When no single route can open on its own, Normal
+Competition can leave Easy with a single working bus route
+that cannot cover its first loan. When ordinary bids fail, it
+can try one bus from an existing garage beyond 3.5 km, up to
+4.5 km. One end must have room for a transfer at the first
+stop and the other must be a new town. This route needs no
+existing operator on the pair and enough direct demand to fill
+a light bus each way. Easy can check before receiving the
+first fare. It still prices the full drive, requires the bus
+to reach the first stop within 40% of a year and has no
+fallback to a new depot on this bid.
+
+Easy normally looks for a bus route within 4 km, even as the only AI.
+When no such bid pays, it can look up to 6 km away. On a
+fast clock with an opening loan, Easy can also lead with the
+longer link if it ranks first and a second long link could use
+the same garage. This exception is for a game with no other AI.
+It counts each link separately and checks again before expanding.
+In competition, Easy can take a longer first route when its score
+is at least 50% better than the best closer offer and interest
+on the opening loan costs at most as much as setting up two lines.
+For any link beyond 4 km it needs current prices and enough
+travellers to fill its light bus in each direction at the
+usual share of trips. The chosen model
+can cost at most twice as much. It has to complete a round in
+one game year, including both stops and both measured roads.
+If no local route covers its own garage, Easy can price one such
+regional link when comparing a smaller loan. The longer links
+cannot justify a loan above 40 million. When
+two orders take at least one game month, Easy also checks the
+opening cash reserve on the direct journey before selecting a
+road to survey. An unaffordable favourite could otherwise cost
+another two months of payments before it tries the next route.
+
+**Branch lines.** With other AI companies and only two or three
+candidate links, Easy and Hard can also compare an unserved pair
+with a paying independent start. This is for a first garage with
+one fully reported loan. Hard needs at most two rival stops across
+the towns. Even with the whole garage bill charged to it, one
+branch must match the independent line's net earnings. Easy
+requires that combining the two lines increases annual profit
+and covers any extra capital before the last payment, allowing a
+year for construction and first fares. The usual checks on both
+roads and on the first branch alone still apply.
+
+When no single route can open on its own, Normal
 and Hard can look for two unserved branches with a common garage.
 A new operator with one loan or a profitable, debt-free company
 can build this way. Both roads need usable lengths both ways. Each
@@ -561,15 +717,36 @@ budget stops the project before either stop is ordered. The stronger
 branch starts first. Its partner must still win a fresh survey and
 have room at the interchange.
 
-In competition Easy can substitute the first branch for an
-uneconomic local opening. It needs known district demand and fees,
-a long enough loan, and both buses must fit within the estimated
-price per vehicle. It has no allowance for a dearer garage.
+An existing operator whose receipts fall short of its loan
+payments checks the price of a new intercity bus depot before
+ordering stops for the branch. A premium over the estimated
+cost must fit the normal payback period, available cash and the
+reserve through the first fare. When the repayment schedule
+is known, each deadline also limits the premium. The first
+affordable site clear of existing buildings is enough for this
+check. The operator reads the streets again after placing
+the stops and checks the ceiling again before construction.
+The preliminary check uses a copy of the operator's random
+sequence for site order and construction, so asking the price
+does not change which streets it will try.
+
+Easy can also start this way as the only AI. It must first rule
+out a viable local opening, using district demand or the upper
+bound on fares, and know the facility prices. It needs 54 months
+to allow one year to open and 3.5 years to recover a bus. It
+keeps the existing limits on the vehicle and garage price and
+reserves a year of bills and payments. A short loan can still
+end before the garage has paid for itself. If Easy would wait
+for results from its first bus, it can instead recheck the
+other branch on its next turn. It needs the same two towns, a
+quiet interchange, an existing garage and no new rival on that
+route. It checks the current money and roads again.
 
 On two-stop intercity routes Normal and Hard keep the first stop near
 the homes. At the outer end they prefer a stop within 260 m of homes
 and the centre of another district with reported trips, where possible.
-At a shared hub they also consider the distance to both outer towns.
+Easy also looks for that coverage when sharing or reusing a garage.
+At a shared hub the planner considers the distance to both outer towns.
 This adds no assumed fares. A short walk on the map need not have
 a usable path. For a thin branch they can keep the transfer and
 drop extra district calls if even the combined local demand cannot
@@ -581,17 +758,30 @@ construction units of each other and close to the ordinary price
 can end the search early. Uncertain costs, difficult ground and
 shared garage budgets retain the full search.
 
-An established operator with known costs checks whether local riders
-can support a new stand-alone depot. Even by an existing garage,
+Before starting a town bus, even the first one, an operator with
+known prices and local destinations checks whether the riders can
+support the vehicle, its stops and any new garage. Even by an existing garage,
 Normal and Hard check the town window's own shopping and work
 destinations when both counts and all three district centres are
 known. After subtracting people already riding, they price the two
 direct distances by the remaining demand. A local loop needs a chance
 to cover at least two stops and one bus. Easy only runs to one other
 district. It checks each separately with its cheap bus and serves the
-one with the larger viable surplus. Normal and Hard also check the
-first local business. Railway feeders have their own rules. Before
-paying for a first stop the operator needs a site for a second one. If the usual intercity bids run out, two
+one with the larger viable surplus. When the local breakdown is
+missing, the town's residential capacity can put an upper bound
+on trips to a single district. With current prices and all three
+centres, Easy checks its usual two-stop route before borrowing and
+again before building. It rejects the shuttle if even the whole
+population at the usual share of trips, limited by the bus's
+capacity, could not cover the vehicle, stops and any new garage.
+If the population is missing too, a full bus both ways can still
+rule out expansion. Easy can try two intercity branches sharing a
+garage instead. It never treats a full load as measured demand. Closing the last line does not reset
+this check. Railway feeders have their own rules.
+Before paying for a first stop the operator needs a site for a
+second one.
+
+If the usual intercity bids run out, two
 profitable direct routes with a year of evidence can justify trying a
 single bus on an unserved pair. This can extend an existing network
 via a shared stop or test a separate district. The driver uses one third of the
@@ -601,28 +791,61 @@ cannot exceed 55% on Normal or 60% on Hard. A trial requires no debt
 and enough free cash for twice the planned investment.
 
 A single working stop near the residential centre need not rule out
-the rest of the town. Normal and Hard can connect that stop directly
-to distant shops or workplaces. They require a profitable company
-with no loan, an uncrowded transfer, a garage already nearby, their
-own year's costs and enough public demand for that specific district.
-They price both directions, the trip from the garage and one new
-stop. Only the local journeys enter the calculation. The first bus
-must leave another opening's cost in cash.
+the rest of the town. On every difficulty a profitable, debt-free
+operator can connect that stop directly to distant shops or workplaces.
+It needs an uncrowded transfer, known costs and enough reported
+demand for that district. A garage up to 3.5 km from the transfer can
+supply the bus, including one at the other end of the intercity line.
+The operator checks the drive to the transfer and both directions
+of the local route. If the nearest garage cannot reach the stop it
+can check a second one. Only local trips can pay for the bus and
+the additional stop. Cash must cover twice the initial investment.
 
 Normal and Hard check a local loop's earnings per bus before adding
 capacity. On an intercity line with two or more buses, they allow
 for the next arrival's spare seats before pricing an extra departure.
-They use the smallest known bus and the reported load. A single
-bus can still need help on a busy outward leg. They reserve costs
-for the existing fleet and the new bus through the first fare,
-including a debit on arrival, up to 12 months. With facility costs
-available they include the straight drive from the dispatch garage
-to the first stop at the new bus's estimated pace. An addition is
-announced only after assignment. Clearing the last loan leaves
+They use the smallest known bus and the reported load. On a
+company's only route, a round trip over half a year gives fewer
+than two complete rounds per bus in a year's receipts. With
+competitors and facility prices, all three levels can send a
+second bus to serve the return trip. Additional buses need
+known vehicle capacities and enough waiting riders to fill
+the existing fleet. On Normal and Hard a persistent queue
+of at least two loads can also qualify after a whole round.
+A single bus can still need help on a busy outward leg. In competition,
+with prices known, one loan and at most two lines, Hard allows
+time for two rounds before adding a bus to an intercity line
+below 70% load. A queue left from opening day might disappear
+as soon as a rival arrives. At 70% or above, the usual wait of
+one round applies.
+
+They reserve costs for the existing fleet and the new bus through
+the first fare, including a debit on arrival, up to 12 months. The wait for a
+fare includes the time left before purchase and the next order
+to assign the bus, at the room's current speed. With facility
+costs available, all difficulties also include the straight drive
+from the dispatch garage to the first stop at the new bus's
+estimated pace. A queue of less than two loads may be entirely
+at the other end. In competition with facility prices, an
+intercity addition that relies on the rest of the company to
+recover its price by a loan deadline needs cash for the return
+trip too. The 12-month cap still applies. Two loads are measured
+against the smallest known bus on that line. If no size is
+known the longer wait applies. An addition is announced only
+after assignment.
+
+Clearing the last loan leaves
 running expenses in place. At high speed Easy can shorten its usual
 construction reserve to buy one bus for a profitable, full service.
 It needs at least a busload waiting, current accounts and cash for
-two orders, the first leg, running costs and scheduled repayments.
+purchase and assignment, the empty drive to the first stop,
+the first passenger trip, running costs and scheduled repayments.
+It counts only the time still to wait before it can buy, starting
+from the balance it just read. A slower bus can take an extra month
+to collect its first fare. To shorten the reserve, Easy needs speeds
+for all buses on the line. It scales the driving part of the observed
+round by the speed of the fastest of them divided by the speed of
+the new bus, with no discount for buying a faster one.
 
 Before selling a vehicle from a profitable fleet for low
 load, they require light loads over at least one full round trip.
@@ -633,11 +856,88 @@ still earns nothing, the usual loss checks apply. The clock uses
 vehicle age in game months and restarts if the first vehicle or the
 fleet size changes. Broken services get immediate consideration.
 
-On a measured route with known facility costs, Normal and Hard
+On a measured route with known facility costs, all three levels
 give the last bus one more round if that same bus previously earned
 a profit. A competing departure can take all the passengers at once.
-A few tickets while still making a loss cannot restart the clock.
-A new driver has to see the profitable service for itself.
+The annual result also includes the cost of any bus just sold.
+After cutting a losing two-bus line to one bus, the company gives
+the remaining bus a round if last year's fares cover that model's
+running cost. It needs a current price for that model. A different
+vehicle cannot inherit this extra round. A few tickets while still
+making a loss cannot restart the clock. A new driver has to observe
+the service for itself.
+
+Against other operators, selling the last bus in overdraft
+can leave a company paying for unused stops and a garage with
+no way to earn another fare. Give that bus at most one further
+round, capped at one extra year, if the operator has just the
+one line and its known facility bills exceed what the bus costs
+to run. From 100% wear the extra wait also requires both a load
+and receipts. The loss clock still starts at the same time.
+
+On a profitable two-stop intercity line, Normal and Hard compare
+their usual replacement with a new bus of the current model.
+In competition, Easy does this too for a one-bus service.
+Even as the only AI, Easy checks if a cheaper bus would turn a
+round trip that fits in one year into one that takes longer.
+If even the current bus takes over a year, Easy needs a full
+bus and at least as many people waiting as the seats it would
+lose per round at the slower pace.
+It needs exactly one line, one vehicle, no debt, known prices
+and enough profit to pay for the buildings.
+A quiet stop can mean the bus picked everyone up. The usual
+threshold is a half-full bus. They use the recorded round time,
+keep stop time fixed when pricing a slower bus and count every
+spare seat before estimating lost fares. A pair of identical buses can come due close together.
+If switching both would leave too few seats, they also count the
+additional fares at risk from the second renewal onward. Only
+seats saved by the current purchase count. The extra income,
+capped by both actual receipts per occupied seat and the ordinary
+fare, must cover the extra running cost and repay the premium in
+3.5 years. The comparison needs a known fleet and the same model
+still on sale.
+
+On a one-bus service with other AI companies and one fully
+reported loan, Hard also considers the risk of less frequent
+departures. It checks down to 35% load, the threshold for a
+quiet service. If a replacement cuts departures by a quarter,
+it treats a quarter of paid trips as being at risk. This is
+a way to price uncertainty about other operators. It does not
+assume knowledge of their timetables. Use the higher of the
+fare estimates for seats and frequency so that a rider at risk
+for both reasons is counted only once. The same price limits
+and cash reserve still apply.
+
+After repayment, Hard still prices the risk of losing departures
+when its only route has one bus and the cheaper model would need
+more than a year for a round. This needs the usual half-full bus
+and a profit sufficient to cover the company's facility charges.
+Hard also checks a two-line network if a single bus on either
+branch would fall below two rounds a year. Both lines must run
+to a shared stop, earn money and together cover the facility
+bills. Price only receipts on the route being renewed, without
+crediting any additional fares for the connection.
+
+Hard starts checking replacements at 90% wear. In competition,
+if its only bus earns enough to cover the company's bills and
+there is no debt, it can wait for fares to afford the same model.
+This applies only when downgrading would put enough fare income
+at risk to justify the extra cost. Reconsider even before the
+usual retry when the money arrives, the surplus disappears or
+the vehicle reaches 100% wear. The cheaper bus is still an option.
+
+Easy starts checking at 100% wear. If its only service risks
+losing the yearly round or leaving those passengers behind,
+Easy can wait for fares. The cheaper vehicle must be affordable
+and the original model must still earn the premium.
+The past year's surplus after facility charges and the 30% reserve
+must cover the price gap in one measured round. Give the bus
+up to two rounds, measured in whole months, to collect that money.
+A price check or a temporary shortage does not restart this wait.
+There must be no other commitments. The wait ends if the line
+stops paying the bills, load falls below half, or the vehicle
+reaches twice its expected life. Check available cash again
+before buying. A new driver observes the service for itself.
 
 When loan payments exceed earnings and the company knows its
 facility costs, a replacement bus or truck must fit the cash left
@@ -645,6 +945,16 @@ at every loan maturity. The estimate uses current operating results,
 withholds the final month's average receipts and counts no resale or
 higher fares. If the larger bus no longer fits, the driver can still
 renew at the regular size.
+
+A debt-free company with just one productive truck at 100% wear
+or more can replace it between sales. It can use a year of bills
+plus one more monthly debit in place of its percentage reserve.
+It needs a complete statement, positive earnings after facility
+costs for both the last year and quarter, known running costs and
+a truck on the same line for the fleet check. The round must fit
+in a year and the order in a month. There can be no outstanding
+purchases. Recheck the price on receipt of the money. Only the
+same model with no higher running cost qualifies.
 
 A bus or truck near retirement can also be the last vehicle on
 an unprofitable line. If the annual loss exceeds a quarter of its
@@ -683,11 +993,74 @@ a walkable path through every street layout.
 **Competition.** A rival's newly opened corridor gets time to attract
 customers. With riders observed, at least 120 trips still unserved and
 more than twice as many unserved as served, Normal prices a third and
-Hard half of the unmet demand. Two existing passenger services rule
-out a third. Empty lines and freight services do not count. Easy
-leaves the route alone. Hard may
-also bid for unshipped freight where a rival takes some output but
-less than a third. When the current lines still fall short of loan
+Hard half of the unmet demand. Keep fractional shares in the
+forecast through the price test. Hard can also price a smaller gap
+if it has a quiet interchange and a garage within reach, with
+current facility prices. Its share must fill the usual bus and
+cover the cost of one new stop, even if it can reuse both.
+When there is one working line and a single loan, Hard can
+also price a cheaper bus to reach a new town. It still needs
+enough riders for the usual bus, a road from an existing garage
+and time to cover the cost before the bank collects.
+Two existing passenger services rule
+out a third. Empty lines and freight services do not count.
+
+On a two-town map with another AI, Easy can start on the
+only corridor even if a rival got there first. Both directions
+must have paying passengers. Taking a third of the remaining
+demand and then applying the ordinary bus share must leave a
+full load for the cheapest bus in **each** direction. This
+requires known facility and vehicle prices and a company
+with no lines, vehicles, depots or stops. Before borrowing
+for this service, check that a bus at up to twice the basic
+price could earn its own cost and the entire loan fee after
+running and site expenses. Allow a year to open and count
+only until the loan ends or the bus needs replacing, whichever
+comes first. A loan taken for another project still costs money
+if the market changes after borrowing.
+
+If Easy's only bus line has riders but cannot cover the outstanding loan,
+it first looks for a paying link with no other operator. If it
+finds none, it can connect a new town to a quiet stop on the
+existing line, using a garage it already owns. It needs another
+AI in the room, current prices, complete loan terms, and both
+paying passengers and unmet demand in each direction. It uses
+Normal's minimum gap and prices a third of the unmet demand,
+then applies its usual share and checks costs and roads.
+
+When opening on credit with known prices and other AI
+companies, Easy also considers how busy the towns
+already are. It divides the score by the larger number of rival
+passenger stops at either end if that number exceeds one. A quiet
+route can still lose its passengers to another service.
+
+With two or three candidate links and no garage, Easy may
+have to live on one route. If it has the full loan schedule,
+it favours a single bus on an unserved route where the quieter
+direction could fill the chosen bus on every return. Compare
+one year's forecast trips on that leg at the usual bus share
+with the seats offered over a year. This preference can bridge
+a gap of up to 10% in the route scores. It adds no income to
+the loan, construction or vehicle budget.
+
+For a competing bus route with known prices, Hard compares how
+long a rider might wait between departures. In its first two
+lines it allows a full interval for someone who just missed a
+bus. If the second route connects with the first while the
+company is repaying a loan it allows for a missed connection in
+each direction. Once two lines are open it uses an average wait
+of half an interval. It discounts the return used to choose a model by
+dividing by one plus this wait in game years. If repayments
+exceed earnings and other AI companies are playing, Hard prices
+the risk of losing a return trip to an operator already on the
+route. For its first two lines it also divides by one plus the
+departure interval in years. Each model still has to pass the
+same checks for fares, costs and credit. The
+calculation uses Hard's own proposed timetable, including the
+road check, and only the riders visible in public reports.
+
+Hard may also bid for unshipped freight where a rival takes some
+output but less than a third. When the current lines still fall short of loan
 payments, a new branch competing for passengers uses an existing
 garage once the first line is open. An established operator without
 debt can try one direct bus when a multi-stop service would fail.
@@ -737,7 +1110,10 @@ oldest vehicle has had time for three rounds (nor sold from or closed
 for losing money before: run 76's Hard AI closed a line between two
 towns that had lost 15,717 in its first year, where the same line took
 184,000 to 316,000 a year in runs 68 and 70), and one that earned
-nothing is closed as carrying no one only after two. In run 63 (one
+nothing usually gets two rounds. Zero reported load can mean
+unknown. With other AI companies and known facility prices, a
+single bus on a line without faults gets the full three rounds
+to earn its first fares. In run 63 (one
 game, a Hard and a Normal AI, the big fixture, 4x) the Hard AI closed
 two lines between towns seven months in, a bus of each 792 and 669 s one
 way from its first fare; the same two lines, opened by the Normal AI
@@ -935,17 +1311,138 @@ or one fewer shows in a line's load and money only over the next weeks.
    The comparison allows offers from 2.5 to 40 million, up to 24 years
    and up to 12% over the term. Normal and Hard can consider up to
    60 million with known vehicle and facility prices if it also lowers
-   the earnings required with only one opening. Easy reserves a
-   year of running costs for both buses. Above 40 million it also
-   requires a lower monthly payment and a smaller fee per year than
-   its usual choice, plus three promising routes with no town in
-   common. These each have to pay for a separate garage on paper.
+   the earnings required with only one opening.
+
+   When the improvement depends on opening two lines, Normal and
+   Hard require a longer term that still ends before the first bus
+   needs replacing. They need three viable routes on six distinct
+   towns, all free of competing lines. The forecast gives each
+   additional pair of openings a further year to get going. Across
+   the available routes, earnings before maturity must cover the
+   full fee after pricing a bus, two stops and a separate garage per
+   route. This survey only informs borrowing. Actual offers and both
+   directions of the road still have to pass before construction.
+
+   Any new company with current facility prices checks
+   for customers before borrowing. It tests a direct road with
+   the opening fleet limit, two stops and a garage, taking its
+   usual share of unmet demand. For two unserved branches it prices
+   both vehicles, three stops and one garage together. It checks
+   the chosen loan against that joint budget and can take a smaller
+   qualifying offer if needed. If even those estimates fail and the
+   local reports rule out a paying loop, it can wait without interest.
+   Actual roads and depot construction can still cost more than
+   the public estimates available at the bank.
+   With missing local counts, Easy can still rule out a shuttle
+   using the town's population and district centres. Otherwise
+   incomplete local reports keep the ordinary options open.
+   An unmet town order triggers a supplier check. The normal freight
+   survey rotation also checks for factories buying from one another.
+   A new opportunity needs a fresh balance and bank offer.
+   Closing the last line can also leave a company with idle
+   facilities. Before taking a new opening loan it excludes routes
+   it has already tried and still rules out. It can reuse a quiet
+   kerb or a connected garage, but the next bus must also cover the
+   existing facilities' upkeep. With a depot already built, a local
+   loop on uncovered credit would need to start from a nearby garage.
+   Easy cannot count on such a loop until it covers the payments.
+
+   A rival can start a service while the AI checks the bank.
+   With other AI companies present, if a service has yet to show
+   riders, Easy checks the towns again after three seconds when
+   at most one nearby corridor is free. Hard checks again with up to
+   two free corridors. This gives another purchase and assignment
+   time to appear. No check can reserve a road or its passengers.
+
+   When there are fewer than three independent markets, the only
+   AI company can compare a longer term. It needs two unserved
+   routes within its usual radius. There must be a busload of
+   customers in each direction and each route must justify a
+   bus and its own garage. After a year for opening, the two buses
+   together must be able to earn the full interest before maturity,
+   within the life of the quoted models. The offer cannot exceed
+   40 million. The fee must be below the two-service budget and
+   the required monthly earnings must fall. Instalments can still be
+   higher. One busy route on its own keeps the ordinary terms.
+
+   On a fast clock, two actions can take a month or longer.
+   The bank can collect most of a short loan between opening
+   the line and collecting fares. If intercity buses are the
+   only known passenger business, check the normal payment
+   reserve for one bus before borrowing. Include the build time,
+   the first trip and another round. If the usual loan fails even
+   with a direct road, compare the total fee on offers up to
+   40 million that fit. Wait if none do. This check also applies
+   to a single AI company in a room with human players.
+
+   Where one producer's output is the only known work, check
+   compatible trucks before borrowing for a town delivery. Compare
+   customers separately. A second customer cannot buy the same
+   shipment. Include the depot, terminal and delivery deadline.
+   Counted passenger trips can justify a railway.
+   If only the building counts point to a
+   railway, check the delivery first. When rail is the only other
+   option a loan must leave at least 6 million for the survey
+   after the ordinary reserve and payment cushion.
+
+   For these alternatives, compare total fees across offers
+   up to 40 million and the usual loan. Require a 50% margin on
+   the fleet and buildings, a year of running costs and twelve
+   instalments. Also allow for the wait between deliveries and
+   the payment that can fall between building the terminal and
+   the depot. If no loan covers those costs, wait.
+
+   With other AI companies, Easy includes a year of running costs
+   for both buses. With fewer than three independent markets,
+   it compares the gap at the last payment on smaller offers of
+   5 to 40 million over at least three years. Normal and Hard also
+   compare smaller loans when interest alone costs more than the
+   opening budget. They usually require four years. When every
+   nearby reported connection already has a competing service
+   they can also compare three years.
+
+   When the survey leaves exactly one pair, Normal and Hard
+   compare the fee against the cost of one opening. If the loan
+   outlasts the first bus they also consider three-year terms
+   and check earnings before renewal. Hard keeps the usual
+   comparison on an unserved route where the quieter direction
+   alone predicts at least 70% occupancy for two buses in
+   each direction and the second bus earns its cost. These
+   comparisons keep the cash requirement for two openings.
+   They never order a second bus in advance.
+   Compare the cost of the two openings and full interest against
+   the best two annual bus returns for the remaining term after
+   the first year. A single viable link contributes only once.
+   When the term outlasts the first bus, check first whether a
+   smaller offer would keep interest below the opening budget
+   and improve the outlook by the first renewal. Easy counts
+   only the best route for this check as it may have to wait for
+   the second. Normal makes the same check if another company
+   already serves a route, but counts both starters. If no
+   alternative qualifies, keep the full-term comparison.
+   Only two-way demand counts here. An existing service leaves
+   at most the ordinary share of its unserved demand. A smaller
+   loan must charge less interest and reduce the projected gap.
+   Earlier maturity can still mean a deeper temporary deficit.
+
+   Easy can also avoid borrowing over 15 million on a sparse map.
+   Normal and Hard make this extra check when another company
+   already runs a competing service, at most one link is free and
+   interest exceeds the two-service budget. A loan of 5 to 15
+   million over at least four years qualifies if it saves over a
+   third of the fee and cuts the monthly payment. Both comparisons
+   require enough cash for construction, bills and twelve payments.
+
+   Above 40 million Easy also requires a lower monthly payment
+   and a smaller fee per year than its usual choice, plus three
+   promising routes with no town in common. These each have to
+   pay for a separate garage on paper.
    It rechecks terms and costs before borrowing. Missing loan schedules
    block borrowing. Closing the last line in overdraft gives no new
    startup credit. It borrows again only when what its lines earn a
    month beyond what its loans take covers the new loan's
-   payment 3, 2 or 1.25 times over (Easy, Normal, Hard); never to pay its
-   loans. While its settled lines lose money together and its lines do not
+   payment 3, 2 or 1.25 times over (Easy, Normal, Hard). It never
+   borrows to repay another loan. While its settled lines lose money together and its lines do not
    cover its loans it starts nothing new, its upkeep selling what loses;
    settled lines that earn, if less than its loans take, it builds on with
    what it has beyond its cushion (run 47's Hard AI, 17 million in hand,
@@ -1323,6 +1820,24 @@ simultaneous opponents competing for the same passengers.
 cargo test --release -p tpf3mp-ai --test brain seasons:: -- --ignored --nocapture --test-threads=1
 ```
 
+The small-market tests use two layouts each for two through six towns.
+Each has different streets, bank terms and intercity demand. They check
+a single operator and all six starting orders of the three difficulties.
+With two or three towns a late arrival can find no work. Count inactivity
+separately, reject borrowing without any deliveries, and check that
+enough companies still open. Growth requires a working service, cash
+above zero, all loans paid off and a gain over the last five years.
+The tests also total the last twelve months of actual fares less
+vehicle and facility costs. This excludes financing and purchases.
+Growth alone can mask a losing year.
+
+On starts with a drive from the depot and at least four towns,
+at least 80% of Easy companies, 90% of Normal and 95% of Hard
+must meet both measures. Hard must lead by positive cash in
+at least 70% of starts and in half the starts where it acts last.
+These are offline regression checks. The in-game ladder below
+uses company value.
+
 [The network trials](../investigation/AI_NETWORKS_1.7.0.md) record
 the ordinary starts, accelerated timings and matched comparisons.
 [The earlier economic tests](../investigation/AI_ECONOMY_1.7.0.md)
@@ -1359,5 +1874,7 @@ describe single-company inputs, cash accounting and limits.
   closed); limits come from the game's templates, not from copies.
 - **Strength takes playing to tune.** The ladder runs unattended in the
   rig.
-- **Players may feel crowded out.** Easy avoids a rival's passenger
-  corridor. Normal and Hard need visible unmet demand before entering.
+- **Players may feel crowded out.** All three levels need visible
+  unmet demand before sharing a corridor. Easy can only do so as
+  a second line from an existing stop when it needs the fares to
+  meet its loan payments.

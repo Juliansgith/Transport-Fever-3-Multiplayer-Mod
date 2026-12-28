@@ -69,6 +69,26 @@ struct Ledger {
     history: VecDeque<(i64, i64, u32, u32)>,
 }
 
+impl Ledger {
+    /// Cash is paid on arrival. The line's income, profit and
+    /// last quarter must use the same bills as the bank balance.
+    fn post(&mut self, line: &mut AiLine, running: i64) -> i64 {
+        let fares = std::mem::take(&mut self.receipts);
+        let net = fares - (running + 11) / 12;
+        self.history.push_front((
+            fares,
+            net,
+            std::mem::take(&mut self.rides),
+            std::mem::take(&mut self.seats),
+        ));
+        self.history.truncate(12);
+        line.income = Some(self.history.iter().map(|m| m.0).sum());
+        line.profit = self.history.iter().map(|m| m.1).sum();
+        line.recent = Some(self.history.iter().take(3).map(|m| m.1).sum());
+        net
+    }
+}
+
 struct Company {
     level: AiDifficulty,
     seat: u32,
@@ -83,6 +103,9 @@ struct Company {
     lines: BTreeMap<u32, Ledger>,
     moved: u32,
     at_twenty: i64,
+    // Preserve each month's actual trading result, even if a line
+    // closes or the depot bill changes before the year is over.
+    operating: [i64; 12],
 }
 
 type MarketBook = BTreeMap<Pair, Queue>;
@@ -90,12 +113,110 @@ type MarketBook = BTreeMap<Pair, Queue>;
 #[derive(Debug, Clone, Copy)]
 enum Map {
     Compact,
+    Districts(usize),
+    Hills(usize),
+    Valley(usize),
+    BusyPair,
+    /// A single operator has to choose between two markets.
+    Supplier(u32),
     River,
 }
 impl Map {
     fn world(self, seed: u8) -> World {
         match self {
             Self::Compact => scenario(Market::Passenger, seed),
+            Self::Districts(count) | Self::Hills(count) | Self::Valley(count) => {
+                // Shift the towns, roads and intercity demand together.
+                // Keep timing, local queues and start order independent.
+                let (demand, shifts): (u8, &[(i32, i32)]) = match self {
+                    Self::Hills(_) => (
+                        seed + 27,
+                        &[
+                            (140, -200),
+                            (-300, 200),
+                            (-300, 400),
+                            (-100, 800),
+                            (-100, 800),
+                            (-100, 800),
+                        ],
+                    ),
+                    Self::Valley(_) => (
+                        seed + 51,
+                        &[
+                            (-200, 250),
+                            (220, -180),
+                            (450, -350),
+                            (200, -190),
+                            (-300, 420),
+                            (-150, 200),
+                        ],
+                    ),
+                    _ => (seed, &[]),
+                };
+                let mut w = region(Market::Passenger, demand, count);
+                if !shifts.is_empty() {
+                    assert_eq!(w.streets.len(), 220 * count);
+                    for (t, grid) in w.towns.iter_mut().zip(w.streets.chunks_mut(220)) {
+                        let (x, y) = shifts[usize::try_from(t.id.0).unwrap() - 1];
+                        let shift = |p: Pos| Pos {
+                            x: p.x + x * 1000,
+                            y: p.y + y * 1000,
+                            ..p
+                        };
+                        t.pos = shift(t.pos);
+                        t.centres = BoundedVec::new(t.centres.iter().copied().map(shift).collect())
+                            .unwrap();
+                        for edge in grid {
+                            // Include the actual kerb used by the stop.
+                            *edge = street(shift(edge.a), shift(edge.b));
+                            assert!(P::of(edge.mid).flat_distance(P::of(t.pos)) < 750.0);
+                        }
+                    }
+                }
+                // Public local destinations. Keep the same finite
+                // queues, fares and unchanging population for every seat.
+                let local = local_trips(seed);
+                for t in &mut w.towns {
+                    t.local_travel = Some([local / 3, local - local / 3]);
+                    t.residents = 500;
+                }
+                w
+            }
+            Self::BusyPair => {
+                // Twice the intercity demand with the same residents,
+                // local queues, garages, starting balance and bank.
+                let mut w = Self::Districts(2).world(seed);
+                for t in &mut w.towns {
+                    let mut trips = t.travel.to_vec();
+                    for trip in &mut trips {
+                        trip.people *= 2;
+                    }
+                    t.travel = BoundedVec::new(trips).unwrap();
+                }
+                w
+            }
+            Self::Supplier(people) => {
+                let mut w = networks::quiet_towns();
+                if people > 0 {
+                    travel(&mut w, 0, 1, people);
+                    travel(&mut w, 1, 0, people);
+                }
+                for t in &mut w.towns {
+                    t.residents = 500;
+                }
+                w.road_map = Some(|a, b| {
+                    let d = P::of(a).flat_distance(P::of(b));
+                    // The farm is 3,608 m from its customer. Keep
+                    // the measured lengths of its two road legs.
+                    if (3100.0..4300.0).contains(&d) {
+                        Some(if a.x < b.x { 3935 } else { 3938 })
+                    } else {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        Some((d * 1.14).round().max(60.) as u32)
+                    }
+                });
+                w
+            }
             Self::River => networks::river(seed),
         }
     }
@@ -112,7 +233,6 @@ impl Company {
     ) -> Self {
         let id = PlayerId::ai_seat(&RoomId(FixedBytes([seed; 16])), n);
         let mut mind = Brain::new(id, "Bus", level, None);
-        mind.set_ai_competition(true);
         // Same initial spacing as the room's driver.
         mind.first_line_after(first);
         if let Some(at) = warmup {
@@ -132,6 +252,7 @@ impl Company {
             lines: BTreeMap::new(),
             moved: 0,
             at_twenty: 0,
+            operating: [0; 12],
         }
     }
 
@@ -242,21 +363,42 @@ impl Company {
         }
     }
 
+    fn operating_profit(&self) -> i64 {
+        self.operating.iter().sum()
+    }
+
     fn close_month(&mut self, book: &MarketBook, month: u32) {
         let w = &mut self.world;
         self.economy.debit(w);
+        // Bank payments and capital purchases affect cash. Only
+        // fares, running costs and facility bills belong here.
+        let opening = w.money;
         // Same price inputs for all three companies. These bills are
         // paid even if a station or a depot has stopped earning.
         if let Some(i) = &mut w.infrastructure {
-            i.annual = (10 * i64::try_from(w.stations.len()).unwrap()
+            i.annual = (i64::try_from(w.truck_stations.len()).unwrap()
+                + 10 * i64::try_from(w.stations.len()).unwrap()
                 + 30 * i64::try_from(w.depots.len()).unwrap())
                 * i64::from(i.maintenance_scale);
             w.money -= (i.annual + 11) / 12;
             self.economy.minimum = self.economy.minimum.min(w.money);
         }
         for v in &mut w.vehicles {
+            if v.idle && self.economy.trucks.is_some() {
+                let model = w
+                    .trucks
+                    .iter()
+                    .flatten()
+                    .chain(w.buses.iter().flatten())
+                    .find(|m| m.model == v.model)
+                    .unwrap();
+                w.money -= (model.running + 11) / 12;
+            }
             v.age += 1;
             v.worn = v.age * 100 / if w.year == 1960 { 180 } else { 240 };
+        }
+        if let Some(s) = self.economy.mill.as_mut() {
+            s.expire(month);
         }
         for station in &mut w.stations {
             station.waiting = 0;
@@ -265,18 +407,43 @@ impl Company {
             let Some(v) = l.vehicles.first() else {
                 continue;
             };
+            let account = self.lines.entry(l.id.0).or_default();
+            if w.line_modes.contains(&(l.id, 4)) {
+                let sales = self.economy.mill.as_mut().unwrap();
+                let truck = &w.trucks.as_ref().unwrap()[0];
+                let dispatch = self.economy.trucks.as_mut().unwrap();
+                let town = w.towns.iter().find(|t| !t.needs.is_empty()).unwrap();
+                let path = w.road_map.unwrap();
+                let [a, b] = [l.stops[0], *l.stops.last().unwrap()].map(|id| {
+                    w.stations
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.pos)
+                        .or_else(|| {
+                            w.industries
+                                .iter()
+                                .find(|t| t.station == Some(id))
+                                .map(|t| t.pos)
+                        })
+                        .unwrap()
+                });
+                let d = P::of(a).flat_distance(P::of(b));
+                assert!((3100.0..4300.0).contains(&d));
+                let metres = path(a, b).unwrap() + path(b, a).unwrap();
+                l.round = (metres * 72).div_ceil(10 * truck.speed) + 120;
+                let units = dispatch.receive(l, month, l.round, town, sales, truck.capacity);
+                #[allow(clippy::cast_possible_truncation)]
+                let fares = (f64::from(units) * d * 3.8).round() as i64;
+                account.receipts += fares;
+                let running = truck.running * i64::try_from(l.vehicles.len()).unwrap();
+                w.money += account.post(l, running);
+                self.economy.receipts += fares;
+                continue;
+            }
             let bus = &self.fleet[&v.0];
-            let account = self.lines.get_mut(&l.id.0).unwrap();
-            let fares = std::mem::take(&mut account.receipts);
             let running: i64 = l.vehicles.iter().map(|id| self.fleet[&id.0].running).sum();
-            let net = fares - (running + 11) / 12;
-            account.history.push_front((
-                fares,
-                net,
-                std::mem::take(&mut account.rides),
-                std::mem::take(&mut account.seats),
-            ));
-            account.history.truncate(12);
+            self.economy.receipts += account.receipts;
+            w.money += account.post(l, running);
             let rides: u32 = account.history.iter().map(|m| m.2).sum();
             let seats: u32 = account.history.iter().map(|m| m.3).sum();
             l.load = u8::try_from((rides * 100 / seats.max(1)).min(100)).unwrap();
@@ -300,13 +467,12 @@ impl Company {
                     break;
                 }
             }
-            l.income = Some(account.history.iter().map(|m| m.0).sum());
-            l.profit = account.history.iter().map(|m| m.1).sum();
-            l.recent = Some(account.history.iter().take(3).map(|m| m.1).sum());
-            w.money += net;
-            self.economy.receipts += fares;
+        }
+        if let Some(sales) = &self.economy.mill {
+            sales.publish(w);
         }
         self.economy.minimum = self.economy.minimum.min(w.money);
+        self.operating[usize::try_from(month % 12).unwrap()] = w.money - opening;
         // The bank can offer a 24-year loan. Paying back principal
         // changes cash but should not count as an operating loss.
         if month == 240 {
@@ -333,11 +499,41 @@ impl Company {
             };
             let a = Action::from_payload(&payload).unwrap();
             match &a {
+                Action::AssignLine(order)
+                    if self.world.line_modes.contains(&(order.line.unwrap(), 4)) =>
+                {
+                    // Use the independent truck timetable and charge
+                    // only for cargo accepted by the customer.
+                    let w = &self.world;
+                    let dispatch = self.economy.trucks.as_mut().unwrap();
+                    dispatch.observe(w, second, &a);
+                    let line = w.lines.iter().find(|l| Some(l.id) == order.line).unwrap();
+                    let from = w
+                        .industries
+                        .iter()
+                        .find(|i| i.station == Some(line.stops[0]))
+                        .unwrap();
+                    let truck = &w.trucks.as_ref().unwrap()[0];
+                    for &id in order.vehicles.iter() {
+                        let garage = self.dispatch.as_mut().unwrap().remove(&id.0).unwrap();
+                        let metres = w.road_map.unwrap()(garage, from.pos).unwrap();
+                        dispatch.approach(id, metres, truck.speed);
+                    }
+                }
                 Action::AssignLine(order) => {
                     for &id in order.vehicles.iter() {
                         self.assign(book, seed, second, order.line.unwrap(), id);
                     }
                     changes = true;
+                }
+                Action::ReplaceVehicle(order)
+                    if order.consist[0].part.model.as_str().contains("/truck/") =>
+                {
+                    // There is just one truck model throughout.
+                    assert_eq!(
+                        self.world.trucks.as_ref().unwrap()[0].model,
+                        order.consist[0].part.model
+                    );
                 }
                 Action::ReplaceVehicle(order) => {
                     let v = self.fleet.get_mut(&order.vehicle.0).unwrap();
@@ -387,7 +583,10 @@ impl Company {
 
 /// Share the visible network, including occupied kerbs. Nothing here
 /// makes a rival's stop or line available for our own orders.
-fn publish(players: &mut [Company; 3], changed: usize) {
+fn publish(players: &mut [Company], changed: usize) {
+    if players.len() == 1 {
+        return;
+    }
     let mut groups = BTreeSet::new();
     let mut lines = BTreeSet::new();
     let streets = players[changed].world.streets.clone();
@@ -481,13 +680,17 @@ enum Trial {
     Approach,
 }
 
+pub(super) fn later_offers(seed: u8) -> Vec<LoanTerms> {
+    draws(seed, [(5, 10), (15, 24), (29, 49), (39, 59)])
+}
+
 /// A 1960 price sensitivity test. Keep the same limited journeys,
 /// stagnant populations and flat fares for the whole 25 years. Prices,
 /// seats and speeds from the 1960 catalogue in build 40464. Uniform
 /// replacement age, highway delay and facility scale are test inputs.
 fn later(w: &mut World, seed: u8) {
     w.year = 1960;
-    w.offers = draws(seed, [(5, 10), (15, 24), (29, 49), (39, 59)]);
+    w.offers = later_offers(seed);
     w.infrastructure = Some(AiInfrastructure {
         annual: 0,
         construction_scale: 3_100,
@@ -506,13 +709,17 @@ fn later(w: &mut World, seed: u8) {
     w.depot_cost = Some(|_| 582_450);
 }
 
+fn local_trips(seed: u8) -> u32 {
+    55 + u32::from(seed) * 3
+}
+
 fn queues(w: &World, seed: u8) -> MarketBook {
     let mut book = MarketBook::new();
     for t in &w.towns {
         book.insert(
             (t.id.0, t.id.0),
             Queue {
-                annual: 55 + u32::from(seed) * 3,
+                annual: local_trips(seed),
                 ..Queue::default()
             },
         );
@@ -553,9 +760,6 @@ fn play_market(
     trial: Trial,
     bank: u8,
 ) -> [Company; 3] {
-    let months = 300;
-    let trace = std::env::var_os("TPF3MP_AI_TRACE").is_some();
-    let start = Instant::now();
     let seats = [
         [0, 1, 2],
         [2, 0, 1],
@@ -564,21 +768,62 @@ fn play_market(
         [1, 0, 2],
         [2, 1, 0],
     ][turn];
+    play_roster(
+        map,
+        seed,
+        speed,
+        turn,
+        trial,
+        bank,
+        seats.map(|i| (i, LEVELS[i])),
+    )
+}
+
+/// The order lists the result slot and level of each entrant.
+/// Use the same fares, cash flow, cadence and dispatch in a room
+/// with one AI opponent and in the three-way comparison.
+fn play_roster<const N: usize>(
+    map: Map,
+    seed: u8,
+    speed: u16,
+    turn: usize,
+    trial: Trial,
+    bank: u8,
+    order: [(usize, AiDifficulty); N],
+) -> [Company; N] {
+    play_months::<300, N>(map, seed, speed, turn, trial, bank, order)
+}
+
+fn play_months<const MONTHS: u32, const N: usize>(
+    map: Map,
+    seed: u8,
+    speed: u16,
+    turn: usize,
+    trial: Trial,
+    bank: u8,
+    order: [(usize, AiDifficulty); N],
+) -> [Company; N] {
+    let months = MONTHS;
+    let trace = std::env::var_os("TPF3MP_AI_TRACE").is_some();
+    let start = Instant::now();
+    let seats = order.map(|(i, _)| i);
     let warmup = (trial != Trial::Fixed).then(|| start + Duration::from_secs(5));
     let mut players = std::array::from_fn(|i| {
         let n = seats.iter().position(|&s| s == i).unwrap();
         let mut first = start;
-        for &earlier in &seats[..n] {
-            first += tpf3mp_ai::Profile::of(LEVELS[earlier]).opening_lead();
+        for &(_, earlier) in &order[..n] {
+            first += tpf3mp_ai::Profile::of(earlier).opening_lead();
         }
-        Company::new(
+        let mut player = Company::new(
             map,
             seed,
-            LEVELS[i],
+            order[n].1,
             u32::try_from(n).unwrap(),
             first,
             warmup,
-        )
+        );
+        player.mind.set_ai_competition(N > 1);
+        player
     });
     if trial == Trial::Bank {
         let terms = offers(bank);
@@ -588,13 +833,27 @@ fn play_market(
     }
     if matches!(trial, Trial::Later | Trial::Approach) {
         for p in &mut players {
-            later(&mut p.world, bank);
+            if matches!(map, Map::Supplier(_)) {
+                assert_eq!(N, 1);
+                assert!(trial == Trial::Approach);
+                p.world.offers = later_offers(bank);
+                p.economy.mill = networks::Sales::for_map(&p.world);
+                p.economy.trucks = Some(networks::Dispatch::default());
+            } else {
+                later(&mut p.world, bank);
+            }
             if trial == Trial::Approach {
                 p.dispatch = Some(BTreeMap::new());
             }
         }
     }
     let mut book = queues(&players[0].world, seed);
+    if matches!(map, Map::Supplier(_)) {
+        for t in &players[0].world.towns {
+            let [a, b] = t.local_travel.unwrap();
+            book.get_mut(&(t.id.0, t.id.0)).unwrap().annual = a + b;
+        }
+    }
     for second in 0..(months * YEAR).div_ceil(12) {
         let now = start + Duration::from_millis(u64::from(second) * 1000 / u64::from(speed));
         for &n in &seats {
@@ -603,8 +862,8 @@ fn play_market(
             }
         }
         // Rotate the tie break for departures at exactly the same time.
-        for n in 0..3 {
-            players[(n + usize::try_from(second).unwrap() + turn) % 3].operate(&mut book, second);
+        for n in 0..N {
+            players[(n + usize::try_from(second).unwrap() + turn) % N].operate(&mut book, second);
         }
         let month = (second + 1) * 12 / YEAR;
         if month == second * 12 / YEAR {
@@ -762,29 +1021,291 @@ fn later_case(
 
 fn later_draws(trial: Trial, offsets: &[u8]) {
     for map in [Map::Compact, Map::River] {
-        let mut overdrafts = [0; 3];
-        let mut nonpositive = [0; 3];
-        let mut growing = [0; 3];
-        let mut count = 0;
-        for &offset in offsets {
-            println!("{map:?} bank offset {offset}");
-            for speed in [1, 4] {
-                for seed in 0..20 {
-                    for turn in 0..6 {
-                        let group = later_case(map, seed, speed, turn, trial, offset);
-                        count += 1;
-                        for (i, p) in group.iter().enumerate() {
-                            overdrafts[i] += usize::from(p.economy.minimum < 0);
-                            nonpositive[i] += usize::from(p.world.money <= 0);
-                            growing[i] +=
-                                usize::from(p.world.money > p.at_twenty && p.world.money > 0);
-                        }
+        let results = measure(map, trial, offsets);
+        if trial == Trial::Approach {
+            results.check_four_or_more(map);
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Outcomes {
+    count: usize,
+    overdrafts: [usize; 3],
+    nonpositive: [usize; 3],
+    growing: [usize; 3],
+    profitable: [usize; 3],
+    growing_and_profitable: [usize; 3],
+    idle: [usize; 3],
+    borrowed_idle: [usize; 3],
+    hard_first: [usize; 3],
+}
+
+impl Outcomes {
+    // Require both growth since year 20 and operating profit
+    // in the last twelve months. A first place cannot excuse
+    // another company's loss. Check the last seat separately.
+    fn check_four_or_more(&self, map: Map) {
+        let n = self.count;
+        let [easy, normal, hard] = self.growing_and_profitable;
+        assert_eq!(n, 480);
+        assert!(
+            5 * easy >= 4 * n && 10 * normal >= 9 * n && 20 * hard >= 19 * n,
+            "{map:?} {self:?}"
+        );
+        assert!(
+            10 * self.hard_first.iter().sum::<usize>() >= 7 * n && 2 * self.hard_first[2] >= n / 3,
+            "{map:?} {self:?}"
+        );
+    }
+}
+
+fn measure(map: Map, trial: Trial, offsets: &[u8]) -> Outcomes {
+    let mut stats = Outcomes::default();
+    for &offset in offsets {
+        println!("{map:?} bank offset {offset}");
+        for speed in [1, 4] {
+            for seed in 0..20 {
+                for turn in 0..6 {
+                    // With at most three pairs, the first two operators
+                    // can exhaust all the visible business. Count an
+                    // idle company even if it avoided taking a loan.
+                    let group = if matches!(map, Map::Districts(2 | 3) | Map::Hills(2 | 3)) {
+                        let group = play_market(map, seed, speed, turn, trial, seed + offset);
+                        assert!(
+                            group.iter().all(|p| p.world.owed.is_empty()),
+                            "{map:?} {seed} speed {speed} order {turn} offset {offset}"
+                        );
+                        group
+                    } else {
+                        later_case(map, seed, speed, turn, trial, offset)
+                    };
+                    stats.count += 1;
+                    let balance = |p: &Company| {
+                        p.world.money - p.world.owed.iter().map(|o| o.remaining).sum::<i64>()
+                    };
+                    for (i, p) in group.iter().enumerate() {
+                        let cash = balance(p);
+                        stats.overdrafts[i] += usize::from(p.economy.minimum < 0);
+                        stats.nonpositive[i] += usize::from(cash <= 0);
+                        let growing = cash > p.at_twenty
+                            && cash > 0
+                            && p.moved > 0
+                            && p.world.owed.is_empty()
+                            && p.world
+                                .lines
+                                .iter()
+                                .any(|l| !l.vehicles.is_empty() && l.problems == 0);
+                        let profitable = p.operating_profit() > 0;
+                        stats.growing[i] += usize::from(growing);
+                        stats.profitable[i] += usize::from(profitable);
+                        stats.growing_and_profitable[i] += usize::from(growing && profitable);
+                        stats.idle[i] += usize::from(p.moved == 0);
+                        stats.borrowed_idle[i] +=
+                            usize::from(p.moved == 0 && p.world.loans_taken > 0);
+                    }
+                    let hard = &group[2];
+                    if balance(hard) > 0 && group[..2].iter().all(|p| balance(hard) > balance(p)) {
+                        stats.hard_first[usize::try_from(hard.seat).unwrap()] += 1;
                     }
                 }
             }
         }
-        println!(
-            "{map:?} of {count} each, overdrafts {overdrafts:?}, nonpositive {nonpositive:?}, growing {growing:?}"
+    }
+    println!("{map:?} {stats:?}");
+    stats
+}
+
+#[test]
+fn keep_the_four_town_network_earning_after_renewal() {
+    // At 1960 prices Easy used to take the cheaper, slower bus
+    // and finish below zero with one corridor. All three operators
+    // can earn here, including when Hard starts last.
+    let players = later_case(Map::Districts(4), 2, 1, 0, Trial::Approach, 47);
+    for p in &players {
+        assert!(
+            p.economy.minimum >= 0,
+            "{:?} {}",
+            p.level,
+            p.economy.minimum
+        );
+        assert!(p.world.money > 0 && p.world.money > p.at_twenty);
+    }
+    let easy = &players[0];
+    assert!(easy.world.lines.len() >= 2);
+    assert_eq!(easy.world.depots.len(), 1);
+    assert!(!easy.world.replaced.is_empty());
+}
+
+#[test]
+fn the_cash_needed_between_fares_depends_on_game_speed() {
+    for speed in [1, 4] {
+        for backup in [None, Some(24), Some(46)] {
+            let mut w = Map::Districts(2).world(7);
+            later(&mut w, 54);
+            w.offers = vec![offer("Small", 8_000_000, 24, 5)];
+            if let Some(size) = backup {
+                w.offers.push(offer("Medium", size * 1_000_000, 36, 6));
+            }
+            let (_, w) = run_months(w, 7, AiDifficulty::Easy, speed, Upgrade::Ordinary, 3);
+            // Keep the cheaper offer if its payments fit. Never
+            // take a huge loan just to get a single bus running.
+            let expected = if speed == 1 {
+                Some(8_000_000)
+            } else if backup == Some(24) {
+                Some(24_000_000)
+            } else {
+                None
+            };
+            assert_eq!(
+                w.owed.first().map(|l| l.terms.amount),
+                expected,
+                "{speed}x, {backup:?}"
+            );
+            assert_eq!(
+                w.loans_taken,
+                if expected.is_some() { 1 } else { 0 },
+                "{speed}x, {backup:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_only_ai_serves_the_next_town_before_its_short_loan_runs_out() {
+    // At 4x, Easy spends most of its first year getting the bus
+    // out of the depot. The bank wants its first payments earlier.
+    let [p] = play_roster(
+        Map::Districts(2),
+        7,
+        4,
+        0,
+        Trial::Approach,
+        54,
+        [(0, AiDifficulty::Easy)],
+    );
+    assert!(
+        p.moved > 0 && p.world.owed.is_empty() && p.world.money > 0 && p.world.money > p.at_twenty,
+        "delivered {}, balance {}, year 20 {}",
+        p.moved,
+        p.world.money,
+        p.at_twenty
+    );
+}
+
+// The shifted layout also has different offers, streets and
+// intercity demand. Never pool its results with the first layout.
+fn small_layouts(towns: usize) -> [(Map, [u8; 2]); 2] {
+    [
+        (Map::Districts(towns), [0, 47]),
+        (Map::Hills(towns), [83, 139]),
+    ]
+}
+
+#[test]
+#[ignore = "25-year solo starts against the same bank and passenger draws"]
+fn keep_a_paying_service_as_the_only_ai_in_small_markets() {
+    for (map, offers) in (2..=6).flat_map(|count| {
+        small_layouts(count)
+            .into_iter()
+            .chain([(Map::Valley(count), [173, 217])])
+    }) {
+        for level in LEVELS {
+            let mut count = 0;
+            for offset in offers {
+                for speed in [1, 4] {
+                    for seed in 0..20 {
+                        let [p] = play_roster(
+                            map,
+                            seed,
+                            speed,
+                            0,
+                            Trial::Approach,
+                            seed + offset,
+                            [(0, level)],
+                        );
+                        assert!(
+                            p.moved > 0
+                                && p.world.owed.is_empty()
+                                && p.world.money > 0
+                                && p.world.money > p.at_twenty
+                                && p.operating_profit() > 0
+                                && p.world
+                                    .lines
+                                    .iter()
+                                    .any(|l| !l.vehicles.is_empty() && l.problems == 0),
+                            "{map:?} {level:?} seed {seed} speed {speed} offset {offset}, delivered {}, balance {}, year 20 {}, operating {}",
+                            p.moved,
+                            p.world.money,
+                            p.at_twenty,
+                            p.operating_profit()
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 80);
+        }
+    }
+}
+
+#[test]
+#[ignore = "25-year competition with public local destinations on three to six towns"]
+fn compete_on_small_maps_with_district_reports() {
+    for (map, offers) in (3..=6).flat_map(small_layouts) {
+        let r = measure(map, Trial::Approach, &offers);
+        assert_eq!(r.count, 480);
+        assert!(
+            5 * r.hard_first.iter().sum::<usize>() >= 3 * r.count
+                && 10 * r.growing[2] >= 9 * r.count
+                && 5 * r.hard_first[2] >= r.count / 3,
+            "{map:?} {r:?}"
+        );
+        if matches!(map, Map::Districts(3) | Map::Hills(3)) {
+            // Count cash recovery across all starts, including those
+            // where the first two entrants took the last corridor.
+            assert!(
+                3 * r.growing[0] >= r.count && 2 * r.growing[1] >= r.count,
+                "{map:?} {r:?}"
+            );
+            // Borrowing without a fare used to be the normal outcome
+            // for a late arrival. Report every missed start separately.
+            assert_eq!(r.borrowed_idle, [0; 3], "{map:?} {r:?}");
+        } else {
+            r.check_four_or_more(map);
+        }
+    }
+}
+
+#[test]
+#[ignore = "25 years competing for the only intercity link, all six orders"]
+fn borrowing_and_staying_in_business_on_two_town_maps() {
+    for (map, offers) in small_layouts(2) {
+        let r = measure(map, Trial::Approach, &offers);
+        assert_eq!(r.count, 480);
+        assert_eq!(r.borrowed_idle, [0; 3], "{map:?} {r:?}");
+        // No empty-company success. Everyone has to put buses to
+        // work at least as often as they get the first move. Hard
+        // must find a way in from a later position as well.
+        let [easy, normal, hard] = r.idle.map(|idle| r.count - idle);
+        assert!(
+            3 * easy >= r.count && 3 * normal >= r.count && 3 * hard >= 2 * r.count,
+            "{map:?} {r:?}"
+        );
+        assert!(
+            3 * r.growing[0] >= 2 * easy
+                && 4 * r.growing[1] >= 3 * normal
+                && 5 * r.growing[2] >= 4 * hard,
+            "{map:?} {r:?}"
+        );
+        let [e, n, h] = r.growing_and_profitable;
+        assert!(
+            2 * e >= easy && 3 * n >= 2 * normal && 5 * h >= 4 * hard,
+            "{map:?} {r:?}"
+        );
+        assert!(
+            3 * r.hard_first.iter().sum::<usize>() >= 2 * hard && r.hard_first[2] > 0,
+            "{map:?} {r:?}"
         );
     }
 }
@@ -1120,7 +1641,42 @@ fn the_two_unequal_branches_stay_solvent_through_the_last_payment() {
     }
 }
 
+#[test]
+fn easy_can_support_a_shared_garage_as_the_only_ai() {
+    // Let both buses drive to their stops before carrying anyone.
+    // Count the bank debit before any tickets received that month.
+    for speed in [1_u16, 4] {
+        for seed in 0..20 {
+            let p = run_oak(
+                AiDifficulty::Easy,
+                speed,
+                seed,
+                networks::uneven_branches(35),
+                false,
+                25,
+            );
+            assert!(
+                p.world.money > p.at_twenty,
+                "easy speed {speed} seed {seed} cash {} at twenty {}",
+                p.world.money,
+                p.at_twenty
+            );
+        }
+    }
+}
+
 fn play_oak(level: AiDifficulty, speed: u16, seed: u8, world: World) {
+    run_oak(level, speed, seed, world, true, 13);
+}
+
+fn run_oak(
+    level: AiDifficulty,
+    speed: u16,
+    seed: u8,
+    world: World,
+    competing: bool,
+    years: u32,
+) -> Company {
     let start = Instant::now();
     let mut p = Company::new(
         Map::Compact,
@@ -1130,10 +1686,14 @@ fn play_oak(level: AiDifficulty, speed: u16, seed: u8, world: World) {
         start,
         Some(start + Duration::from_secs(5)),
     );
+    p.mind.set_ai_competition(competing);
     p.world = world;
+    if !competing {
+        p.dispatch = Some(BTreeMap::new());
+    }
     p.world.year = 1960;
     let mut book = queues(&p.world, seed);
-    for second in 0..(13 * YEAR) {
+    for second in 0..(years * YEAR) {
         let now = start + Duration::from_millis(u64::from(second) * 1000 / u64::from(speed));
         p.advance(&mut book, now, second, seed, speed);
         p.operate(&mut book, second);
@@ -1174,6 +1734,7 @@ fn play_oak(level: AiDifficulty, speed: u16, seed: u8, world: World) {
                 .iter()
                 .all(|l| l.profit > 0 && !l.vehicles.is_empty())
     );
+    p
 }
 
 #[test]
@@ -1262,4 +1823,1220 @@ fn keep_the_local_bus_money_past_the_last_debit() {
         easy.economy.minimum
     );
     assert!(easy.world.owed.is_empty() && easy.world.money > easy.at_twenty);
+}
+
+#[test]
+fn a_newcomer_can_earn_on_a_busy_line_after_the_first_operator_has_expanded() {
+    // There are only three town pairs. Normal opens two, then
+    // the third while Hard waits for evidence of unmet traffic.
+    // With one slow departure every 1,570 s Hard used to carry
+    // only 373 people in 25 years and lose over three million.
+    // At 4× a queue after the first trip could also trigger
+    // a purchase before a competing departure cleared it. Hard
+    // sold the whole fleet after delivering only 126 passengers.
+    for (speed, bank) in [(1, 64), (1, 17), (4, 17), (4, 64)] {
+        let players = play_market(Map::Districts(3), 17, speed, 2, Trial::Approach, bank);
+        let [easy, normal, hard] = &players;
+        assert!(normal.moved > 0 && normal.world.money > 0 && normal.world.owed.is_empty());
+        assert!(hard.moved > 0 && hard.world.owed.is_empty());
+        assert!(
+            hard.world.money > 0 && hard.world.money > hard.at_twenty,
+            "moved {}, balance {}, year 20 {}",
+            hard.moved,
+            hard.world.money,
+            hard.at_twenty
+        );
+        assert!(easy.moved > 0 || easy.world.loans_taken == 0);
+        assert!(
+            hard.moved > 800 && !hard.fleet.is_empty(),
+            "{speed} {bank} {}",
+            hard.moved
+        );
+    }
+}
+
+#[test]
+fn check_the_last_market_before_borrowing_during_a_rival_launch() {
+    // All three companies start with nothing. While Easy is at
+    // the bank Hard dispatches a bus on the last uncovered road.
+    for seed in [10, 14] {
+        let players = play_market(Map::Districts(3), seed, 1, 2, Trial::Approach, seed);
+        let [easy, normal, hard] = &players;
+        for p in [normal, hard] {
+            assert!(p.moved > 0 && p.world.owed.is_empty() && !p.world.lines.is_empty());
+            assert!(
+                p.world.money > 0 && p.world.money > p.at_twenty,
+                "draw {seed} {:?} moved {}, end {}, year 20 {}",
+                p.level,
+                p.moved,
+                p.world.money,
+                p.at_twenty
+            );
+        }
+        assert!(
+            easy.moved > 0 || easy.world.loans_taken == 0,
+            "draw {seed} paid for a loan but never carried anyone, ended at {}",
+            easy.world.money
+        );
+    }
+}
+
+#[test]
+fn let_a_single_ai_fund_two_busy_roads_without_dipping_below_zero() {
+    // The usual five million due in five years left Easy
+    // 922,858 in the red at its worst on this three-town start.
+    let [p] = play_roster(
+        Map::Districts(3),
+        7,
+        1,
+        0,
+        Trial::Approach,
+        7,
+        [(0, AiDifficulty::Easy)],
+    );
+    assert!(
+        p.economy.minimum >= 0,
+        "low {}, {} carried, end {}",
+        p.economy.minimum,
+        p.moved,
+        p.world.money
+    );
+    assert!(p.moved > 0 && p.world.lines.len() >= 2 && p.world.owed.is_empty());
+    assert!(p.world.money > 0 && p.world.money > p.at_twenty);
+}
+
+#[test]
+fn two_branches_can_pay_when_even_a_full_town_bus_cannot() {
+    // The local destinations are missing, but the districts are
+    // only 430 m apart. Even a full bus both ways cannot pay for
+    // the stops and garage. Oak can serve two towns from one yard.
+    for offset in [0, 47] {
+        for (speed, turn) in [(1, 2), (1, 5), (4, 5)] {
+            let group = later_case(Map::Compact, 17, speed, turn, Trial::Approach, offset);
+            let easy = &group[0];
+            assert_eq!(easy.world.depots.len(), 1);
+            assert!(
+                easy.world.money > 0 && easy.world.money > easy.at_twenty,
+                "{speed}x order {turn} offset {offset}, balance {}, last five years {}",
+                easy.world.money,
+                easy.world.money - easy.at_twenty
+            );
+            assert!(
+                easy.fleet
+                    .values()
+                    .any(|b| b.pair == (3, 1) || b.pair == (1, 3))
+            );
+            assert!(
+                easy.fleet
+                    .values()
+                    .any(|b| b.pair == (3, 4) || b.pair == (4, 3))
+            );
+            assert!(group[1..].iter().all(|p| p.world.money > 0));
+        }
+    }
+}
+
+#[test]
+fn keep_an_easy_service_when_two_companies_open_the_same_corridor() {
+    // At 4× both companies order their buses before either
+    // service is visible. The first bad spell used to end Easy's
+    // business after 54 passengers. Count only delivered riders.
+    let players = later_case(Map::Compact, 2, 4, 2, Trial::Approach, 47);
+    let easy = &players[0];
+    assert!(easy.moved > 900, "delivered {}", easy.moved);
+    assert!(!easy.fleet.is_empty());
+    assert!(easy.world.money > 0 && easy.world.money > easy.at_twenty);
+    assert!(
+        players
+            .iter()
+            .all(|p| p.world.money > 0 && p.world.owed.is_empty())
+    );
+}
+
+#[test]
+fn a_late_entrant_can_recover_on_a_second_shared_corridor() {
+    // The other operators have all three pairs covered before
+    // Hard enters. The first service alone lost its passengers as
+    // Normal expanded, stranding the garage after just 121 trips.
+    let players = later_case(Map::Districts(3), 7, 1, 0, Trial::Approach, 0);
+    let hard = &players[2];
+    assert!(hard.moved > 600, "delivered {}", hard.moved);
+    assert!(!hard.fleet.is_empty());
+    assert!(
+        players
+            .iter()
+            .all(|p| p.world.money > 0 && p.world.money > p.at_twenty && p.world.owed.is_empty())
+    );
+}
+
+#[test]
+fn a_smaller_fee_keeps_two_late_starters_earning_in_three_towns() {
+    // Normal has a head start. Easy finds one free pair.
+    // By the time Hard enters every corridor has an operator.
+    for speed in [1, 4] {
+        let players = later_case(Map::Districts(3), 5, speed, 4, Trial::Approach, 0);
+        for p in &players {
+            assert!(
+                p.world.money > 0 && p.world.money > p.at_twenty,
+                "{speed}x {:?} {} {}",
+                p.level,
+                p.world.money,
+                p.at_twenty
+            );
+            assert!(p.world.owed.is_empty() && !p.fleet.is_empty() && p.moved > 600);
+        }
+        for i in [0, 2] {
+            assert_eq!(players[i].economy.repayments, 8_320_000);
+        }
+    }
+}
+
+#[test]
+fn the_only_ai_can_expand_after_a_fast_start_on_a_two_year_loan() {
+    // At 4× the clock allows Easy one bus on credit. The slower
+    // bus could not fund the next route and a replacement. It
+    // delivered just 505 passengers in 25 years with 39 still waiting.
+    for n in [3, 4] {
+        let [p] = play_roster(
+            Map::Districts(n),
+            11,
+            4,
+            0,
+            Trial::Approach,
+            58,
+            [(0, AiDifficulty::Easy)],
+        );
+        assert!(
+            p.world.owed.is_empty() && p.world.money > 0 && p.world.money > p.at_twenty,
+            "{n} towns, delivered {}, balance {}, year 20 {}",
+            p.moved,
+            p.world.money,
+            p.at_twenty
+        );
+        assert!(p.moved > 1_000);
+        assert!(
+            p.world
+                .lines
+                .iter()
+                .filter(|l| !l.vehicles.is_empty() && l.problems == 0)
+                .count()
+                >= 2
+        );
+    }
+}
+
+#[test]
+fn compare_longer_routes_only_when_a_second_one_can_use_the_garage() {
+    // At 4× one fast bus on the short Oak to Ash route can
+    // fill every seat yet struggle to replace itself. Didcot
+    // can reach both Ely and Ash from the same garage. Take Ash
+    // away and the last long link is again a fallback.
+    for (n, first) in [(4, "Didcot - Ely Bus"), (3, "Didcot - Oak Bus")] {
+        let [p] = play_roster(
+            Map::Districts(n),
+            10,
+            4,
+            0,
+            Trial::Approach,
+            10,
+            [(0, AiDifficulty::Easy)],
+        );
+        assert_eq!(p.world.lines[0].name.as_str(), first);
+        assert!(
+            p.moved > 1_500
+                && p.world.lines.len() >= 3
+                && p.world.money > 0
+                && p.world.money > p.at_twenty
+                && p.world.owed.is_empty(),
+            "{} {} {}",
+            p.moved,
+            p.world.money,
+            p.at_twenty
+        );
+    }
+}
+
+#[test]
+fn keep_a_nearby_opening_when_the_longer_ride_would_miss_a_payment() {
+    // Loan 54 includes 8 million at 5% over two years. On the
+    // faster clock a long ride from the garage cannot bring in
+    // the second fare before too much of that loan is gone.
+    let [p] = play_roster(
+        Map::Districts(4),
+        7,
+        4,
+        0,
+        Trial::Approach,
+        54,
+        [(0, AiDifficulty::Easy)],
+    );
+    let actions = &p.world.actions;
+    let borrowed = actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::Loan(_)))
+        .unwrap()
+        .0;
+    let dispatched = actions
+        .iter()
+        .find(|(_, a)| matches!(a, Action::AssignLine(_)))
+        .unwrap()
+        .0;
+    // Leave for the first stop within five months of borrowing,
+    // before waiting for a second survey uses two more payments.
+    let wait = dispatched.duration_since(borrowed).as_secs() * 4;
+    assert!(
+        wait * 12 <= 5 * u64::from(YEAR),
+        "waited {wait} game seconds"
+    );
+    assert!(
+        p.moved > 1_000
+            && p.world.money > p.at_twenty
+            && p.world.money > 0
+            && p.world.owed.is_empty()
+            && p.world.lines.len() >= 2,
+        "delivered {}, balance {}, year 20 {}",
+        p.moved,
+        p.world.money,
+        p.at_twenty
+    );
+}
+
+#[test]
+fn the_only_easy_bus_must_recover_the_opening_costs() {
+    // One busy pair and a fee of three million. At 4x the driver
+    // has time for only one bus before the first receipts.
+    for v in [1, 4] {
+        let [p] = play_roster(
+            Map::Hills(2),
+            6,
+            v,
+            0,
+            Trial::Approach,
+            145,
+            [(0, AiDifficulty::Easy)],
+        );
+        assert!(
+            p.world.money > 0
+                && p.world.money > p.at_twenty
+                && p.world.owed.is_empty()
+                && p.moved > 500,
+            "{v}x cash {} growth {} moved {}",
+            p.world.money,
+            p.world.money - p.at_twenty,
+            p.moved
+        );
+    }
+}
+
+#[test]
+fn easy_can_start_away_from_a_rival_interchange() {
+    // Easy and Hard both saw Ely to Ash as unserved. Hard's bus
+    // got there first. There are also paying riders from Oak.
+    for bank in [83, 139] {
+        let [easy, normal, hard] = play_market(Map::Hills(4), 0, 4, 2, Trial::Approach, bank);
+        assert!(normal.world.money > 0 && hard.world.money > 0);
+        assert!(
+            easy.moved > 0
+                && !easy.world.vehicles.is_empty()
+                && easy.world.owed.is_empty()
+                && easy.world.money > 0
+                && easy.world.money > easy.at_twenty,
+            "{bank} cash {} growth {} moved {}",
+            easy.world.money,
+            easy.world.money - easy.at_twenty,
+            easy.moved
+        );
+        assert!(
+            easy.fleet
+                .values()
+                .any(|b| matches!(b.pair, (3, 4) | (4, 3)))
+        );
+    }
+}
+
+#[test]
+fn a_second_bus_route_can_compete_for_both_commutes() {
+    // Normal is already running on the second corridor. The
+    // faster bus still has to pay for itself from the unserved
+    // passengers alone. The first example starts Hard last.
+    for (seed, turn, bank) in [(13, 4, 152), (16, 2, 99)] {
+        let [easy, normal, hard] = play_market(Map::Hills(3), seed, 4, turn, Trial::Approach, bank);
+        let w = &hard.world;
+        let bus = w
+            .actions
+            .iter()
+            .filter_map(|(_, a)| match a {
+                Action::BuyVehicle(b) => Some(b.consist[0].model.as_str()),
+                _ => None,
+            })
+            .nth(1);
+        assert!(normal.world.money > normal.at_twenty && normal.world.money > 0);
+        assert!(easy.world.money > 0 || easy.world.loans_taken == 0);
+        assert!(
+            bus == Some("vehicle/bus/express.mdl")
+                && w.money > 0
+                && w.money > hard.at_twenty
+                && w.owed.is_empty()
+                && w.lines.iter().filter(|l| !l.vehicles.is_empty()).count() >= 2,
+            "{seed} {bus:?} cash {} growth {} moved {} active {}",
+            w.money,
+            w.money - hard.at_twenty,
+            hard.moved,
+            w.lines.iter().filter(|l| !l.vehicles.is_empty()).count()
+        );
+    }
+}
+
+#[test]
+fn easy_can_follow_a_busy_opening_with_a_second_route() {
+    // Normal's services already reach both towns. Another
+    // operator can open the last branch before Easy checks back.
+    // The survey can be earlier. The orders still take 20 s each.
+    for (seed, speed) in [(0, 4), (8, 1)] {
+        let players = compete(Map::Compact, seed, speed, 4, Trial::Approach);
+        let easy = &players[0];
+        let w = &easy.world;
+        assert!(
+            w.money > 0 && w.money > easy.at_twenty && easy.moved > 1_000,
+            "{speed}x cash {} growth {} moved {}",
+            w.money,
+            w.money - easy.at_twenty,
+            easy.moved
+        );
+        let mut starts = w
+            .actions
+            .iter()
+            .filter_map(|(at, a)| matches!(a, Action::AssignLine(_)).then_some(*at));
+        let first = starts.next().unwrap();
+        assert!(starts.next().unwrap().duration_since(first) <= Duration::from_secs(100));
+        assert_eq!(w.loans_taken, 1);
+        assert_eq!(w.depots.len(), 1);
+        assert!(w.lines.len() >= 2);
+        for p in &players {
+            assert!(p.world.money > 0 && p.world.money > p.at_twenty && p.world.owed.is_empty());
+        }
+    }
+}
+
+#[test]
+fn easy_can_choose_a_busy_regional_link_when_competing() {
+    // Easy can use the same express to reach Ely as to reach
+    // Oak. It will earn from fewer people but at a higher fare.
+    // The other two operators can still pay off their loans.
+    let players = compete(Map::Districts(3), 18, 1, 0, Trial::Approach);
+    let easy = &players[0];
+    assert!(
+        easy.fleet
+            .values()
+            .any(|b| matches!(b.pair, (1, 2) | (2, 1)))
+    );
+    for p in &players {
+        let w = &p.world;
+        assert!(
+            p.moved > 0
+                && !w.vehicles.is_empty()
+                && w.owed.is_empty()
+                && w.money > 0
+                && w.money > p.at_twenty,
+            "{:?} moved {} cash {} growth {}",
+            p.level,
+            p.moved,
+            w.money,
+            w.money - p.at_twenty
+        );
+    }
+}
+
+#[test]
+fn hard_can_reach_a_third_town_from_a_shared_opening() {
+    // Both ends offer the same immediate return. The garage
+    // by Oak also reaches the third town. The first corridor
+    // can pay for a slower bus but not the usual express.
+    for bank in [97, 153] {
+        let [_, normal, hard] = play_market(Map::Hills(3), 14, 4, 4, Trial::Approach, bank);
+        let w = &hard.world;
+        assert!(normal.world.money > 0 && normal.world.money > normal.at_twenty);
+        assert_eq!(w.depots.len(), 1);
+        assert!(
+            w.money > 0 && w.money > hard.at_twenty && w.owed.is_empty() && hard.moved > 800,
+            "{bank} cash {} growth {} moved {}",
+            w.money,
+            w.money - hard.at_twenty,
+            hard.moved
+        );
+        for town in [1, 2] {
+            assert!(
+                hard.fleet
+                    .values()
+                    .any(|b| b.pair == (town, 3) || b.pair == (3, town))
+            );
+        }
+    }
+}
+
+#[test]
+fn hard_keeps_a_competitive_timetable_through_the_last_payments() {
+    // Two 53 million loans both outlast every opening bus.
+    // Switching to slower buses at the first renewals cost Hard
+    // the fares to get through the final instalments.
+    for (seed, turn) in [(0, 4), (16, 2)] {
+        let players = later_case(Map::Compact, seed, 4, turn, Trial::Approach, 47);
+        for p in &players {
+            assert!(
+                p.world.money > 0 && p.world.money > p.at_twenty && !p.fleet.is_empty(),
+                "{seed} {:?} moved {} cash {} growth {}",
+                p.level,
+                p.moved,
+                p.world.money,
+                p.world.money - p.at_twenty
+            );
+        }
+        let hard = &players[2];
+        assert!(hard.moved > 1500);
+        assert!(
+            hard.world
+                .lines
+                .iter()
+                .filter(|l| !l.vehicles.is_empty())
+                .count()
+                >= 3
+        );
+    }
+}
+
+#[test]
+fn keep_the_only_bus_earning_in_a_contested_market_through_renewal() {
+    // When the slow replacement lost its riders, the last operator
+    // in the first case sold it and borrowed another 49 million.
+    // The short loan and the working bus must be enough.
+    for (seed, speed) in [(7, 1), (7, 4), (3, 4)] {
+        let players = later_case(Map::Districts(3), seed, speed, 0, Trial::Approach, 47);
+        assert_eq!(players[2].world.loans_taken, 1);
+        for p in &players {
+            assert!(
+                !p.fleet.is_empty() && p.world.money > 0 && p.world.money > p.at_twenty,
+                "{seed} {speed}x {:?} {} {}",
+                p.level,
+                p.world.money,
+                p.at_twenty
+            );
+        }
+    }
+}
+
+#[test]
+fn easy_can_recover_from_one_route_while_the_second_operator_stays_profitable() {
+    for (map, seed, bank) in [(Map::Districts(3), 8, 8), (Map::Hills(3), 7, 146)] {
+        for speed in [1, 4] {
+            let [easy, normal, hard] = play_market(map, seed, speed, 1, Trial::Approach, bank);
+            for p in [&easy, &hard] {
+                assert!(
+                    p.moved > 0
+                        && !p.fleet.is_empty()
+                        && p.world.owed.is_empty()
+                        && p.world.money > 0
+                        && p.world.money > p.at_twenty,
+                    "{map:?} {speed}x {:?} {} {}",
+                    p.level,
+                    p.world.money,
+                    p.at_twenty
+                );
+            }
+            assert!(hard.world.money > easy.world.money);
+            assert!(normal.moved > 0 || normal.world.loans_taken == 0);
+        }
+    }
+}
+
+#[test]
+fn keep_the_first_easy_bus_earning_when_two_other_companies_are_waiting() {
+    for v in [1, 4] {
+        let [e, n, h] = play_market(Map::Hills(2), 6, v, 0, Trial::Approach, 145);
+        for waiting in [n, h] {
+            assert!(waiting.moved > 0 || waiting.world.loans_taken == 0);
+        }
+        assert!(
+            e.world.money > 0
+                && e.world.money > e.at_twenty
+                && e.world.owed.is_empty()
+                && e.moved > 500,
+            "{v}x cash {} growth {} moved {}",
+            e.world.money,
+            e.world.money - e.at_twenty,
+            e.moved
+        );
+    }
+}
+
+#[test]
+fn the_only_regional_opening_has_to_earn_the_loan_fee_too() {
+    for speed in [1, 4] {
+        for turn in [0, 3] {
+            let [easy, normal, hard] =
+                play_market(Map::Districts(2), 5, speed, turn, Trial::Approach, 5);
+            assert!(normal.moved > 0 || normal.world.loans_taken == 0);
+            for p in [easy, hard] {
+                assert!(
+                    p.moved > 0
+                        && !p.fleet.is_empty()
+                        && p.world.owed.is_empty()
+                        && p.world.money > 0
+                        && p.world.money > p.at_twenty,
+                    "speed {speed} order {turn} {:?} {} {}",
+                    p.level,
+                    p.world.money,
+                    p.at_twenty
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_route_can_carry_a_modest_loan_at_both_speeds() {
+    for speed in [1, 4] {
+        for (map, seed, bank) in [(Map::Districts(2), 3, 50), (Map::Hills(2), 0, 83)] {
+            for (turn, i) in [(1, 2), (2, 1)] {
+                let players = play_market(map, seed, speed, turn, Trial::Approach, bank);
+                let p = &players[i];
+                assert!(
+                    p.moved > 0
+                        && !p.fleet.is_empty()
+                        && p.world.owed.is_empty()
+                        && p.world.money > 0
+                        && p.world.money > p.at_twenty,
+                    "{map:?} {speed}x {:?} {} {}",
+                    p.level,
+                    p.world.money,
+                    p.at_twenty
+                );
+            }
+        }
+        // With the fuller loads and a garage to itself, Hard
+        // can use the extra time without going overdrawn.
+        let [_, _, p] = play_market(Map::Districts(2), 4, speed, 1, Trial::Approach, 4);
+        assert!(
+            p.moved > 0
+                && !p.fleet.is_empty()
+                && p.world.owed.is_empty()
+                && p.world.money > p.at_twenty
+                && p.world.money > 0
+                && p.economy.minimum >= 0,
+            "{speed}x {} {} {}",
+            p.economy.minimum,
+            p.world.money,
+            p.at_twenty
+        );
+    }
+}
+
+fn try_both_markets(level: AiDifficulty, people: u32, seed: u8, bank: u8, speed: u16) -> Company {
+    let [p] = play_roster(
+        Map::Supplier(people),
+        seed,
+        speed,
+        0,
+        Trial::Approach,
+        bank,
+        [(0, level)],
+    );
+    let w = &p.world;
+    let sales = p.economy.mill.as_ref().unwrap();
+    assert!(
+        w.owed.is_empty()
+            && w.loans_taken > 0
+            && w.lines
+                .iter()
+                .any(|l| l.problems == 0 && !l.vehicles.is_empty()),
+        "{level:?} people {people} speed {speed} draw {seed} offers {bank}"
+    );
+    assert!(sales.total <= 25 * 42);
+    if people <= 36 {
+        assert!(
+            sales.total >= 25 * 22
+                && w.money > 0
+                && w.money > p.at_twenty
+                && !w.replaced.is_empty(),
+            "{level:?} people {people} speed {speed} draw {seed} offers {bank}, units {}, cash {}, year 20 {}",
+            sales.total,
+            w.money,
+            p.at_twenty
+        );
+    }
+    p
+}
+
+#[test]
+fn start_with_the_delivery_when_the_only_bus_would_just_break_even() {
+    // At 4x Hard added its first truck in year 25 with too
+    // little cash to pay the bills until the first full delivery.
+    let p = try_both_markets(AiDifficulty::Hard, 36, 5, 83, 4);
+    assert!(p.moved > 0);
+    for speed in [1, 4] {
+        try_both_markets(AiDifficulty::Easy, 36, 17, 5, speed);
+    }
+}
+
+#[test]
+fn the_only_truck_is_renewed_as_soon_as_a_year_of_bills_fits() {
+    for speed in [1, 4] {
+        for seed in [0, 9, 19] {
+            let easy = try_both_markets(AiDifficulty::Easy, 0, seed, 17, speed);
+            assert_eq!(easy.world.replaced.len(), 1);
+            assert!(easy.world.money >= 200_000);
+            let w = &easy.world;
+            assert_eq!(w.depots[0].at.x, 1_250_000);
+            assert_eq!(w.depots[0].at.y.abs(), 37_000);
+        }
+    }
+}
+
+#[test]
+#[ignore = "25-year company accounts for two towns, a supplier and one delivery order"]
+fn deliver_goods_or_carry_people_as_their_markets_change() {
+    for level in LEVELS {
+        for people in [0, 36, 48, 72, 96] {
+            let mut positive = 0;
+            let mut growing = 0;
+            let mut both = 0;
+            let mut dips = 0;
+            for seed in [0, 5, 9, 13, 17, 19] {
+                for bank in [5, 6, 17, 83] {
+                    for speed in [1, 4] {
+                        let p = try_both_markets(level, people, seed, bank, speed);
+                        let units = p.economy.mill.as_ref().unwrap().total;
+                        positive += usize::from(p.world.money > 0);
+                        growing += usize::from(p.world.money > 0 && p.world.money > p.at_twenty);
+                        both += usize::from(p.moved > 0 && units > 0);
+                        dips += usize::from(p.economy.minimum < 0);
+                        if people >= 48 {
+                            assert!(p.moved > 0);
+                        }
+                    }
+                }
+            }
+            println!(
+                "{level:?} {people} each way, {positive} positive {growing} growing {both} serving both {dips} overdrafts"
+            );
+            assert_eq!(positive, 48);
+            assert!(5 * growing >= 4 * 48);
+            if people >= 72 {
+                assert!(5 * both >= 4 * 48);
+            }
+        }
+    }
+}
+#[test]
+fn a_new_entrant_needs_a_bus_in_time_for_the_return_as_well() {
+    // At 4x, with Normal and Easy already in these towns, Hard's
+    // slower bus lost the return passengers to an existing service.
+    // Every company gets the same offers and sees the same towns.
+    for seed in [11, 13] {
+        let [easy, normal, hard] =
+            play_market(Map::Districts(3), seed, 4, 4, Trial::Approach, seed + 47);
+        for p in [&easy, &normal, &hard] {
+            assert!(
+                p.world.money > 0 && p.world.owed.is_empty() && p.moved > 0,
+                "{seed} {:?} cash {} riders {}",
+                p.level,
+                p.world.money,
+                p.moved
+            );
+        }
+        assert!(
+            hard.moved >= 800
+                && hard.world.money > hard.at_twenty
+                && hard
+                    .world
+                    .lines
+                    .iter()
+                    .filter(|l| l.problems == 0 && !l.vehicles.is_empty())
+                    .count()
+                    >= 2,
+            "{seed} cash {} growth {} riders {}",
+            hard.world.money,
+            hard.world.money - hard.at_twenty,
+            hard.moved
+        );
+    }
+}
+#[test]
+fn start_the_service_that_would_take_longer_to_add_on_credit() {
+    // All four companies can share a garage and still cover the
+    // bus before the final payment. A bus first leaves no time for
+    // a truck and terminal to recover their additional cost.
+    for (level, bank) in [
+        (AiDifficulty::Hard, 5),
+        (AiDifficulty::Normal, 6),
+        (AiDifficulty::Hard, 83),
+        (AiDifficulty::Easy, 6),
+    ] {
+        let p = try_both_markets(level, 48, 0, bank, 4);
+        let w = &p.world;
+        assert!(
+            w.money > 0
+                && w.money > p.at_twenty
+                && p.moved >= 400
+                && p.economy.mill.as_ref().unwrap().total >= 25 * 22,
+            "{level:?}, offers {bank}, receipts {}, riders {}, cargo {}",
+            w.money,
+            p.moved,
+            p.economy.mill.as_ref().unwrap().total
+        );
+        assert_eq!(w.depots.len(), 1);
+        assert_eq!(w.line_modes[0].1, 4);
+        assert_eq!(w.line_modes[1].1, 3);
+        assert_eq!(w.loans_taken, 1);
+    }
+    // With only 5 million for three years the same pairing
+    // would leave Easy's single starter alone too long.
+    let p = try_both_markets(AiDifficulty::Easy, 48, 0, 83, 4);
+    assert_eq!(p.world.line_modes[0].1, 3);
+    assert!(p.moved >= 400 && p.world.money > 0);
+}
+#[test]
+fn compare_two_spokes_with_one_independent_start_before_buying_a_garage() {
+    // At 1x, Easy used to take one bus to the third town then
+    // left the other route to Normal. It can earn fares on both
+    // with three stops and only one garage.
+    let [easy, normal, hard] = play_market(Map::Hills(3), 7, 1, 0, Trial::Approach, 90);
+    for p in [&easy, &normal, &hard] {
+        assert!(
+            p.world.money > 0 && p.world.owed.is_empty() && p.moved > 0,
+            "{:?} balance {} and {} riders",
+            p.level,
+            p.world.money,
+            p.moved
+        );
+    }
+    assert!(easy.world.money > easy.at_twenty && easy.moved >= 900);
+    assert_eq!(easy.world.depots.len(), 1);
+    assert_eq!(easy.world.stations.len(), 3);
+    assert_eq!(
+        easy.world
+            .lines
+            .iter()
+            .filter(|l| l.problems == 0 && !l.vehicles.is_empty())
+            .count(),
+        2
+    );
+    // Hard can run the stronger branch without its partner. Seeing
+    // both roads at the outset changes which end gets the garage.
+    let [_, normal, hard] = play_market(Map::Districts(3), 13, 1, 5, Trial::Approach, 13);
+    assert!(
+        hard.economy.minimum >= 0
+            && hard.world.owed.is_empty()
+            && hard.moved >= 1500
+            && hard.world.money > hard.at_twenty,
+        "min {}, riders {}, cash {}",
+        hard.economy.minimum,
+        hard.moved,
+        hard.world.money
+    );
+    assert_eq!(hard.world.depots.len(), 1);
+    assert!(normal.moved > 0 && normal.world.money > 0);
+}
+#[test]
+fn share_a_bus_garage_in_time_for_the_first_delivery_to_cover_the_truck() {
+    // The operator starts with a 5 million loan for three
+    // years. A second depot delayed the first truck until
+    // year 25 even though the road from the first was open.
+    for speed in [1, 4] {
+        let easy = try_both_markets(AiDifficulty::Easy, 48, 9, 83, speed);
+        assert!(
+            easy.world.money > easy.at_twenty && easy.moved >= 400,
+            "riders {}, cash {}, year 20 {}",
+            easy.moved,
+            easy.world.money,
+            easy.at_twenty
+        );
+        assert_eq!(easy.world.depots.len(), 1);
+        assert!(easy.economy.mill.as_ref().unwrap().total >= 4 * 22);
+        let w = &easy.world;
+        assert!(P::of(w.depots[0].at).flat_distance(P::of(w.industries[0].pos)) > 1_500.);
+    }
+}
+
+#[test]
+fn keep_the_bank_payment_during_a_contested_river_expansion() {
+    // At the fixed start the relief bus used to take the balance
+    // below zero in month 65. When driving from the garage another
+    // route needs its second departure early enough to pay for itself.
+    later_case(Map::River, 15, 4, 1, Trial::Later, 0);
+    later_case(Map::River, 15, 4, 1, Trial::Approach, 0);
+    later_case(Map::River, 15, 1, 4, Trial::Approach, 0);
+}
+
+#[test]
+fn two_towns_can_keep_both_operators_earning_without_a_six_bus_fleet() {
+    // At 1x Hard used to take six buses to serve this one route.
+    // By year 25 Easy had sold its last one. At 4x on the other
+    // draw both kept running but Easy never cleared the deficit.
+    for (seed, bank, speed) in [(4, 51, 1), (13, 13, 4)] {
+        let [easy, normal, hard] =
+            play_market(Map::Districts(2), seed, speed, 0, Trial::Approach, bank);
+        for p in [&easy, &hard] {
+            let w = &p.world;
+            assert!(
+                w.owed.is_empty() && w.money > 0 && w.money > p.at_twenty && p.moved > 400,
+                "{seed} {:?} cash {} from {}, riders {}",
+                p.level,
+                w.money,
+                p.at_twenty,
+                p.moved
+            );
+            assert!(
+                w.lines
+                    .iter()
+                    .any(|l| l.problems == 0 && !l.vehicles.is_empty())
+            );
+        }
+        // There is no third independent corridor. If Normal sits
+        // this one out it should not owe the bank for doing so.
+        if normal.moved == 0 {
+            assert_eq!(normal.world.loans_taken, 0);
+        }
+        assert!(hard.world.money > easy.world.money);
+        if speed == 1 {
+            assert!(easy.moved + hard.moved >= 1_345);
+            assert!(hard.economy.minimum >= 0 && hard.world.money > 6_408_784);
+            assert!(hard.moved >= 800 && hard.world.vehicles.len() <= 3);
+        }
+    }
+}
+
+#[test]
+fn reach_a_third_town_from_the_far_end_of_the_first_route_on_easy() {
+    // At 1x the first service leaves Easy short at year 25 even
+    // running nearly full. Its garage is over 3.5 km from the
+    // interchange. A second bus can reach it before the first
+    // line has a full year's accounts. No new depot is needed.
+    for (speed, turn, bank) in [(1, 2, 92), (4, 1, 148)] {
+        let [easy, normal, hard] =
+            play_market(Map::Hills(4), 9, speed, turn, Trial::Approach, bank);
+        for p in [&easy, &normal, &hard] {
+            assert!(
+                p.world.owed.is_empty()
+                    && p.world.money > 0
+                    && p.world.money > p.at_twenty
+                    && p.moved > 0,
+                "{speed}x {:?}, cash {}, year 20 {}, riders {}",
+                p.level,
+                p.world.money,
+                p.at_twenty,
+                p.moved
+            );
+        }
+        assert_eq!(easy.world.depots.len(), 1);
+        assert_eq!(easy.world.stations.len(), 3);
+        assert_eq!(
+            easy.world
+                .lines
+                .iter()
+                .filter(|l| l.problems == 0 && !l.vehicles.is_empty())
+                .count(),
+            2
+        );
+        let w = &easy.world;
+        let depot = P::of(w.depots[0].at);
+        let stops = &w.lines[1].stops;
+        assert!(stops.iter().any(|id| w.lines[0].stops.contains(id)));
+        let nearest = stops
+            .iter()
+            .map(|id| {
+                let at = w.stations.iter().find(|s| s.id == *id).unwrap().pos;
+                let town = w.town_of(at).unwrap();
+                let centre = w.towns.iter().find(|t| t.id.0 == town).unwrap().pos;
+                depot.flat_distance(P::of(centre))
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(nearest > 3_500.0 && nearest <= 4_500.0, "{nearest}");
+        assert!(easy.moved >= 1000 && hard.world.money > normal.world.money);
+    }
+}
+
+#[test]
+fn the_last_operator_can_hold_both_branches_through_renewal() {
+    // All three companies open and pay their loans. The cheaper bus
+    // left the last operator with 1,128 passengers and behind Normal,
+    // even though the two routes together could pay for faster trips.
+    let [easy, normal, hard] = later_case(Map::Hills(3), 4, 4, 0, Trial::Approach, 139);
+    for p in [&easy, &normal, &hard] {
+        assert!(
+            !p.fleet.is_empty() && p.world.money > 0 && p.world.money > p.at_twenty,
+            "{:?} {} {}",
+            p.level,
+            p.world.money,
+            p.at_twenty
+        );
+    }
+    assert_eq!(hard.world.lines.len(), 2);
+    assert!(hard.moved > 1_128, "{}", hard.moved);
+    assert!(hard.world.money > normal.world.money.max(easy.world.money));
+}
+
+#[test]
+fn easy_can_join_a_busy_two_town_market_after_the_first_operator_has_passengers() {
+    // At ordinary 1960 prices and 1x, Easy used to sit out all
+    // 25 years even with enough riders for two profitable fleets.
+    for (turn, earlier) in [(1, AiDifficulty::Normal), (3, AiDifficulty::Hard)] {
+        let [first, easy] = play_roster(
+            Map::BusyPair,
+            12,
+            1,
+            turn,
+            Trial::Approach,
+            12,
+            [(0, earlier), (1, AiDifficulty::Easy)],
+        );
+        for p in [&first, &easy] {
+            assert!(
+                p.moved >= 900
+                    && !p.fleet.is_empty()
+                    && p.world.owed.is_empty()
+                    && p.economy.minimum >= 0
+                    && p.world.money > 0
+                    && p.world.money > p.at_twenty,
+                "{earlier:?} {:?} moved {} cash {} from {} low {}",
+                p.level,
+                p.moved,
+                p.world.money,
+                p.at_twenty,
+                p.economy.minimum
+            );
+        }
+        assert!(first.world.money > easy.world.money);
+    }
+}
+
+#[test]
+fn keep_a_fare_stream_to_pay_the_garage_after_a_rivals_departure() {
+    // The first operator used to sell its only bus, then pay the
+    // garage with no fares. It is still in the red at year 25.
+    // Test actual receipts and recovery, not just fewer sales.
+    for (seed, speed, bank) in [(13, 1, 13), (6, 4, 53), (10, 4, 57)] {
+        let [easy, normal, hard] =
+            play_market(Map::Districts(2), seed, speed, 0, Trial::Approach, bank);
+        let w = &easy.world;
+        assert!(
+            easy.moved > 275
+                && !easy.fleet.is_empty()
+                && w.owed.is_empty()
+                && w.money > easy.at_twenty
+                && w.money > -2_000_000,
+            "{seed} moved {} cash {} from {}",
+            easy.moved,
+            w.money,
+            easy.at_twenty
+        );
+        assert!(w.lines[0].profit > w.infrastructure.unwrap().annual);
+        assert!(hard.world.money > 0 && hard.world.money > hard.at_twenty);
+        if normal.moved == 0 {
+            assert_eq!(normal.world.loans_taken, 0);
+        }
+    }
+}
+
+#[test]
+fn fares_from_the_last_working_bus_can_clear_the_overdraft() {
+    // Same starting order and offers as the third case above.
+    // Keep the entire forty years of payments, wear and dispatch.
+    let [easy, normal, hard] = play_months::<480, 3>(
+        Map::Districts(2),
+        10,
+        4,
+        0,
+        Trial::Approach,
+        57,
+        [
+            (0, AiDifficulty::Easy),
+            (1, AiDifficulty::Normal),
+            (2, AiDifficulty::Hard),
+        ],
+    );
+    for p in [&easy, &hard] {
+        assert!(
+            p.world.money > 0
+                && p.world.money > p.at_twenty
+                && p.world.owed.is_empty()
+                && !p.fleet.is_empty()
+                && p.moved > 600,
+            "{:?} {} {} from {}",
+            p.level,
+            p.moved,
+            p.world.money,
+            p.at_twenty
+        );
+    }
+    assert_eq!(easy.world.loans_taken, 1);
+    assert!(easy.world.lines[0].profit > easy.world.infrastructure.unwrap().annual);
+    if normal.moved == 0 {
+        assert_eq!(normal.world.loans_taken, 0);
+    }
+}
+
+#[test]
+fn the_quieter_direction_can_keep_the_opening_service_earning() {
+    // All three companies opened here. Easy used to close its
+    // service and lose 3.49 million after carrying just 188 riders.
+    let players = play_market(Map::Hills(3), 5, 1, 0, Trial::Approach, 144);
+    for p in &players {
+        assert!(
+            !p.fleet.is_empty()
+                && p.world.owed.is_empty()
+                && p.world.money > 0
+                && p.world.money > p.at_twenty,
+            "{:?} {} from {}",
+            p.level,
+            p.world.money,
+            p.at_twenty
+        );
+    }
+    let [easy, normal, hard] = players;
+    assert!(easy.moved >= 1_000);
+    assert!(hard.world.money > easy.world.money.max(normal.world.money));
+}
+
+#[test]
+fn operating_profit_keeps_twelve_months_of_bills_even_without_a_line() {
+    let mut p = Company::new(Map::Compact, 0, AiDifficulty::Easy, 0, Instant::now(), None);
+    later(&mut p.world, 0);
+    let book = queues(&p.world, 0);
+    p.world.money = 6_000_000;
+    p.world.owed.push(AiLoan {
+        terms: offer("Small", 6_000_000, 48, 4),
+        remaining: 6_000_000,
+        payment: 130_000,
+        months_left: 48,
+    });
+    p.close_month(&book, 1);
+    assert_eq!(p.world.money, 5_870_000);
+    assert_eq!(p.operating_profit(), 0);
+    p.world.depots.push(AiDepot {
+        file: Text::new(ROAD_DEPOT).unwrap(),
+        at: pos(0.0, 0.0),
+        entrance: None,
+        connected: true,
+    });
+    for month in 2..=13 {
+        p.close_month(&book, month);
+    }
+    assert_eq!(p.operating_profit(), -93_000);
+    assert_eq!(p.world.money, 6_000_000 - 13 * 130_000 - 93_000);
+    p.close_month(&book, 14);
+    assert_eq!(p.operating_profit(), -93_000);
+}
+
+#[test]
+fn keep_the_only_easy_service_earning_through_two_renewals() {
+    // With no rival to take any of these passengers the slower
+    // replacement still lost 60,584 in year 25. Check a second
+    // renewal as well as the first one.
+    for months in [300, 480] {
+        let order = [(0, AiDifficulty::Easy)];
+        let [p] = if months == 300 {
+            play_roster(Map::Hills(2), 14, 4, 0, Trial::Approach, 97, order)
+        } else {
+            play_months::<480, 1>(Map::Hills(2), 14, 4, 0, Trial::Approach, 97, order)
+        };
+        assert!(
+            p.operating_profit() > 0
+                && p.world.money > p.at_twenty
+                && p.world.money > 0
+                && p.world.owed.is_empty()
+                && p.world.loans_taken == 1,
+            "{months} months, cash {}, year 20 {}, operating {}",
+            p.world.money,
+            p.at_twenty,
+            p.operating_profit()
+        );
+        assert_eq!(p.world.replaced.len(), if months == 300 { 1 } else { 2 });
+        assert_eq!(p.fleet.len(), 1);
+        assert!(2 * p.fleet.values().next().unwrap().leg <= YEAR);
+        assert!(p.moved >= if months == 300 { 460 } else { 740 });
+    }
+}
+
+#[test]
+fn serve_the_second_load_before_the_first_bus_needs_replacing() {
+    // Waiting for a spare at the first retirement used to leave
+    // only 111,014 after 25 years, down from 135,342 at year 20.
+    let [p] = play_roster(
+        Map::Hills(2),
+        18,
+        4,
+        0,
+        Trial::Approach,
+        101,
+        [(0, AiDifficulty::Easy)],
+    );
+    assert!(
+        p.world.money > p.at_twenty && p.world.money > 0 && p.operating_profit() > 0,
+        "cash {}, year 20 {}, operating {}",
+        p.world.money,
+        p.at_twenty,
+        p.operating_profit()
+    );
+    assert_eq!(p.world.loans_taken, 1);
+    assert!(p.world.owed.is_empty());
+    assert!(p.moved >= 900, "carried {}", p.moved);
+    assert!(p.fleet.len() >= 2);
+}
+
+#[test]
+fn keep_the_second_departure_available_for_another_town() {
+    // Committing a second bus to Ely–Oak delayed the third
+    // service from second 2,124 to 10,130 on the same loan.
+    let order = [(0, AiDifficulty::Easy)];
+    let [p] = play_months::<13, 1>(Map::Districts(3), 0, 4, 0, Trial::Approach, 47, order);
+    assert_eq!(p.world.loans_taken, 1);
+    assert_eq!(p.world.lines.len(), 2);
+    assert!(p.world.lines.iter().all(|l| l.vehicles.len() == 1));
+    let [p] = play_months::<20, 1>(Map::Districts(3), 0, 4, 0, Trial::Approach, 47, order);
+    assert_eq!(p.world.loans_taken, 1);
+    assert_eq!(p.world.lines.len(), 3);
+    assert!(p.world.lines.iter().all(|l| !l.vehicles.is_empty()));
+    let [p] = play_roster(Map::Districts(3), 0, 4, 0, Trial::Approach, 47, order);
+    assert!(p.economy.minimum > -200_000);
+    assert!(p.world.money > 20_000_000 && p.world.money > p.at_twenty && p.operating_profit() > 0);
+    assert!(p.world.owed.is_empty() && p.moved > 2600);
+}
+
+#[test]
+fn keep_a_paying_departure_when_both_rounds_exceed_a_year() {
+    // At 100% load with six more waiting, downgrading the
+    // bus cost 40 trips by year 25 and left a loss of 35,768
+    // in the last year. It must still manage another renewal.
+    let order = [(0, AiDifficulty::Easy)];
+    let [p] = play_roster(Map::Valley(2), 17, 4, 0, Trial::Approach, 234, order);
+    assert_eq!(p.world.replaced.len(), 1);
+    assert_eq!(p.fleet.len(), 1);
+    let b = p.fleet.values().next().unwrap();
+    assert!(2 * b.leg > YEAR && b.seats >= 10);
+    assert!(p.moved >= 440 && p.world.money > p.at_twenty && p.operating_profit() > 0);
+    assert!(p.world.owed.is_empty() && p.world.money > 0 && p.world.loans_taken == 1);
+    let [p] = play_months::<480, 1>(Map::Valley(2), 17, 4, 0, Trial::Approach, 234, order);
+    assert!(p.world.replaced.len() >= 2 && p.moved >= 700);
+    assert!(p.world.money > 0 && p.world.money > p.at_twenty && p.operating_profit() > 0);
+    assert!(p.world.owed.is_empty() && p.world.loans_taken == 1);
+}
+
+#[test]
+fn put_the_first_garage_at_the_junction_on_a_short_loan() {
+    // An opening at the other end of the road needed two
+    // garages to reach the third town. The second branch first
+    // opened in year 24 and consumed five years of cash growth.
+    let order = [(0, AiDifficulty::Easy)];
+    for speed in [1, 4] {
+        let [p] = play_roster(Map::Valley(3), 15, speed, 0, Trial::Approach, 232, order);
+        assert!(p.world.money > 0 && p.world.money > p.at_twenty && p.operating_profit() > 0);
+        assert_eq!(p.world.loans_taken, 1);
+        assert!(p.world.owed.is_empty());
+        assert_eq!(p.world.depots.len(), 1);
+        assert!(
+            p.world.lines.len() >= 2
+                && p.world.lines.iter().all(|l| !l.vehicles.is_empty())
+                && p.moved > 800
+        );
+    }
 }

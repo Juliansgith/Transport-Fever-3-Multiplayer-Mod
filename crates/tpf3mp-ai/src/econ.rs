@@ -80,6 +80,12 @@ pub(crate) struct Road {
     longest: f64,
 }
 
+/// Journeys per year before limiting the service to its fleet's
+/// capacity. Use the same demand for the fare ceiling and the bid.
+pub(crate) fn passenger_rides(people: f64, share: f64) -> f64 {
+    people.max(0.0) * share.clamp(0.0, 1.0) * LINK_RIDES
+}
+
 impl Road {
     pub(crate) fn new(direct: f64, lengths: [u32; 2]) -> Self {
         let [a, b] = lengths.map(|m| direct.max(f64::from(m) * ROAD_DRIVEN));
@@ -131,7 +137,7 @@ impl Road {
         limit: u32,
         built: f64,
     ) -> Estimate {
-        let rides = people.max(0.0) * share.clamp(0.0, 1.0) * LINK_RIDES;
+        let rides = passenger_rides(people, share);
         // A passenger vehicle can carry riders both ways.
         one_way(
             rides * 0.5,
@@ -275,9 +281,13 @@ fn one_way(
 ) -> Estimate {
     let units = units.max(0.0);
     let a_vehicle = (runs.capacity * runs.rounds(timed)).max(0.001);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let wanted = (units / a_vehicle).ceil().max(1.0) as u32;
-    let vehicles = wanted.min(vehicles_most.max(1));
+    let vehicles = if vehicles_most <= 1 {
+        1
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let wanted = (units / a_vehicle).ceil().max(1.0) as u32;
+        wanted.min(vehicles_most)
+    };
     let carried = units.min(a_vehicle * f64::from(vehicles)) * ways;
     Estimate {
         vehicles,

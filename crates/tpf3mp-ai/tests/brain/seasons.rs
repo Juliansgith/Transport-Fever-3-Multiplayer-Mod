@@ -23,12 +23,23 @@ enum Market {
 }
 
 fn scenario(market: Market, seed: u8) -> World {
+    region(market, seed, 4)
+}
+
+fn region(market: Market, seed: u8, count: usize) -> World {
     let mut w = World::new();
     w.small_towns();
-    add_town(&mut w, 1_900, 2_000, "Oak");
-    add_town(&mut w, 4_200, 2_400, "Ash");
-    for a in 0..4 {
-        for b in 0..4 {
+    let extra = [
+        (1_900, 2_000, "Oak"),
+        (4_200, 2_400, "Ash"),
+        (950, 4_760, "Elm"),
+        (5_350, 4_940, "Ouse"),
+    ];
+    for &(x, y, name) in &extra[..count - 2] {
+        add_town(&mut w, x, y, name);
+    }
+    for a in 0..count {
+        for b in 0..count {
             if a != b {
                 let demand =
                     35 + ((u32::from(seed) * 53 + u32::try_from(17 * a + 29 * b).unwrap()) % 84);
@@ -123,6 +134,15 @@ impl Economy {
                 .expect("purchases an offered bus")
                 .price
         };
+        let truck_price = |model: &str| {
+            w.trucks.as_ref().map_or(25_000, |models| {
+                models
+                    .iter()
+                    .find(|m| m.model.as_str() == model)
+                    .expect("purchases an offered truck")
+                    .price
+            })
+        };
         let price = match &action {
             Action::BuyVehicle(b) if b.consist.len() > 1 => {
                 let cars = u32::try_from(b.consist.len() - 1).unwrap();
@@ -134,7 +154,7 @@ impl Economy {
                 })
             }
             Action::BuyVehicle(b) => Some(if b.consist[0].model.as_str().contains("/truck/") {
-                25_000
+                truck_price(b.consist[0].model.as_str())
             } else {
                 bus_price(b.consist[0].model.as_str())
             }),
@@ -161,7 +181,7 @@ impl Economy {
                 }
                 Some(
                     if replace.consist[0].part.model.as_str().contains("/truck/") {
-                        25_000
+                        truck_price(replace.consist[0].part.model.as_str())
                     } else {
                         bus_price(replace.consist[0].part.model.as_str())
                     },
@@ -201,13 +221,38 @@ impl Economy {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn month(&mut self, w: &mut World, month: u32, seed: u8) {
         self.debit(w);
+        if let Some(i) = &mut w.infrastructure {
+            // Truck terminals pay eleven units, other road stops ten.
+            i.annual = (i64::try_from(w.truck_stations.len()).unwrap()
+                + 10 * i64::try_from(w.stations.len()).unwrap()
+                + 30 * i64::try_from(w.depots.len()).unwrap())
+                * i64::from(i.maintenance_scale);
+            w.money -= (i.annual + 11) / 12;
+            self.minimum = self.minimum.min(w.money);
+        }
+        // A priced truck timetable uses the actual offer throughout,
+        // including idle time, replacement and the empty return.
+        let truck = self.trucks.as_ref().and(w.trucks.as_deref()).map(|models| {
+            let [m] = models else {
+                panic!("one truck specification per timetable")
+            };
+            m
+        });
         if let Some(sales) = self.mill.as_mut() {
             sales.expire(month);
         }
         for vehicle in &mut w.vehicles {
+            if let Some(model) = truck.filter(|m| vehicle.idle && m.model == vehicle.model) {
+                w.money -= (model.running + 11) / 12;
+                self.minimum = self.minimum.min(w.money);
+            }
             vehicle.age += 1;
             vehicle.worn = vehicle.age * 100
-                / if vehicle.model.as_str().contains("/train/") {
+                / if let Some(m) = truck.filter(|m| m.model == vehicle.model) {
+                    u16::try_from(m.lifespan.saturating_mul(12) / YEAR)
+                        .unwrap()
+                        .max(1)
+                } else if vehicle.model.as_str().contains("/train/") {
                     360
                 } else {
                     240
@@ -265,8 +310,8 @@ impl Economy {
             // Early rail instead approximates run 68's 693 s round and
             // 430,000 per year for a train of six. Include a separate
             // 120,750 overhead per line beyond the vehicles' catalogue costs.
-            let (round, demand, seats, maintenance, unit, ways) = match mode {
-                7 if w.passenger_stations > 0 && w.industries.is_empty() => {
+            let (round, demand, seats, maintenance, unit, ways) = match (mode, truck) {
+                (7, _) if w.passenger_stations > 0 && w.industries.is_empty() => {
                     // Both ways carry riders, paid only when they leave
                     // the train. No fare bonus for a feeder. Vary demand,
                     // track speed and dwell independently of the forecast.
@@ -289,7 +334,7 @@ impl Economy {
                         2,
                     )
                 }
-                7 => {
+                (7, _) => {
                     let cars = line
                         .vehicles
                         .iter()
@@ -317,7 +362,22 @@ impl Economy {
                     };
                     (round, 180 + u32::from(seed) * 6, capacity, upkeep, 3.8, 1)
                 }
-                4 => (
+                (4, Some(model)) => {
+                    let road = w.road_map.unwrap();
+                    let metres = road(a.pos(), b.pos()).unwrap() + road(b.pos(), a.pos()).unwrap();
+                    // Drive the actual road at half the posted top speed.
+                    // Keep the 60 s stop time at each end. No detour discount.
+                    let seconds = (metres * 72).div_ceil(10 * model.speed) + 120;
+                    (
+                        seconds,
+                        tb.needs[0].limit,
+                        model.capacity * n,
+                        u32::try_from(model.running).unwrap() * n,
+                        3.8,
+                        1,
+                    )
+                }
+                (4, None) => (
                     200 + (distance * 0.39) as u32,
                     if self.mill.is_some() {
                         tb.needs[0].limit
@@ -355,7 +415,7 @@ impl Economy {
             if mode == 4
                 && let (Some(sales), Some(dispatch)) = (&mut self.mill, &mut self.trucks)
             {
-                let moved = dispatch.receive(line, month, round, tb, sales);
+                let moved = dispatch.receive(line, month, round, tb, sales, seats / n);
                 s.moved += moved;
                 fares = (f64::from(moved) * distance * unit).round() as i64;
             } else {
@@ -383,7 +443,9 @@ impl Economy {
                 }
             }
             line.round = round;
-            let net = fares - i64::from(maintenance.div_ceil(12));
+            let bills = i64::from(maintenance.div_ceil(12));
+            self.minimum = self.minimum.min(w.money - bills);
+            let net = fares - bills;
             s.accounts.push_front((fares, net));
             s.accounts.truncate(12);
             line.income = Some(s.accounts.iter().map(|m| m.0).sum());
@@ -444,6 +506,7 @@ enum Upgrade {
     DropSecondPair,
     PriceShock,
     IndividualTrucks,
+    CompetingTrucks,
     OtherSeats,
 }
 
@@ -468,10 +531,17 @@ fn run_months(
     let trace = std::env::var_os("TPF3MP_AI_TRACE").is_some();
     let id = PlayerId::ai_seat(&RoomId(FixedBytes([seed; 16])), 0);
     let mut brain = Brain::new(id, "Operator", difficulty, None);
-    brain.set_ai_competition(upgrade == Upgrade::OtherSeats);
+    brain.set_ai_competition(matches!(
+        upgrade,
+        Upgrade::OtherSeats | Upgrade::CompetingTrucks
+    ));
     let mut economy = Economy {
         mill: networks::Sales::for_map(&w),
-        trucks: (upgrade == Upgrade::IndividualTrucks).then(networks::Dispatch::default),
+        trucks: matches!(
+            upgrade,
+            Upgrade::IndividualTrucks | Upgrade::CompetingTrucks
+        )
+        .then(networks::Dispatch::default),
         ..Economy::default()
     };
     let start = Instant::now();

@@ -6,6 +6,9 @@ and cover the bank payments along the way. A profitable final year can
 hide an earlier overdraft. A company with several lines may have few
 connections between them.
 
+For the current offline comparison, see [Small-map results after the changes](#small-map-results-after-the-changes).
+The game sessions below predate those changes.
+
 ## Ordinary starts on Steam build 40464
 
 The host created competitive rooms through the game's menus on the
@@ -1308,3 +1311,1451 @@ giving every operator a stronger preference for shorter loans
 improved some final balances but increased overdrafts. The credit
 rules for the opening loan remain unchanged. The simulations
 cannot validate a 25-year company-value ranking in the game.
+
+### Truck purchases during a loan
+
+A new delivery route at the Daventry prices can earn roughly 244,000
+a year after upkeep. Its terminal, depot and truck cost 1,712,108.
+The regression gives a working company 3,250,000 in cash and 20,000
+a month after upkeep from its existing service. With 24 instalments of
+108,334 still due, only 1,129,984 is free by the last payment. Even
+two full years of additional earnings leave a shortfall. The earlier
+planner ordered both buildings. Normal and Hard now wait, and both
+open the same route when cash rises to 4,200,000.
+
+A second check keeps the farm, customer, truck and garage fixed.
+Lengthening the road out of the garage from 1,050 to 4,400 metres
+adds about 345 seconds without cargo at the planner's assumed speed.
+That delays roughly 119,000 of the route's projected revenue.
+Both operators accept the short approach and decline the long one
+at two different stages, before the first route and when expanding.
+The Witney regressions also exercise the short approach where
+supplier and garage share the same street search area.
+These are controlled decisions. They don't establish the outcome
+of a full game with competing freight companies.
+
+## Paying for the first vehicle in a small market
+
+With costs for the 1960 vehicles, the 2.76 km Didcot–Oak test has
+78 and 79 potential travellers in the two directions. At the assumed
+ridership share a 70 km/h ten-seater earns about 70,100 more a year
+than a 50 km/h ten-seater after running costs. The price difference
+is 71,406. At 65 and 66 travellers the advantage falls to about 4,450
+a year, too little to repay it in 3.5 years. Easy buys the faster
+vehicle only in the first case. A one-way report of 157 people does
+not justify the same assumption. These are estimates for choosing
+a bus. The multiplayer tests allocate each actual trip to one company.
+
+### Two towns and one supplier
+
+Start a passenger-oriented company with no cash or buildings. Both
+towns report six shopping and four work destinations. The sole lender
+offers 5 million over 48 months with a 4% fee. A farm produces 42 units
+a year and the town 3,608 m away wants 66. Easy initially built a bus
+loop. Refusing that expense alone left it with no service because the
+freight survey rounded the fleet up to two trucks for 42 units when
+one truck could carry 36.85.
+The extra 5.15 units bring in about 70,600 a year at the quoted distance.
+Running another truck costs 129,943, even before buying it for 779,658.
+A single truck meets the 2,250-second delivery target. Tighten the
+target to 1,100 seconds and the AI refuses both options before building.
+
+The short regression checks the first 400 seconds, including public
+orders, prices, construction and assignment. A separate 25-year replay
+starts from zero again. It charges the quoted 350,000 terminal, 582,450
+depot, 131,200 annual upkeep on those facilities and both the original
+truck and a full-price replacement. It drives the 3,935 and 3,938 m
+roads at half top speed with 60 seconds per stop, first pickup 60 seconds
+after assignment. The simulation caps sales at rolling annual supply
+and demand, credits fares only on delivery and returns empty.
+
+All three difficulties at 1× and 4× delivered 799 units, repaid
+5.2 million and finished with 1.63 to 1.68 million, up from 0.65 to
+0.70 million at year 20. The first receipt came in month 5 to 9.
+The minimum balance was **negative** by 1.57 to 1.63 million. Even
+four complete years at 42 units would leave at most 1.26 million
+after running costs against 1.91 million of capital and interest.
+This case tests recovery through renewal with overdrafts allowed.
+It cannot demonstrate continuous solvency or reproduce the game's
+routing, traffic, changing prices or company-value score.
+
+### What the bank can change on the same road
+
+The original single-company fixture above has just one loan.
+For `the_only_delivery_must_cover_the_bank_after_renewal` start from
+zero again, enable the competing-company policy and keep the truck
+and its one customer. No second firm takes any of the freight. Give
+all three levels the same four offers from the later bank draw for
+seed 6. The four principals in millions are 39, 42, 56 and 8.
+
+The first version of the price comparison favoured 13 years over
+four for Easy. The fee on 39 million is 4.29 million. Easy delivered
+799 units but finished 1.68 million below zero at 1×. Normal had an
+even longer term and finished 3.55 million below zero at 1×. It had
+priced a possible railway from the number of buildings, although
+there was no intercity passenger count.
+
+When one direct delivery is the only known business, the startup
+survey now prices trucks that can carry the actual cargo. With this
+offer list the 8 million loan covers the fleet, terminal and depot
+with a 50% margin, one year of running costs and twelve instalments.
+It takes 173,334 a month, against 277,500 on 39 million, and the term
+fee is 320,000. The truck and its replacement still cost full price.
+
+| Company | Speed | First receipt, month | Lowest cash | Cash after year 25 |
+| --- | ---: | ---: | ---: | ---: |
+| Easy | 1× | 6 | −1,710,859 | 1,508,746 |
+| Easy | 4× | 9 | −1,724,727 | 1,560,167 |
+| Normal | 1× | 6 | −1,689,096 | 1,530,509 |
+| Normal | 4× | 7 | −1,710,859 | 1,530,509 |
+| Hard | 1× | 5 | −1,689,096 | 1,508,746 |
+| Hard | 4× | 5 | −1,689,096 | 1,508,746 |
+
+All six delivered 799 units, repaid 8.32 million and renewed once.
+This still depends on being allowed to operate through a cash deficit.
+With the shorter delivery deadline and no other work, Easy waits
+without signing the loan. A separate test checks that a possible
+passenger railway retains a chance when the delivery can't be made
+and the offer can fund a railway survey.
+
+### Can one delivery pay the bank across different offers?
+
+The previous example had a cheap loan available. The next comparison
+uses 40 different sets of four offers, with the same farm, town and
+truck at 1× and 4×. Run each difficulty both as the only AI and with
+the flag for other AI seats. That flag affects the financing policy.
+This experiment has one truck operator in both cases. No second firm
+takes cargo. Each run starts from zero and lasts 25 years.
+
+Before this change the company already knew how to price a single
+truck, but it could still use a loan meant for a larger network.
+For example, interest on 33 million over nine years cost 2.64 million.
+Easy delivered 799 units at 1× and ended 31,596 below zero without
+replacing the truck. Borrowing 20 million over six years instead
+cost 1.2 million in interest. The company delivered the same cargo,
+bought the replacement for 779,658 and finished with 628,746.
+
+Compare the total fee for **one** known delivery. Leave cash for
+the vehicles and works with a 50% margin, one year of running costs
+and twelve payments. Also check the cash needed until the second
+receipt, including a debit between station and depot construction.
+A separate regression uses a slow truck on the same road. It meets
+the 3,500-second delivery deadline. Its second delivery can come
+after the last payment on a two-year loan. Easy now waits if
+that is the only offer. With six-year funding available it opens
+and delivers.
+
+| Other AI seats | Level | End below zero before → after | Positive after renewal before → after | Mean final cash after |
+| --- | --- | ---: | ---: | ---: |
+| No | Easy | 3 → 3 | 74 → 74 | 1,195,680 |
+| Yes | Easy | 12 → 3 | 61 → 74 | 1,195,680 |
+| No | Normal | 4 → 4 | 76 → 76 | 1,152,655 |
+| Yes | Normal | 32 → 4 | 48 → 76 | 1,152,655 |
+| No | Hard | 4 → 4 | 76 → 76 | 1,150,478 |
+| Yes | Hard | 32 → 4 | 48 → 76 | 1,150,478 |
+
+Each row covers 80 starts. Both variants delivered 799 units in
+every run and repaid the loan. The figures isolate this financing
+change after the earlier truck fixes on this branch.
+
+All 480 still went below zero. The mean minimum improved from
+−2,145,184 to −1,934,407, although 31 individual troughs were
+deeper. The worst ending balance improved from −4,111,596 to
+−181,596. Two sets of offers still charged at least 2.61 million
+in interest. The operator could keep the truck working but could
+not fund its renewal within the test. Six more Easy runs ended
+positive without a replacement. A bank balance alone misses this
+expense.
+
+### When departure times change the result
+
+**Starting on a long route.** On a two-town map the terminals are
+5 km apart. At 4× speed, after the 20-second action gaps and the
+first two fare cycles, the 8 million loan over two years lacks
+enough cash. In the failing test Easy took the loan, delivered
+nothing and lost the 400,000 interest. Rechecking the same budget
+before borrowing selects 24 million over three years. It delivers
+799 passengers, repays 25.2 million and ends the 25th year with
+5,508,857, including growth of 2,376,270 over the final five years.
+The minimum is −1,994,435. At 1× the original offer still fits.
+
+**Adding a bus.** A separate test holds the queue, vehicle and
+920-second round trip fixed. The garage entrance is about 707 m
+from one stop. A bus leaving for the opposite end travels about
+400 seconds longer without earning. A 1.24 million balance can
+cover the nearby departure. At 4× speed the far end must wait.
+It gets its bus when the balance reaches 1.78 million. These
+are cost checks on a working service with supplied accounts.
+
+**A rival already serves the line.** The three-town test uses
+travel draw 17, bank draw 64 and Normal, Hard, Easy in that order
+at 1×. Before changing when Hard checks credit, compare runs with and without wait
+time in Hard's choice of bus. Normal has already started serving
+the three pairs before Hard's first bus reaches the timetable.
+Hard opens the same two lines at the same times. The first is a
+70 km/h ten-seater instead of a 50 km/h ten-seater. It costs
+71,406 more up front and 11,901 more a year.
+
+Hard delivers 944 passengers instead of 373 and ends with
+1,908,090 instead of −3,177,195. Normal still earns, but its final
+balance falls from 13,298,626 to 6,381,936. Easy finds no unserved
+line in either run and stays debt-free. Hard still dips to
+−1,377,691. This case checks recovery against a competitor. It
+does not demonstrate a win over Normal.
+
+### When it is worth borrowing for a second route
+
+Three towns, Easy as the sole AI, travel and bank draw 7 at 1×.
+The usual offer of 5 million costs 200,000 over five years.
+The alternative of 18 million costs 1.44 million over eight years.
+The monthly payment rises from 86,666 to 202,500. The extra time
+helps only if there are routes to invest in.
+
+The town reports show 148 unserved journeys between Didcot and Oak
+and 110 between Ely and Oak. In both cases each direction has enough
+travellers for a bus at the usual share. Each can pay for a bus and
+its own works. The prospective longer term ends within the life of
+the quoted buses. The 5 km road to Ely does not enter the calculation.
+
+| Opening | Lowest balance | Passengers delivered | Balance after year 25 |
+| --- | ---: | ---: | ---: |
+| Five years | −922,858 | 1,924 | 12,046,395 |
+| Eight years | 0 | 2,410 | 17,459,383 |
+
+Both runs repay their loans and operate three services. The low
+balance includes the zero at founding. On the longer loan the last
+five years add 4,829,602, less than the 5,093,602 on the short one.
+The benefit here came earlier. A second test removes a market, gives
+it to a competitor, reduces traffic or offers only one-way demand.
+Those cases retain the ordinary loan.
+
+### When a rival opens during the bank check
+
+These are ordinary zero-cash starts in the offline three-town
+economy. Keep the 1960 catalogue, 1× speed, the same random draw
+for travel and bank offers, and the order Normal, Hard, Easy.
+No driver sees anyone else's intentions. A route appears in the
+public town report once another company assigns a vehicle.
+
+On draw 10, Easy used to sign for 40 million just before the
+last route disappeared. It paid 4.4 million in interest without
+carrying a passenger. On draw 14 it lost 250,000 the same way.
+A second read after a purchase and an assignment can reveal the
+new route before signing. Both times Easy now waits at zero. A
+separate test keeps the route available and requires the AI to
+take the current offer and open the service.
+
+Normal had another problem. It took 126.5 seconds to place the
+next order in the long-loan timing test. A 23-year loan outlasted
+the bus and fell outside the earlier rule for loans above
+40 million. With room for both openings, twelve payments and two
+replacement buses, Normal and Hard can look for another route as
+soon as their ordinary order spacing permits.
+
+| Draw | When Normal checked | Normal after 25 years | Hard after 25 years |
+| --- | --- | ---: | ---: |
+| 10 | Next regular survey | −8,525,275 | 16,023,416 |
+| 10 | Earlier, same loans | 8,545,442 | −554,665 |
+| 10 | Earlier, Hard checked availability again | 7,322,582 | 1,817,635 |
+| 14 | Next regular survey | −1,039,032 | 5,931,111 |
+| 14 | Earlier, same loans | 4,814,519 | −476,715 |
+| 14 | Earlier, Hard checked availability again | 5,246,142 | 2,752,534 |
+
+On draw 10 Hard sees only one free pair after the second check.
+With 92 travellers it estimates 108,730 a year after costs.
+Fourteen more years of that would earn 1,522,220. The additional
+interest on the longer loan is 1.6 million. Switching from 40
+million over 23 years to 35 million over nine years saves that
+fee, but the monthly payment rises from 160,870 to 350,000.
+Hard dips to −2,301,847, deeper than the earlier −874,660.
+With four additional travellers the comparison favours staying
+on the longer loan. On draw 14 the shorter offer is 5 million
+over five years and the low point is −949,162. Both companies
+finish with service, no debt and positive growth in the final
+five years on both draws. That still leaves Easy without customers.
+
+Replaying draw 17 with bank draw 64 after these changes gives
+Hard 1,232 deliveries and 4,703,577 at year 25. Normal finishes
+at 3,775,488. This result includes the change to when the companies
+check the market, unlike the earlier comparison of departure times.
+
+### When Easy's first choice fails
+
+With no local destination counts, the visible district centres still give
+a useful upper bound on ticket revenue. On the compact map a 430 m shuttle
+cannot even cover its bills with full buses in both directions. Buying
+a garage for it left Easy 697,540 below zero after 25 years in the first
+failing case. Pricing two branches together, then still adding the shuttle
+from the shared garage, ended at +183,884 but lost 117,041 in the last
+five years. Checking the cost of the stops even at a paid-for garage
+left +559,278 with 258,353 earned in those five years. The two routes
+reached Didcot and Ash from Oak. All six start orders, speeds and bank
+combinations in the regression finished positive and growing. Each
+went below zero at some point.
+
+A separate problem appears when two operators build at the same time.
+At 4× speed, seed 2, order 2, bank offset 47, Easy and Normal dispatched
+on Oak–Ash at game seconds 932 and 938. Neither could see the other
+service before buying. Easy sold its last bus after 54 delivered riders
+and ended at −5,678,169. Letting a bus that previously paid wait one
+round for its next fare, under the same conditions as Normal and Hard,
+produced 951 deliveries, +139,025 at year 25 and +470,406 in the last
+five years. The low point was still −2,253,328. With the more expensive
+bank draw at offset 0 the same change improved −9,942,501 to −2,738,451.
+The business was growing again but had paid 4,290,000 in interest.
+The extra round does not make every loan sustainable.
+
+### Hard as the third operator
+
+On the three-town map, seed 7, order 0, the other companies were
+already running on all three pairs. At 1× and bank offset 0, Hard's
+one service between Didcot and Ely carried just 121 riders in total.
+After the buses were gone the stops and garage still cost money.
+The operator ended at −3,271,230. The second branch to Oak,
+from the existing garage and a shared stop in Ely, took the company
+to 727 deliveries, +2,930,516 and +1,843,662 in the last five years.
+The minimum balance was −807,838. Normal earned less with a rival
+on the second route and still finished ahead of Hard. At 4× both
+runs lost money. Additional competition does not guarantee a
+lasting share of the market.
+
+A separate quotation test holds the demand and the depot fixed.
+Half of 90 unserved trips over 3.69 km estimates 152,068 in annual
+sales. After 68,731 in running and stop costs, the eight-seater
+covers its 226,386 purchase price in under three years. The usual
+express would need around 191,000 a year. The slower bus still
+has to drive 3.43 km from its depot. Accounting for that delay,
+one stop and the first bill, five years leave a shortfall at the
+last payment and six are sufficient.
+
+### Bills between purchase and assignment
+
+The report used to price a relief bus can precede both commands.
+The old comparison allowed for the drive to the first stop and
+the first paid leg but missed the delay before assignment.
+At 4× Easy bought a 354,390 bus with only 598,305 in the account.
+The extra debit before its first receipt brings the budget
+to 598,306. The same test for each level uses its own action
+interval, a 2.1 km drive from the garage at a nominal 70 km/h
+and a measured round of 700, 750 or 780 game seconds. All three
+can afford the bus with six months of bills at 1×. At 4× they
+need seven months and now wait even one unit below that amount.
+
+### Two buyers for one supplier
+
+A second town can need the farm's output without making a second
+profitable route possible. Even selling the full 42 units over
+1,392 m at 3.8 per metre pays only 222,163, below the 261,143
+in annual costs. The other delivery over 3,608 m can support
+the truck. Listing the nearer buyer first used to bypass the
+check for a single source of income. At 1× Easy took 39 million,
+paid back 43.29 million and finished at −1,681,596.
+
+With the same four offers from bank draw 6, all three levels
+now took 8 million at both 1× and 4×. Each delivered at least
+550 units, paid 8.32 million, replaced the truck once and ended
+year 25 with positive cash. These runs enable the competition
+policy and use one fleet and one supply ledger. In a separate
+test with the distant order capped at 12 units and too few
+passengers to start a railway, all three waited without taking
+a loan, then bought a truck when that order grew.
+
+### When a freight loan would buy an empty shuttle
+
+The missing-count test also runs before the first loan. With 50
+residents per town and no supplier, Easy used to take 5 million
+and dispatch a bus whose fares could never cover its bills.
+Checking only the loan left a second failure. Once the farm opened
+the same operator borrowed against a delivery but still bought
+the bus. Repeating the same test at the construction decision
+kept the company debt-free until the farm opened, then it took
+8 million and sent the truck. This works with and without another
+AI company configured. At lower facility prices a 500-person
+town can support a shuttle and a 50-person town still cannot.
+That comparison checks the opening decision only.
+
+### When a short loan saves more than the extra years could earn
+
+On the three-town map with bank draw 5, order 4, Normal opens
+first. Easy finds one free pair. By the time Hard arrives every
+pair has a service. A loan of 40 million over eleven years at
+9% costs 3.6 million in interest. One of 8 million over three
+years at 4% costs 320,000. The extra eight years would need
+410,000 a year to offset the fee difference.
+
+At 1× Easy improved from −1,909,556 to +319,504. Hard went from
+−1,461,065 to +2,062,531. With the smaller loan, all three delivered over 600 passengers,
+repaid their loans and ended year 25 with more cash than at
+year 20 at both clock speeds. The short loan still involves
+a temporary overdraft. In a separate quotation test two strong
+starter services can support the longer term.
+
+### Give the bus left on the line a chance to pay its own way
+
+In the two-bus example each bus costs 59,065 a year to run.
+With 66,177 in fares the annual result reads −51,953, even just
+after selling the first bus. The same fares would pay for one
+bus with 7,112 left over before fixed costs. With a 700-second
+round the remaining bus gets one more trip. A continued loss
+at seven months still closes the line. A broken service, another
+vehicle or an unpriced model cannot use this grace period.
+
+On the three-town map with demand 16, bank 63, order 3 and 4×,
+Hard ended with 12,279,350 in place of 8,310,300. It carried
+2,241 people in place of 1,920. Easy carried 966 in place of
+1,233 and its closing cash fell from 6,693,189 to 3,922,416.
+Across the 480 three-town starts Hard still led in 342.
+Easy lost two positive finishes and Normal gained two. This
+corrects a reason to close too soon. It does not rescue a line
+that keeps losing its riders.
+
+### Check demand for a second bus after opening day
+
+At 4×, demand 17, bank 17 and order 2, Normal opened two
+intercity routes. On Hard's first route a 60% average load,
+14 waiting and a reported profit of 166,296 triggered another
+bus in month 25. The queue disappeared. Hard cut back both
+services and eventually closed both after just 126 paid trips,
+ending at −6,960,730. Allowing time for two rounds on a partially
+filled starter bus gave 982 paid trips and a balance of 3,274,269.
+Normal earned 4,296,919. Easy waited without a loan. Hard still
+dipped to −2,151,386. With bank 64 Hard also kept service and
+finished above year 20 at both clock speeds.
+
+In the 480 three-town starts this saved four negative finishes on
+Hard, but also cost it three outright leads. Waiting on every new
+line cost eight leads. The narrower check leaves full buses and
+larger networks alone. A separate 555-second route tests the
+threshold at nine and ten months, both sides of the load limit,
+and the same company outside competition or without debt.
+
+### When Easy can only put one bus to work
+
+As the only AI with a fast clock, Easy could be restricted to a
+single bus while pricing models as if it could send a second one.
+With 198 prospective travellers between Ely and Oak the 50 km/h
+bus cost 282,984 and forecast 124,081 a year. For another 71,406,
+the 70 km/h bus forecast 223,594. On a two-year loan of 9 million
+at 3% the bank takes 386,250 a month.
+
+On the three-town map with demand 11, bank 58 and 4×, the slower
+bus carried 505 people with 39 still waiting in year 25. Easy
+ended with 25,894 on one line. The faster opening reached three
+routes, 1,442 people and 7,070,892. Its low point improved from
+−1,405,099 to −1,344,807. At normal speed the staggered pair of
+cheaper buses is still available.
+
+On four towns with demand and bank 10 at 4×, the first version
+of that change left Easy with 33 waiting on Oak to Ash at renewal.
+It replaced the only bus with a smaller, slower model. Its last
+five years lost 27,456. Didcot also had two strong alternatives
+between 4 and 6 km. Both could start from the same garage. Letting
+the better offer compete for the opening, with no other AI in the
+room, got six lines and 3,443 paid trips. Easy ended at 21,591,741
+after dipping to −2,452,896. With only three towns there is only
+one long link. Starting nearby still yields 1,711 trips.
+
+A longer drive can also be unaffordable. For demand 7 and bank 54
+at 4×, rejecting an unaffordable favourite only after asking for
+the road took 732 game seconds from borrowing to dispatch. Checking
+the direct journey against the repayment reserve first puts the
+affordable bus on the road within five game months. The actual
+road still has to pass both ways. Across 1,200 starts as the only
+AI on two through six towns all companies had passengers, service
+in operation, no debt, positive cash and growth from year 20 to 25.
+A two-year loan can still run out long before the business recovers.
+
+### Two routes must also pay for their shared works
+
+In the three-town fixture with only one bus model, Oak, Didcot and
+Ely each publish six shopping trips and four work trips within
+town. Neither local services nor an independent intercity start
+can cover the investment. Each branch considered separately could
+justify a bus and an outer stop. With 80 potential travellers on
+one arm and 60 on the other, that left too little for the central
+stop and garage. All difficulties still borrowed eight million
+and built nothing. In contrast, with 58 each way on one arm and
+35 each way on the other, the branches can cover the common
+costs. Easy used to take the loan even when it would skip that
+opening as the sole AI. The first 25-year replay finished on
+−400,000, exactly the loan fee, with no passenger carried.
+
+The bank check and the building decision now use the same joint
+quote. On a smaller offer the second branch used to wait for the
+first one's accounts. The sole Easy operator can now check that
+specific branch again on its next turn, under the usual cash,
+road, competition and transfer checks. It can choose a four
+million, 13-year loan at 3% when a five million, four-year loan
+at 4% fails. With no suitable offer or too few riders it leaves
+the loan alone. A road closure or an expensive construction quote
+can still stop a project after borrowing.
+
+On the first working pair Easy sometimes dipped at the final loan
+payment. A stop within walking distance of another active district
+as well as homes helped. Doing this on every Easy project hurt
+other operators on three-town starts and increased Easy losses
+on four-town starts. Easy uses this preference when sharing or
+reusing a garage. No extra passengers are credited for coverage.
+The offline ledger pays by the distance between stops, so changed
+fares and departures can account for the difference without proving
+any improvement in actual passenger catchment.
+
+With the eight million, 12-year loan at 5%, both buses driving
+from the actual garage, 20 trip timings and both 1× and 4×,
+all 40 sole Easy runs stayed nonnegative and ended year 25 with
+two active, profitable services, one garage and no debt. The
+smallest final balance was 2,161,864. All grew after year 20
+and delivered at least 1,000 passengers. This is a fixed example
+of a workable pair. Its loan, vehicle and district data are
+specific to the example.
+
+### Fares still on board
+
+The alternate small region moves the towns and their district
+centres, streets and kerbs together. It also changes intercity
+demand and the bank draw. Keep the service timing and the local
+population on the original seed. Rebuilding each street's midpoint
+matters since the stop gets built at the kerb. Earlier experimental
+runs that moved just the endpoints were discarded.
+
+In Hills with two towns, travel seed 6 and bank 145, the lowest
+total fee on offer was three million. At 1× Easy grew to two
+buses. At 4× its first bus made far fewer trips. With 86 potential
+travellers and a direct distance near 4,578 m, ten seats at 50
+and at 70 km/h both look profitable. The slower model has the
+better return over 3.5 years if every ticket is paid by then. But
+the time between payments is about 0.50 years for one and 0.37
+for the other. When restricted to one bus as the sole AI, Easy
+allows for the final leg's fares to be outstanding. Each quote
+still has to pay for itself on the same demand.
+
+The 4× service went from 477 deliveries and a deficit of 1,131,020
+to 584 deliveries and 48,752 in cash at year 25. It still went
+3.42 million overdrawn. The activity test requires passengers
+delivered, a positive balance, no loan outstanding and growth over
+years 20 to 25 at both speeds.
+
+### Competition for the first departure
+
+In Hills with four towns, trip seed 0, order Normal, Hard, Easy,
+at 4×, Easy started a bus from Ely to Ash. Hard had also seen an
+unserved pair. Hard left at second 1,018 and Easy at 1,043.
+Easy finally picked up ten people at second 2,038 and sold the bus
+before they got off. Vehicle age included the opening delay and
+the trip from the depot. Zero reported load can mean unknown.
+One extra round saved the trip, but neither bank 83 nor 139 gave
+a positive closing balance from that route alone. Varying dispatch
+time by a fixed offset did not resolve both. No such delay was
+added.
+
+Count the passenger stops visible at each town before choosing
+between still-unserved pairs. Ely already had two rival calls.
+Oak and Ash each had one. Easy then chose Oak to Ash and delivered
+791 and 1,379 people with the two sets of bank offers. Cash reached
+746,010 and 3,931,844 respectively. It was still below zero at some
+point in both. The change affected the order of eligible bids. It gave the
+company no extra customers or higher fares.
+
+### A second chance to earn before the bank is paid
+
+On Compact at 4×, travel and bank 0, Normal, Easy, Hard in that
+order, Easy entered after two services had opened. It picked
+Didcot to Oak at second 812. By its next expansion at 1,378,
+Normal had already claimed Oak to Ash. A single garage with two
+bus lines delivered just 582 people and lost 2,962,805 over the
+25 years. On the next available turn after assignment, look for a
+second service when the towns already have at least two rival
+passenger stops between them. The same loan still has to cover
+two services and a year of instalments. Easy assigned the second
+bus at 1,132 and carried 1,208 passengers in total. The worst
+balance rose from −3,111,046 to −1,735,962. Cash at year 25 was
+930,548, up 585,879 since year 20. Both rivals also grew over
+those five years. A faster survey still leaves 20 real seconds
+between orders.
+
+A longer ride can also be the better opening. Count only long
+bids with both directions busy, ordinary fare and enough time for
+the bus to return within one game year. When the total interest
+is within the two-service budget, a lead of at least 50% over
+the local bid lets Easy take that opening. In Districts with three
+towns at 1×, seed and bank 18, Easy started first. It went from
+898 passengers to 572 and from −636,335 to 748,001. Fares depend
+on the distance travelled. Normal and Hard finished with 720,152
+and 921,096. Hard previously ran out of business on the long
+corridor at a cost of 3,839,696 overall.
+
+An existing test caught a problem on the same layout with bank
+and demand 7. The long route ended with 1,130,429, but lost
+43,425 in the final five years. The first express ran full at
+the end of year 15. Easy replaced it with a smaller, slower model.
+Price the seats at risk on a competing one-bus service as well.
+Keeping the express brought in enough to finish with 2,559,253,
+up 752,145 over the last five years. Easy delivered 528 passengers
+instead of 430. A separate price test verifies that Easy can still
+wait for cash or switch down when the light bus will do.
+
+### Keeping the second route in service
+
+On Hills with three towns, seed 13 and bank 152 at 4×, Normal
+already served both corridors. Hard entered last and competed
+with a light bus on its second route. It kept only one service,
+delivered 564 people and finished with 277,250. On a second route
+connecting with its first while still repaying the bank, Hard
+compares the wait for a missed departure in each direction.
+This prices the proposed service from its own timetable. It cannot
+read when the other operator plans to send a vehicle. Only direct
+riders can justify the cost. The express kept both routes running.
+
+That change alone left Normal with 3,929,504, down 4,163 over the
+last five years. Two express buses on its Ely to Didcot route
+were due for renewal less than two years apart. Each carried
+ten people. At 77% load they needed 15.4 seats per old round.
+The cheaper replacement supplied about 5.88 in the same time
+including the stops. A first downgrade would still leave enough
+seats. After both, about 3.63 paying seats per round would be at
+risk. One express could protect those seats. Count the additional
+risk only after the second bus comes due, up to 3.5 years from
+today. Cap the value at receipts per occupied seat and the normal
+fare. Require enough to cover the full premium and running costs.
+
+With both changes, Normal renewed the first of those two buses as
+an express and the second as a light bus. It ended with 6,351,770.
+Hard carried 989 people and had 3,413,895. Easy had 5,479,372.
+All three grew from year 20 to year 25. The order here is still
+Normal, Easy, Hard by cash. Keeping a viable service is easier than
+winning from the last seat.
+
+### Where to put the first garage on a shared route
+
+In Hills with three towns, seed 14, 4× and order Normal, Easy,
+Hard, Hard could pay for a slower model between Ely and Oak.
+The 70 km/h bus needed 101,254 a year to recover its price in
+3.5 years. Half the unmet demand suggested just 95,775. With
+no clear lead on the next branch, both garage sites looked
+equally good. Only one could reach Didcot within 3.5 km.
+
+Count the other towns within reach with outstanding journeys
+before ruling out services that cannot yet start by themselves.
+This breaks the tie on that first garage. The next bus needs
+the same fare evidence and a checked road from the garage.
+With bank 97, Hard went from 291 deliveries and −1,989,984
+to 853 deliveries and 1,577,864. On bank 153 it went from
+323 and −3,478,752 to 936 and 545,374. Normal still earned
+money. Easy was growing but over a million below zero at year
+25 on both bank draws. A better placement for one operator
+can leave fewer riders for another.
+
+### Enough seats but fewer departures
+
+Two 53 million loans on Compact came due after all the opening
+buses needed renewal. Both runs were at 4×. On seed 0, bank 47,
+Normal, Easy, Hard in order, Hard's ten-seat bus between Ash
+and Didcot ran at 47% load. Eight seats would have been plenty.
+But the round would take about 1,281 seconds instead of 952,
+cutting departures by 25.7%. The year's receipts were 331,702.
+At the ordinary fare for 4.7 occupied seats the estimate is
+capped at about 252,000. Losing 25.7% of that would cost about
+64,650 per year. Keeping the express costs about 57,907 more
+per year including recovery of the purchase premium in 3.5 years.
+This is a risk estimate. Individual passengers do not have a
+published probability of taking another service.
+
+Keeping the frequency on this one-bus line took Hard from 1,436
+deliveries and −264,288 to 1,558 and 2,432,987. With demand 16,
+bank 63 and Hard second, the result went from 1,633 and −489,329
+to 1,775 and 1,285,412. Both other companies finished positive
+and growing in both starts. Hard still went 608,438 below zero
+on the second. In the separate replacement test removing facility
+bills makes early repayment attractive. With the debt already
+paid, Hard takes the cheaper bus.
+
+### When the loan outlasts the first bus
+
+The small-market bank test offers nine million for four years
+at 4% or 40 million for 23 years at 11%. Total interest goes
+from 360,000 to 4.4 million. The tempting part of the second
+offer is the time to earn it. The quoted bus lasts 15 years.
+On three towns with two free corridors, Easy checks whether
+the first route alone can close the gap by the first renewal.
+Normal checks both if it already sees competition. Even with
+a 53 million alternative in that case, it chose the short loan.
+Change the lifespan to 25 years and both take the long offer.
+
+Shortening every comparison was too aggressive. If both fees
+exceed the budget for two starts, comparing through renewal
+can favour a loan costing 2.8 million in fees that gives the
+company much less time to earn it. Keep the full-term test for
+that choice. Nor did a shorter forecast help Hard. In one
+four-town comparison its temporary deficits went from 86 to
+126 out of 480 with no reduction in closing losses. A smaller
+fee and a better minimum balance are different objectives.
+
+### The last working bus
+
+In Districts with three towns, travel 7, bank 54 and start
+order Easy, Normal, Hard at 1×, Hard began on a 24 million
+three-year loan. When its only bus reached 90% wear there was
+307,458 in the account. The same express cost 354,390.
+With the slower model it later lost its traffic, closed the line
+and took a new 49 million loan over 24 years at 11%. The idle
+garage and stops still cost 155,000 per year. The balance of
+45,074,140 at the end of the run included 45,597,220 still owed.
+
+Applying the route exclusions at the bank removed that second
+loan. The company still closed, with −148,780 at year 25.
+A separate test keeps the garage and stops, makes a different
+route available and checks that all three levels can borrow for
+it. It has to pay for the old facilities too. The new bus reuses
+the garage and one stop.
+
+Hard had no other vehicle or debt and its annual earnings after
+upkeep were positive. It could wait for fares before giving up
+the express. With this change the company kept one bus running
+and delivered 504 people. Its final balance of 1,519,298 was
+583,843 above year 20. Easy lost some traffic and finished with
+1,436,364. All three were growing, but only Normal avoided a
+temporary overdraft. On the same start at 4×, Easy was only
+10,710 ahead of year 20 at the finish. The separate replacement
+test forces both an intervening payment and a bus reaching 100%
+wear without another payment.
+
+### When one line cannot pay the bank
+
+On a three-town map a cautious operator can have a paying bus
+and nowhere else to go. In the staged test, another company
+carries 10 of 136 people in each direction on a 5 km route.
+Easy could reuse its transfer stop and garage. One third of
+the remainder gives 84 prospects, worth 384,720 a year at a
+40% share before capacity limits. After 59,065 to run the bus
+and 31,000 for the new stop, this covers the required annual
+return of 101,254 on a 354,390 bus. With 71 instead of 136
+people each way, the ceiling drops to 96,188 after those bills
+when keeping the fractional share of 122 prospects.
+The second case passes the gap test but cannot pay for the bus.
+A separate control offers an unserved branch and checks which
+town gets the service.
+
+In the 25-year replay with district reports, draw 8 for both
+demand and offers, Hard, Easy and Normal acted in that order.
+Easy previously ended 1,151,617 below zero at 1×. With the new
+branch it carried 929 riders and finished with 922,303, including
+681,586 gained in its last five years. At 4× it carried 838 and
+ended with 198,387 after dropping one route. Hard finished above
+15 million at both speeds. Normal never borrowed or started.
+The shifted layout with demand draw 7 and offer draw 146 also
+ended in profit for both active companies at both speeds. Easy
+still went overdrawn in all four starts.
+
+### Planning cost on a dense map
+
+The offline `dense_passenger_survey` measures Hard's time in
+`Brain::answered` until the first borrowing decision, or with
+15 million available, the first road request. It excludes
+preparing replies and checking real streets. Each figure is
+the median of five runs of 31 fresh decisions with the AI
+crate optimized, on the same PC. Times are in microseconds.
+
+| Towns | Bus models | Loan before | Loan after | Road before | Road after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 8 | 35.2 | 33.6 | 81.7 | 80.4 |
+| 160 | 48 | 1,149.3 | 423.7 | 2,374.6 | 1,208.3 |
+
+For a given bus, carrying every expected passenger with one
+vehicle bounds the return from above. After a funded quote,
+a model that cannot beat it even on this basis needs no full
+timetable. The loan forecast preserves ties because two models
+with the same margin can have different capital costs. An
+estimate limited to one vehicle also needs no fleet rounding.
+The small survey results overlap across repetitions. These
+measurements do not predict frame rates.
+
+An experiment advancing the offline clock straight to the
+next decision, departure or month end matched the orders,
+times and accounts across 96 scenarios at 1× and 4×. Across
+two batches the ordinary clock took 93.7 s against 92.8 s for
+the shortcut, with the faster method differing by batch. The
+committed replay keeps its usual clock.
+
+### One corridor, three bank decisions
+
+On the 5 km two-town start with demand and offer draws both
+5, Easy originally paid 3.6 million in interest. Its short-loan
+comparison had excluded the only route it was willing to build,
+because it lay outside its usual 4 km range. The 8 million
+three-year loan costs 320,000. Even eight extra years at the
+full express margin of 241,043 cannot earn the difference of
+3.28 million. The shorter loan still has to finance a year of
+instalments and pass the wait for the first fares.
+
+With Easy acting first at 4× it had ended 610,743 below zero.
+Changing just the financing broke Hard's business when the two
+shared the route. Two further checks matter here.
+
+- With 139 unserved travellers Hard's forecast was half the
+  remainder. Cutting 69.5 down to 69 before applying the 40%
+  share loses 2,290 of yearly fares. That put the express
+  3,062.50 short of recovering the 1,073,590 opening in 10.5
+  years. At 69.5 the margin is 20,982.50 above the same test.
+  The control with 138 travellers still buys the cheaper bus.
+- Keeping the express at renewal also mattered. A separate
+  measured-round test uses ten seats every 1,130 seconds and
+  55% load. Eight seats every 1,530 seconds can still carry
+  the riders, but now a passenger just missing a bus could
+  wait over a year. On 250,000 in receipts, the income exposed
+  by the frequency cut is about 65,400 a year, enough to
+  cover the 57,907 annual premium. The controls include a
+  quicker alternative and incomplete coverage of site costs.
+
+With both changes Easy ended with 667,707 and Hard with 2,194,168,
+both free of debt and ahead of year 20. Both had been overdrawn.
+Normal found no viable route and stayed out without borrowing.
+Moving Hard's first garage to the side without a recorded rider
+also worked in this example. Across 480 starts it cost Hard 92
+positive first places on the same layout. That change was discarded.
+
+On the shifted two-town layout with demand draw 6 and offers 145,
+neither rival ever opened. Even in a room with other companies
+Easy still has to wait to collect the last leg's fares. Counting
+those receipts as outstanding changed the bus it chose. At 4×,
+477 passengers and a loss of 1,131,020 became 584 passengers and
+a balance of 48,752. At 1× it finished with 183,045. Both results
+are fragile. The low at 4× was −3,420,375.
+
+For Hard and Normal, the single route in draw 3 with offers 50
+cannot reasonably carry the usual 56 million loan at 10% over
+23 years. At 1×, acting first, Hard delivered the same 590 people
+after switching to 7 million at 3% over three years. Cash went
+from −938,250 to 4,097,360. Even the smaller loan left it 973,425
+overdrawn at its lowest. On draw 4 with offers 4, both directions
+could already fill a second bus past Hard's expansion threshold.
+Keeping the ordinary comparison there avoided an overdraft at
+both speeds. No extra bus is ordered on the strength of the forecast.
+
+### When a relief bus is slower than the one in service
+
+A controlled 4× replay uses a full bus on a 920-second round
+and a queue of 38. The 70 km/h model is no longer for sale.
+An 86-second order and 102-second drive to the first stop are
+followed by a 460-second passenger leg on the old timetable.
+Allowing 130 seconds for stops per round, the 50 km/h model
+needs (920 − 130) × 70 / 50 + 130 = 1,236 seconds per round.
+Its first fare takes 618 seconds from the stop. With 121.75
+seconds per month, the wait goes from six to seven months
+rounded up. The balance has to cover the debit on arrival too.
+
+Easy bought the slower bus with 1,210,000 in hand. The new
+reserve prevents that purchase. It still buys with 1,375,000
+or at the lower balance if both buses run at 50 km/h. This
+tests the offer and the timing of the bills. It does not show
+how much the vehicle will earn in the game.
+
+### Return departures on a contested link
+
+In a three-company market the seats offered on a longer round
+can be cheap but the riders can leave before the next departure.
+Compare the same bids with and without a separate allowance for
+the return wait on Hard's first two lines while servicing a loan.
+The allowance applies to its choice of bus on an already served
+route. It changes no fares or passenger counts.
+
+On the three-town layout, draw 11, offer draw 58, 4× and order
+Normal, Easy, Hard, two buses dispatched at seconds 1,040 and
+1,064 in both runs. The 70 km/h pair served 894 passengers against
+546 at 50 km/h. Hard's balance at year 25 rose from −575,079 to
+3,836,470. The lowest balance rose from −2,654,926 to −1,745,698.
+Easy finished above 330,000 and Normal above 1.5 million.
+
+The isolated comparison covers 480 rooms per layout. With
+three towns Hard gained seven first places on the regular map
+and thirteen on the hills. Eighteen of those twenty gains came
+from the last seat. Hard ended negative in five fewer rooms.
+Passengers can only pay one company for a trip. In these rooms
+the count of negative finishes rose by six each for Normal and
+Easy. The two-town and four-town trials without local counts
+and both river trials were unchanged. Further comparisons below
+include changes to the first routes themselves.
+
+### When a bus and a truck could share the opening garage
+
+The offline trial `deliver_goods_or_carry_people_as_their_markets_change`
+starts one company with no cash, no works and no vehicles. Two towns
+5 km apart report 0, 36, 48, 72 or 96 potential passengers each way.
+At each level, six traffic and driver draws, four independent lists
+of 1960 bank offers, two speeds and five markets give 240 accounts.
+The two towns also have ten local trips apiece. A supplier makes
+42 planks a year for an order of 66, with a 3,608 m paid leg.
+The test charges actual purchase prices in the fixture, empty
+returns, both kinds of facility and vehicle running costs. Both
+services have to drive from their actual garage. One passenger can
+pay once and the sales ledger pays only for accepted cargo.
+There are no competing companies or growing towns in this test.
+
+Use the same 25-year replay with the planner at `8aac27ac` and the
+revised planner. A growing balance is positive, free of debt and
+higher than the year 20 balance net of principal. The minimum
+includes the monthly debit before receipts. A negative month
+counts only when the month ends below zero.
+
+| Level | Positive at 25 | Positive and growing | Dipped below zero | Negative months across all runs | Mean end cash, millions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Easy | 0 → 240 | 0 → 240 | 240 → 220 | 62,940 → 17,279 | −9.12 → 6.03 |
+| Normal | 240 → 240 | 238 → 240 | 216 → 215 | 16,835 → 14,930 | 6.60 → 7.62 |
+| Hard | 240 → 240 | 240 → 240 | 216 → 216 | 16,791 → 14,471 | 6.69 → 7.79 |
+
+Easy used to build local buses in both towns even at ten trips
+a year. Now it can start with the paying delivery. At 48 people,
+draw 0, offer draw 6 and 4× it delivered 800 units and carried
+510 passengers, ending with 7,118,995 after a low of −1,585,665.
+At the same demand and speed on offer draw 5, Hard dispatched
+its truck at second 57 and its bus at 121. It finished with
+7,631,398 against 4,346,753 in the control. Its months
+below zero fell from 97 to 54.
+
+There is a limit to what the first truck can cover. Even 42
+units paid in full would bring 575,837 per year before 131,200 in
+facility costs and 129,943 for the truck. Opening costs 1,712,108.
+The best of these 16 loan offers for that idealised operation still
+leaves a gap above 630,000 by the final payment, even before late
+receipts or replacement. This test permits an overdraft as in the
+earlier road trials. Positive cash at year 25 does not imply the
+operator could survive a bank that stopped service on the first
+negative balance.
+
+On the 20 million loan over eight years at 8%, even the last
+replacement can be close. At 4×, draw 19, with no intercity
+passengers, two ordinary depot quotes used to end the search
+on a street 258 m from the supplier. Pricing the closest eligible
+street too gets the truck to the supplier from 142 m along the
+road. The last delivery arrives a month earlier. Replacing the
+truck after keeping a year's bills leaves 293,745 by year 25.
+
+The last five Easy starts that lost ground after year 20 were
+saving for a second garage despite having a usable road from
+the first one. In the 48-passenger market with draw 9, loan
+draw 83 at 4×, reusing the bus garage moved the first truck
+from second 35,902 to 29,090. Cash at year 25 rose from 872,780
+to 2,839,684. The final five years went from a loss of 795,234
+to a gain of 2,334,718. At 1× the same change took the balance
+from 720,212 to 2,769,097. The minimum cash in all 720 starts
+was unchanged by this particular extension. All three levels
+still reject a missing road, a drive beyond 4.5 km, or a garage
+for another mode.
+
+### When two routes fit the same garage
+
+In the small competitive markets, a profitable single route
+can leave a good second connection on the wrong side of town.
+Compare one route with a two-branch opening before committing
+to either. Keep the same interest bill, reserve and construction
+checks as for the independent route. If a rival has served the
+other branch in the meantime, the second purchase can still fail.
+
+In the 1× three-town Hills trial with traffic draw 7, offer
+draw 90 and order 0, Easy used to carry 548 riders and finish
+3.16 million in the red. With the shared garage it carried
+1,089 riders on two routes through three stops. All three
+companies paid off the bank and ended positive. Easy finished
+with 2.12 million, though the low point was still −1.06 million.
+In the three-town Districts trial at 1×, draw 13, offer draw
+13 and order 5, Hard carried 1,825 riders instead of 1,082
+and ended with 13.09 million instead of 4.54 million. It
+avoided the previous 0.51 million overdraft.
+
+These two starts are regression examples. Across all 480
+three-town Districts trials the change alone added four Hard
+first places by positive cash, with five fewer Easy losses.
+On Hills the same count moved by five and seventeen respectively.
+Normal keeps its current opening. Giving it the same preference
+for the hub took viable starts away from other operators on
+the smallest maps.
+
+### A bus that needs the other lines to pay the bank
+
+In the River fixed-start trial, draw 15 at 4× and order 1,
+Normal took 7 million over five years at a 4% fee. It opened
+Birch to Elm in month 18. With ten waiting, a ten-seat bus
+and a 77% average load, it added a second one in month 38.
+There were 29 instalments to go. The queue could support
+the usual payback over 3.5 years. It could not recover the
+purchase price by the last instalment.
+
+The reported queue does not say where the people are waiting.
+Reserve cash until the return trip when the queue is small and
+the bank forecast depends on the other lines. The monthly debit
+in month 65 used to take the balance to −23,402 just before the
+fares came in. Waiting until month 74 to add the second bus
+kept the account above zero, with 180,071 after the last payment.
+That cost 87 riders and about 0.91 million by year 25. The final
+balance was 16,937,424.
+
+Making every addition wait for that much cash also stopped
+another bus from earning its own price before maturity. Test
+the same draw with the full drive from the garage, both at 4×
+in order 1 and at 1× in order 4. All three cases require Normal
+and Hard to pay off the bank, keep a nonnegative minimum and
+gain cash from year 20 to year 25.
+
+### When a third bus would buy very few extra trips
+
+Consider a competing company with one long route. At a round
+over half a year, each bus can finish fewer than two full
+rounds per year. A second departure can serve the return trip.
+The next bus needs stronger evidence that those two are not
+already clearing the queue. Prices, available cash and the
+usual payback check still apply.
+
+In Districts with two towns, draw 4, offer draw 51 at 1×,
+Easy and Hard opened the only intercity link. Normal stayed
+out without borrowing. Compare the same 25 years with and
+without the extra check.
+
+| Operator | Buses at 25 | Riders | Cash at 25 | Change in last five years |
+| --- | ---: | ---: | ---: | ---: |
+| Easy | 0 → 2 | 370 → 474 | −620,685 → 785,423 | −792,655 → 454,869 |
+| Hard | 6 → 2 | 975 → 890 | 6,408,784 → 7,525,940 | 2,861,050 → 2,273,820 |
+
+Hard took fewer fares but kept more of them. The two companies
+carried 1,364 people instead of 1,345. Easy still dipped as low
+as −1,016,604. At 4× on draw 13 with offer draw 13, Easy went
+from −95,243 to 283,702 and Hard from 1,185,620 to 1,650,088.
+Both went below zero before they paid off the bank.
+
+### When the first garage is on the far side of the interchange
+
+On the four-town Hills layout at 1×, trip draw 9 and bank draw 92,
+Normal went first, followed by Hard, then Easy. Easy's only bus
+was 93% full at the finish. Its route served Didcot and Oak. The garage was over
+3.5 km from both towns on the next proposed route. The bus could
+reach Oak on the measured road while the first one was already
+working. With enough direct passengers in both directions, one
+bus linked Oak to Ash from the same garage. No transfer passengers
+were added to the forecast or the simulation.
+
+The table compares the same starting conditions just before
+and after extending that search. The 4× run uses loan draw 148
+and order Hard, Easy, Normal. Both start with empty companies.
+
+| Easy | Passengers | Lowest cash | Cash in year 25 | Change since year 20 |
+| --- | ---: | ---: | ---: | ---: |
+| 1× | 594 → 1,131 | −2,014,416 → −1,947,361 | −598,384 → 1,889,481 | 267,414 → 1,099,487 |
+| 4× | 473 → 1,141 | −786,567 → −1,016,967 | −78,199 → 3,718,471 | −30,828 → 1,139,660 |
+
+The 4× start had a deeper overdraft. Normal finished with
+8,161,535 instead of 14,732,379 and spent 32 months below
+zero instead of none at month end. All three still carried
+passengers, paid the bank and grew from year 20 to 25.
+A separate road test refuses one-way demand, a competing
+service, a missing garage, insufficient cash, an isolated pair
+and a dispatch detour over the 4.5 km limit.
+
+A failed search also exposed a risk with building another
+depot. In a separate staged quote test without facility prices,
+122 prospective travellers could support about 201,823 per year
+after vehicle costs. With 3.5 years to recover 664,390, the
+250,000 estimate worked. A 500,000 quote took the cost to
+914,390. The company used to build anyway. When the quote
+was six million it could leave behind a stop it could not
+serve with the available cash. The operator now checks a site
+before buying the stop and rechecks on fresh streets. The test also
+covers a price increase from 260,000 to 500,000 after the stop
+was bought. That stop can remain, but the unaffordable depot
+is refused.
+
+### Can three companies live on one route?
+
+Districts with two towns and demand draw 14 has 50 prospective
+travellers in one direction and 38 in the other. The shared queues
+supply 12 and 9 trips a year. There are no freight orders. The
+centres are 5 km apart. Even allowing 800 m at each end for the
+actual kerb, a single fare is below 23,820. Moving every passenger
+would bring all the operators together less than 500,220 a year.
+
+At the 1960 prices each garage and two stops cost 155,000 per
+year and the cheapest bus costs 37,731 per year. Three companies
+on the link would need at least 578,193 a year before buying
+anything or paying the bank. This is a steady-state bound on
+the intercity link alone. Other towns, urban journeys, freight
+and future growth can change the calculation. An idle company
+is counted separately even when waiting is cheaper than opening.
+
+### When a slower bus can cost a connection
+
+The two-branch check puts a single 70 km/h bus at 55% load
+on a 559 s round. At 50 km/h the round would take 730.6 s,
+just over half a year. The cheaper bus could carry the same
+load but make 23.5% fewer trips. At 270,000 in receipts that
+exposes about 63,400 a year against an annual premium of
+57,907 over 3.5 years. Hard kept the faster service. At 558 s,
+with lower fares or with a separate stop on the other route,
+it still made the cheaper purchase.
+
+On Hills with three towns, demand draw 4, offers 143,
+4× and Hard acting last, Hard carried 1,188 passengers instead
+of 1,128 over 25 years. It finished on 6,135,250 instead of
+5,319,662. Normal went from 1,382 passengers to 1,322 and
+finished on 5,364,579. Easy carried 864 and had 4,087,572.
+All three were debt free and ahead of year 20. This was
+competition for the same passengers. It did not raise their
+total, or prevent earlier overdrafts of 858,986 on Hard and
+1,077,922 on Easy.
+
+### Can a second operator earn on a busy two-town link?
+
+On Districts with two towns, draw 12 and a common bank draw
+of 12 at 1×, double the intercity travel in the public report
+and in the queues. Leave population, the local journeys and
+the opening balance unchanged. Against Normal and against Hard,
+Easy previously spent all 25 years idle. Entering only after
+the incumbent carried passengers in both directions let Easy
+serve 1,011 and 954 passengers respectively. It finished on
+7,771,934 and 6,742,323. The incumbents finished on 20,890,944
+and 19,945,871. All four companies stayed out of overdraft and
+finished ahead of year 20.
+
+A separate sensitivity check doubled and tripled demand on both
+two-town layouts. The comparison here is with Easy immediately
+before this entry change. Across 640 starts with Easy second
+to Normal or Hard, 96 previously idle operators entered. All
+96 and their competitors finished with a working line, no
+debt, positive cash and growth since year 20. One newcomer
+had a negative operating result in the final year. There were
+earlier overdrafts in 49 of the 96 new companies and eight of
+the incumbents. Those incumbents had stayed above zero when
+Easy sat out. The traffic mostly changed hands. The two
+operators together carried 309,494 passengers over the affected
+runs, compared with 305,204 for the original operators alone.
+
+Without the loan fee check Easy would have entered 240 times.
+All 64 new entrants on three-year terms dipped below zero.
+For an opening loan the single bus must recover the fee and
+its purchase price from its own projected operating profit,
+using at most its first lifetime. Buildings still have the
+ordinary, longer payback test. This is a demand sensitivity
+check. It is separate from the standard small-map comparison.
+
+### When closing the last route costs more than operating it
+
+On two towns with other AI companies, selling the last bus in
+overdraft left Easy with fixed costs of 155,000 per year and
+no fare income. Giving a previously paying bus up to one more
+round to recover cost at most an extra year of running expenses.
+At 100% wear a bus needs a load and receipts for the extra wait.
+In the test with demand 6 a 15-year-old bus still carried riders
+at 100% wear. A worn bus with no riders got no extension.
+
+With Easy first, the following are balances after paying the
+loan. All three kept an active service and had a positive
+operating result in year 25. The 40-year check repeats the
+same starts for 15 more years, with the same wear and bills.
+
+| Demand, offers, speed | Sell after one round, year 25 | Extra round, year 25 | Sell after one round, year 40 | Extra round, year 40 |
+|---|---:|---:|---:|---:|
+| 13, 13, 1× | −5,046,001 | −1,215,962 | −7,371,061 | 260,479 |
+| 6, 53, 4× | −3,863,315 | −1,629,363 | −6,188,375 | −1,393,968 |
+| 10, 57, 4× | −6,854,627 | −883,893 | −9,179,687 | 425,527 |
+
+Only the third had both a positive operating result in the
+last year and positive cash at year 40. In that case Easy
+moved 703 passengers instead of 57. Hard still earned money
+and finished on 4,293,004. These were difficult recoveries.
+The extra round did not prevent the original overdrafts.
+
+### When the return bus would run empty
+
+At 70 km/h the ten-seater on the 2.76 km Didcot–Oak
+test road offers just under 21 seats each way in one year.
+At the usual share of journeys, 83 travellers on the quieter
+leg can fill those seats, 82 cannot. The first bid forecasts
+203,018 a year after expenses, against 223,594 on Ely–Oak.
+Easy now chooses the shorter route with 83 travellers and
+competition for the other opportunities. With 82, or as the
+only AI, it keeps the higher single-bus estimate.
+
+On Hills with three towns, demand draw 5, offers 144,
+1× and Easy first, both routes would start with an express.
+On Ely–Oak it carried 188 passengers, lost the service and
+finished on −3,489,224. Starting on Didcot–Oak it carried
+1,337 passengers and finished on 5,406,707. Normal went
+from 9,395,901 to 2,262,721 and Hard from 7,335,374 to
+6,621,418. All three kept a service, paid off the bank
+and finished above year 20, after earlier overdrafts.
+
+Compared with the preceding version of the planner, on
+the 960 starts across both three-town layouts Easy had
+12 fewer negative final balances and 15 more active, debt-free
+companies with positive cash and growth. Hard led nine more
+times when acting last. Normal had one more negative finish.
+Extending the same idea to busy markets was mixed. On the
+six-town Districts layout, giving Normal and Hard a similar
+preference cost Hard seven first places and no company
+escaped a negative closing balance as a result. The change
+here applies only to Easy with few choices.
+
+### When a cheaper replacement misses a year of return trips
+
+On Hills with two towns, draw 14, offers 97, 4× and only
+Easy operating, a 70 km/h ten-seater took 1,274 seconds for
+a round trip. The cheaper eight-seater took 1,722. A year
+lasts 1,461 seconds. In year 25 the cheaper bus filled every
+seat but made just one delivery. Fares of 132,160 fell short
+of 37,740 in monthly running charges and 155,004 in site bills.
+
+When the cheaper bus first fit the budget, the express was
+112,498 out of reach. The last twelve months of line profit
+less annual site charges came to 198,924. Allowing for the
+30% reserve left about 121,400 per measured round at that rate.
+The money arrived in batches. It took another 16 months of
+vehicle age to reach enough cash. Easy had 522,662 on hand
+and could spend 365,882. It renewed the express for 354,390.
+
+| Result | Buy the cheaper bus | Wait for the express |
+|---|---:|---:|
+| Lowest cash | −1,248,895 | −1,248,895 |
+| Cash at year 20 | 232,986 | 406,192 |
+| Operating result in year 25 | −60,584 | 66,760 |
+| Cash at year 25 | 326,546 | 921,712 |
+| Riders by year 25 | 431 | 485 |
+| Cash at year 40 | 645,160 | 2,510,362 |
+| Riders by year 40 | 639 | 797 |
+
+Both runs paid the same loan. The check repeats the start
+for 40 years to include a second renewal. The model keeps
+vehicle costs constant past retirement and the new judgement
+still needs testing with actual wear in the game.
+
+An uncapped delay also caught the recovering company on
+Districts, draw 10, offers 57. At 212% wear the extra wait made
+it renew the express. It finished year 40 on −244,998.
+Requiring an affordable renewal by the second lifetime kept
+the result of 425,527. A separate test checks that an interim
+bill or a new price request cannot restart the two-round wait.
+
+### When a second departure can pay before renewal
+
+In the two-town Hills test with demand draw 18, offers 101
+and Easy alone at 4×, the towns report 97 and 85 unserved
+travellers. At the assumed share that is 24.62 and 21.57 rides
+a year. The ten-seat express can expect two loads even on the
+quieter leg. Leaving the second purchase until after the first
+renewal cost years of service. Merely raising the fleet limit
+before choosing a model made Easy start with two cheaper,
+slower buses. The last column prices the extra departure only
+after choosing the first bus and checking the road.
+
+| Result | One express | Two light buses | Two express buses |
+|---|---:|---:|---:|
+| Lowest cash | −2,256,775 | −2,434,059 | −2,075,263 |
+| Cash at year 20 | 135,342 | 363,908 | 5,076,684 |
+| Cash at year 25 | 111,014 | 1,471,162 | 6,416,818 |
+| Operating result in year 25 | 91,168 | 260,440 | 128,280 |
+| Riders by year 25 | 502 | 627 | 1,023 |
+| Cash at year 40 | 6,045,664 | 6,152,364 | 11,676,123 |
+| Riders by year 40 | 1,160 | 1,195 | 1,648 |
+
+All three starts went into overdraft. Later purchases and
+replacement models were left to the company. The quieter market
+in draw 14 keeps one express. With the same bus, 79 unserved
+travellers yield just over two loads, 78 just under. The short
+checks put that boundary at each end of the road and also test
+rival seats and insufficient cash.
+
+Doing this with other candidate links cost Easy time to open
+them. On Districts with three towns, demand draw 0, bank 47
+and a 4× clock, the third service opened at second 10,130
+instead of 2,124. The lowest cash went from −118,030 to
+−504,878 and year 25 cash from 20,907,343 to 17,433,857.
+The survey now checks that there is only one candidate before
+it limits the road checks to Easy's first choice. The regression
+checks two lines by month 13 and three by month 20.
+
+## Small-map results after the changes
+
+These are offline runs of the Rust planner against shared passenger
+queues, with the same public reports and action limits as before.
+They measure how the AI spends and what its vehicles carry. Cash
+here is the balance less outstanding principal. The game's company
+valuation also includes assets. A cash lead is only a comparison
+within this test.
+
+Each company starts with no cash, no buildings and no vehicles in
+1960. All operators see the same four bank offers. Only journeys
+that actually arrive pay a fare. Running and site charges fall due
+monthly, including facility bills after a service closes. Buses
+drive from their actual garage. Travel time varies by route, draw
+and departure. All three difficulties use the same vehicle catalogue,
+roads, prices and queues. There is no human player building here,
+no population growth and no simulation of gridlock. Demand does
+not increase with a better connection.
+
+### What counts as a success
+
+A company counts as growing if it has delivered passengers, has
+a working service, owes nothing and finishes year 25 with positive
+cash above year 20. The stricter test also requires an operating
+profit in the last twelve months. That result uses actual receipts
+less running and site expenses, including costs on lines since
+closed. Purchases, sales and loan payments affect cash separately.
+The original runs did not keep that twelve-month company ledger,
+so only the latest figures include this additional test.
+
+The starting point is `8aac27ac` on the AI development branch.
+Each row with a town count combines the Districts and Hills layouts.
+Each layout tests 20 demand and travel draws, two sets of bank
+offers per draw, 1× and 4× and all six orders for the three players.
+The two original comparison maps are separate. Compact has four
+towns without local destination reports, River has eight and water
+crossings. A company that never carried anyone counts as idle and
+cannot pass. Counts include all starts, including idle ones.
+
+### Cash and operating results
+
+Arrows run from the earlier planner to the new one. The final
+column gives counts passing the stricter test with the new planner
+in Easy, Normal, Hard order.
+
+| Towns | Starts per difficulty | Easy below zero at year 25 | Easy growing | Normal growing | Hard growing | Growing with operating profit |
+|---|---:|---:|---:|---:|---:|---:|
+| 2 | 960 | 960 → 48 | 0 → 265 | 244 → 308 | 478 → 629 | 249 / 290 / 610 |
+| 3 | 960 | 724 → 156 | 227 → 414 | 506 → 606 | 777 → 898 | 394 / 600 / 892 |
+| 4 | 960 | 499 → 95 | 449 → 836 | 931 → 930 | 950 → 960 | 816 / 926 / 960 |
+| 5 | 960 | 108 → 18 | 845 → 932 | 959 → 960 | 960 → 960 | 929 / 960 / 960 |
+| 6 | 960 | 26 → 2 | 933 → 948 | 960 → 960 | 960 → 960 | 944 / 960 / 960 |
+| Compact | 480 | 247 → 71 | 214 → 401 | 441 → 460 | 474 → 480 | 392 / 460 / 480 |
+| River | 480 | 6 → 2 | 421 → 478 | 480 → 480 | 480 → 480 | 478 / 480 / 480 |
+
+In two towns Easy carried riders in only 320 of 960 starts, Normal
+in 352 and Hard in 672. In three towns the counts were 592, 644
+and 924. No company that sat out borrowed money in these runs.
+All firms delivered passengers on the larger maps. The difference
+between 48 negative finishes and 265 growing Easy companies on
+two towns matters. Avoiding a loss does not guarantee a service.
+
+On the four to six town layouts, 1,402 of 1,440 Easy starts passed
+the stricter test at 1× and 1,287 at 4×. The count with negative
+final cash fell from 261 to 18 at 1× and from 372 to 97 at 4×.
+The longer wait between orders in game time still hurts at 4×.
+
+### Hard against the same opponents
+
+A lead requires positive cash strictly above both opponents.
+The last-seat column counts only leads with Hard acting third,
+one third of the starts. The quartile is year 25 cash in millions
+at the 25th percentile, including companies that never opened.
+The last column counts journeys delivered by all operators
+together, averaged over starts.
+
+| Towns | Hard leads | Leads from last seat | Lower quartile | Median | Journeys |
+|---|---:|---:|---:|---:|---:|
+| 2 | 456 → 539 | 54 → 107 | −2.32 → 0.00 | 0.08 → 1.66 | 2,980 → 920 |
+| 3 | 617 → 671 | 145 → 150 | 0.68 → 4.27 | 6.07 → 8.06 | 3,480 → 2,894 |
+| 4 | 644 → 718 | 189 → 210 | 10.21 → 11.90 | 14.57 → 15.42 | 5,728 → 5,723 |
+| 5 | 685 → 755 | 192 → 208 | 25.77 → 27.14 | 31.27 → 32.98 | 9,174 → 9,223 |
+| 6 | 847 → 919 | 251 → 287 | 44.71 → 50.28 | 54.35 → 59.64 | 13,259 → 13,359 |
+| Compact | 323 → 369 | 101 → 106 | 9.08 → 11.17 | 13.20 → 14.38 | 6,272 → 5,750 |
+| River | 345 → 395 | 77 → 100 | 36.36 → 38.25 | 41.45 → 43.79 | 20,341 → 16,527 |
+
+Only eight two-town starts saw all three companies carry riders
+with both planners. In the 287 three-town starts meeting that
+condition, Hard went from 143 to 160 leads. Across four to six
+towns, the count in the strict order Hard above Normal above
+Easy rose from 2,098 to 2,146 of 2,880, but on four towns alone
+it fell from 580 to 552. On two towns it fell from 440 to 146,
+in part because two idle companies tie. A lead over both
+opponents does not prove the full difficulty order.
+
+### Earlier cash shortages
+
+The counts include any time the balance went below zero, including
+a debit just before a receipt. The last column averages the number
+of months ending below zero over all Easy starts, including those
+that never opened.
+
+| Towns | Easy overdrafts | Normal overdrafts | Hard overdrafts | Easy months below zero |
+|---|---:|---:|---:|---:|
+| 2 | 960 → 318 | 949 → 345 | 822 → 584 | 219.0 → 36.0 |
+| 3 | 959 → 588 | 781 → 448 | 522 → 471 | 190.6 → 86.8 |
+| 4 | 949 → 929 | 285 → 465 | 160 → 158 | 149.6 → 87.7 |
+| 5 | 834 → 738 | 22 → 63 | 18 → 28 | 59.7 → 32.7 |
+| 6 | 611 → 613 | 14 → 15 | 22 → 11 | 26.0 → 17.9 |
+| Compact | 466 → 468 | 181 → 265 | 78 → 80 | 146.4 → 100.9 |
+| River | 234 → 149 | 0 → 0 | 0 → 0 | 15.5 → 6.8 |
+
+A smaller loan often saved interest at the cost of earlier
+repayments. On four to six towns Normal spent 6.9 months
+overdrawn on average, up from 3.7. Negative final balances on those
+maps totalled 29 in each version. The model allows an overdrawn
+company to keep running and recover from later receipts. These
+figures would not hold under compulsory liquidation.
+
+### Limits on a sparse network
+
+The gains in cash came with less coverage. A local service can carry
+many short trips and still fail to pay for its garage. The final town
+count includes every stop on a working service. A connection between
+routes requires a shared stop, so the second count is the largest
+set of towns reachable on one network. On Compact the averages
+for Easy went from 2.69 towns served and 2.37 connected to 2.82 and
+2.81. On River they went from 7.58 and 4.17 to 4.94 and 4.17.
+Normal also lost some connections there, from 5.72 to 5.51.
+Hard served 6.85 towns compared with 6.76 and its connected
+network went from 6.39 towns to 6.34.
+
+The unserved companies matter most on two and three towns.
+Staying out avoids a loan but offers the human player no competition.
+See [the two-town fare limit](#can-three-companies-live-on-one-route)
+for a case where even all the intercity fares taken together cannot
+pay for three companies. These tests do not establish that a company
+will reliably find a route against a human, or that the difficulty
+order holds in a live multiplayer game.
+
+### One AI in the room
+
+These are new starts from zero, each with a single AI seat.
+The planner knows there is no second AI, as it would in the room.
+For each difficulty there are 800 starts across two to six towns,
+two layouts, 20 demand draws, two sets of bank offers and both
+speeds. The operating result again covers year 25 only.
+
+| Difficulty | Negative finishes | Growing | Growing with operating profit now | Ever overdrawn | Lower quartile in millions |
+|---|---:|---:|---:|---:|---:|
+| Easy | 192 → 0 | 599 → 800 | 800 | 723 → 498 | 0.21 → 12.72 |
+| Normal | 0 → 0 | 800 → 800 | 800 | 373 → 311 | 15.41 → 15.73 |
+| Hard | 0 → 0 | 800 → 800 | 800 | 361 → 309 | 15.50 → 15.65 |
+
+The smallest final Easy balance was about 50,000. Positive cash
+at year 25 can still follow years in overdraft. On most of these
+maps a single operator has more scope to expand and more riders
+per service than when all three companies compete.
+
+### Two further checks on Easy
+
+I tried a third layout with new positions and roads, intercity demand
+from seed + 51 and bank draws from seed + 173 and + 217. Before tuning
+on it, all 400 Easy starts ended above zero. Two missed the combined
+test for growth and operating profit. I added both to the regression
+suite. The layout now forms part of the development tests.
+
+* With two towns at 4×, draw 17 and bank 234, a full ten-seat bus
+  already took over a year to return. The eight-seat replacement
+  would have lost just over four seats per round at its slower pace.
+  Six people were still waiting. Saving for the original model raised
+  trips by year 25 from 407 to 447 and cash from 156,794 to 710,546.
+  It earned 178,360 after running and site bills in the last year
+  instead of losing 35,768. Both businesses recovered by year 40.
+  The revised one had about 202,000 more cash but nine fewer trips
+  by then. Both dropped as low as −1,837,381.
+* With three towns at 1×, draw 15 and bank 232, the operator picked
+  a profitable road but built its garage at Ely. Putting it at Oak
+  allowed the second route to share the building, cutting the quote
+  from 924,322 to 335,322 and moving the order from month 279 to 171.
+  Year 25 cash rose from 1,203,626 to 3,081,349 and journeys from
+  884 to 1,048. At year 40 it had 14.93 million and 2,572 journeys,
+  compared with 8.08 million and 2,094. The low point was unchanged
+  at −1,508,124.
+
+Giving the first garage the same priority in bigger networks could
+add a garage later. Restricting the new check to two or three
+candidate routes avoided that effect on the original layouts.
+Over all 1,200 Easy starts this pair of changes altered ten balances.
+Five were higher and five lower. All 1,200 passed both earnings
+checks, including the two new cases.

@@ -75,6 +75,90 @@ pub(super) struct Markets {
 }
 
 impl Brain {
+    /// A single producer's output may be the whole business. Read
+    /// compatible models before borrowing against it. Chains and
+    /// railways still need a separate survey of the entire project.
+    pub(super) fn opening_freight(
+        &self,
+        towns: &[AiTown],
+        industries: &[AiIndustry],
+        railway: bool,
+    ) -> Option<Stage> {
+        if industries.is_empty() {
+            return None;
+        }
+        let buyers = self.buyers(towns, industries);
+        let mut delivery = None;
+        for from in industries.iter().filter(|i| self.supplier(i)) {
+            for output in from.outputs.iter() {
+                let Some(takers) = buyers.get(output.cargo.as_str()) else {
+                    continue;
+                };
+                if !from.inputs.is_empty() {
+                    return Some(Stage::StartingTerms(Opening::Other));
+                }
+                let available = unshipped(from, output);
+                let Some(seconds) = output.delivery_seconds.filter(|&s| s > 0) else {
+                    continue;
+                };
+                if available < CARGO_LEAST {
+                    continue;
+                }
+                let mut orders = Vec::new();
+                for &(to, room) in takers {
+                    if matches!(to, Buyer::Works(_)) {
+                        return Some(Stage::StartingTerms(Opening::Other));
+                    }
+                    let d = P::of(from.pos).flat_distance(P::of(to.at()));
+                    let units = f64::from(available.min(room));
+                    if (train::RAIL_FROM..=CARGO_TRAIN_MOST).contains(&d)
+                        && units * d * econ::CARGO_FARE
+                            >= CARGO_TRAIN_FARES_LEAST.max(self.minimum_rail_fares())
+                    {
+                        return Some(Stage::StartingTerms(Opening::Other));
+                    }
+                    if !(CARGO_NEAREST..=self.profile.cargo_most).contains(&d) {
+                        continue;
+                    }
+                    if delivery.is_some() {
+                        return Some(Stage::StartingTerms(Opening::Other));
+                    }
+                    orders.push(DirectOrder {
+                        units,
+                        road: econ::Road::new(d, [0; 2]),
+                        delivery_seconds: seconds,
+                    });
+                }
+                if !orders.is_empty() {
+                    delivery = Some(Stage::StartingTruck {
+                        cargo: output.cargo.clone(),
+                        orders: orders.into(),
+                        railway,
+                    });
+                }
+            }
+        }
+        delivery
+    }
+
+    fn supplier(&self, from: &AiIndustry) -> bool {
+        if from.station.is_none() || from.water {
+            return false;
+        }
+        if from.carried == 0 {
+            return true;
+        }
+        // A rival's new service does not establish a surplus.
+        let made = from
+            .outputs
+            .iter()
+            .map(|o| u64::from(o.per_year))
+            .sum::<u64>();
+        self.profile.difficulty == AiDifficulty::Hard
+            && from.shipped > 0
+            && 3 * u64::from(from.shipped) < made
+    }
+
     fn buyers<'a>(&self, towns: &'a [AiTown], industries: &'a [AiIndustry]) -> Buyers<'a> {
         let mut buyers = Buyers::new();
         for town in towns {
@@ -121,25 +205,9 @@ impl Brain {
         let mut below_minimum = 0.0_f64;
         let truck = self.seen_truck.unwrap_or(TRUCK_RECKONED);
         let limit = self.opening_limit();
-        for from in industries {
-            if from.station.is_none() || from.water {
-                continue;
-            }
-            if from.carried > 0 {
-                // A rival's new service does not establish a surplus.
-                let made = from
-                    .outputs
-                    .iter()
-                    .map(|o| u64::from(o.per_year))
-                    .sum::<u64>();
-                if self.profile.difficulty != AiDifficulty::Hard
-                    || from.shipped == 0
-                    || 3 * u64::from(from.shipped) >= made
-                {
-                    continue;
-                }
-            }
-            let depot = !self.road_depot_by(from.pos);
+        let reach = self.pickup_reach();
+        for from in industries.iter().filter(|i| self.supplier(i)) {
+            let depot = !self.road_depot_within(from.pos, reach);
             let street = network::Works::freight(self.company.as_deref(), true, depot);
             let existing = network::Works::freight(self.company.as_deref(), false, depot);
             let origin = P::of(from.pos);
@@ -219,18 +287,18 @@ impl Brain {
                         continue;
                     }
                     let road = econ::Road::new(d, [0; 2]);
-                    let q = TruckQuote {
+                    let q = DirectOrder {
                         units,
-                        truck,
                         road,
                         delivery_seconds,
-                    };
-                    if let Some((_, e)) = q.survey(
-                        built,
-                        limit,
-                        self.profile.difficulty != AiDifficulty::Easy,
-                        self.light_truck,
-                    ) {
+                    }
+                    .quote(truck);
+                    if let Some((q, e)) = q.survey(built, limit, self.light_truck) {
+                        if let Stage::CompareOpening(bus) = &self.stage
+                            && !bus.delivery_first(self, from.pos, q, e)
+                        {
+                            continue;
+                        }
                         rank(&mut local, e.worth(), bid, self.road_choices());
                     }
                 }
