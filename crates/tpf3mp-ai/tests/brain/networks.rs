@@ -11397,3 +11397,68 @@ fn easy_needs_two_full_loads_to_act_before_the_first_return_fare() {
         assert_eq!(w.depots.len(), 1, "{case}");
     }
 }
+
+#[test]
+fn easy_can_afford_to_protect_the_last_departure_of_the_year() {
+    // At 55% load even the light model has room for everyone.
+    // 1,080 s becomes 1,460 s. 1,081 becomes 1,461.4 s, longer
+    // than a year. A premium of 128,004 over 3.5 years also
+    // needs at least 36,573 a year after the site's bills.
+    for case in [
+        "last departure",
+        "bill shortfall",
+        "one less",
+        "still timely",
+        "already late",
+        "solo",
+        "loan",
+        "thin",
+        "unknown",
+        "cheap tickets",
+    ] {
+        let (mut mind, mut w, now) = local_opening(AiDifficulty::Easy);
+        mind.set_ai_competition(case != "solo");
+        let light = bus("vehicle/bus/light.mdl", 226_386, 37_731, 8, 50);
+        let cheap = light.model.clone();
+        let id = w.vehicles[0].id;
+        let old = w.vehicles[0].model.clone();
+        w.buses.as_mut().unwrap().push(light);
+        w.money = if case == "bill shortfall" {
+            568_454
+        } else {
+            568_455
+        };
+        w.infrastructure.as_mut().unwrap().annual = 155_000;
+        if case == "loan" {
+            with_two_years_to_pay(&mut w);
+            w.money = 3_500_000;
+        }
+        w.stations[0].pos = pos(0., 0.);
+        w.stations[1].pos = pos(5_500., 0.);
+        w.vehicles[0].age = 185;
+        w.vehicles[0].worn = 102;
+        let l = &mut w.lines[0];
+        l.round = match case {
+            "still timely" => 1_080,
+            "already late" => 1_462,
+            _ => 1_081,
+        };
+        l.load = if case == "thin" { 49 } else { 55 };
+        let income = match case {
+            "one less" => 250_637,
+            "cheap tickets" => 180_000,
+            _ => 250_638,
+        };
+        l.income = (case != "unknown").then_some(income);
+        l.profit = income - 59_065;
+        l.recent = Some(70_000);
+        if case == "cheap tickets" {
+            w.infrastructure.as_mut().unwrap().annual = 80_000;
+        }
+        w.year += 1;
+        play(&mut mind, &mut w, now, Duration::from_secs(220));
+        assert_eq!(w.replaced, [id], "{case} {:?}", mind.take_said());
+        let expected = if case == "last departure" { old } else { cheap };
+        assert_eq!(w.vehicles[0].model, expected, "{case}");
+    }
+}

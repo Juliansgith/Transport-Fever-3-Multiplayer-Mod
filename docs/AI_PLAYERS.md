@@ -950,6 +950,16 @@ fare estimates for seats and frequency so that a rider at risk
 for both reasons is counted only once. The same price limits
 and cash reserve still apply.
 
+Easy also considers missed departures when it faces other AI
+companies, has one bus and owes nothing. The current bus must
+finish a round within one year, and the cheaper replacement
+would take longer than a year. After stop and depot charges,
+the measured annual profit must cover the extra purchase cost
+in 3.5 years. Easy must afford the faster bus immediately with
+a year of running and site costs to spare. It uses the same
+fare cap as Hard. It can still save up for a bus if the seats
+alone justify the price.
+
 After repayment, Hard still prices the risk of losing departures
 when its only route has one bus and the cheaper model would need
 more than a year for a round. This needs the usual half-full bus
@@ -1942,6 +1952,10 @@ the ordinary starts and timing measurements. The
 include earlier overdrafts, missed starts and results through year 40.
 The [interchange follow-up](../investigation/AI_NETWORKS_1.7.0.md#competition-at-busy-interchanges)
 also checks how a missing list of rival destinations affects Hard.
+The [renewal comparison](../investigation/AI_NETWORKS_1.7.0.md#keeping-the-only-bus-on-an-annual-round)
+follows Easy and Hard on two-town routes through year 40.
+The [asset comparison](../investigation/AI_NETWORKS_1.7.0.md#how-much-can-asset-values-change-the-order)
+checks the cash rankings against a range of possible vehicle values.
 Varying street positions across draws also exposed layouts that
 miss the targets above.
 [The earlier economic tests](../investigation/AI_ECONOMY_1.7.0.md)

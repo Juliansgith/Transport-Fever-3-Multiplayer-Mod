@@ -1678,7 +1678,7 @@ impl Brain {
         // riders already fill the cheaper model at the old pace.
         // If a round already takes more than a year, require a full
         // bus and a queue covering every seat at risk. Count lost
-        // seats only. Easy gets no frequency premium.
+        // seats only when deciding whether to wait for fares.
         let may_wait = easy
             && (slower_round > econ::YEAR
                 || self.competing && slower_round > round && paying >= f64::from(usual.capacity))
@@ -1714,11 +1714,30 @@ impl Brain {
                 }
                 _ => false,
             };
-        if (on_credit || long_gap) && usual.speed < old.speed {
+        // With rivals, losing the annual round can cost Easy
+        // passengers even when there are spare seats. Price that
+        // risk only on its sole bus, when it can buy now, keep
+        // a year of bills and cover the premium from current
+        // earnings after paying for its stops and garage.
+        let annual_gap = may_wait
+            && self.competing
+            && round <= econ::YEAR
+            && slower_round > econ::YEAR
+            && self.spendable() >= old.price
+            && c.infrastructure.is_some_and(|i| {
+                i.annual >= 0
+                    && (line.profit - i.annual) as f64 * PAYBACK_MOST
+                        >= (old.price - usual.price) as f64
+                    && c.money
+                        .saturating_sub(self.committed())
+                        .saturating_sub(old.price)
+                        .saturating_sub(i.annual)
+                        >= old.running
+            });
+        if (on_credit || long_gap || annual_gap) && usual.speed < old.speed {
             // A slower bus can leave enough seats but fewer
-            // chances to beat a rival to the stop. Hard
-            // prices the share of paid trips
-            // exposed by the drop in departures. The same rider
+            // chances to beat a rival to the stop. Price the share
+            // of paid trips exposed by that drop. The same rider
             // can also lose a seat. Count that fare only once.
             let fewer = 1.0 - round / slower_round;
             seat_years = seat_years.max(paying * fewer * PAYBACK_MOST);

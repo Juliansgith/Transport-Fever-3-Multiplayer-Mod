@@ -3505,3 +3505,140 @@ finishes, but Hard went overdrawn in 250 new cases and avoided
 overdraft in only 13. It gained ten leads and lost 37. The
 shorter terms left less time for fares to arrive before the last
 payment. The experiment was discarded.
+
+## Keeping the only bus on an annual round
+
+This compares the renewal rule with `35f033d9`. When the company
+has other AI opponents but no debt, keeping a single express
+can pay even with spare seats. The cheaper model might arrive
+after the next year's fares have gone to a competitor. Easy now
+checks for this risk only if the measured round fits in a game
+year and the slower one would take longer.
+
+For a 70 km/h bus with 130 seconds of fixed stop time, a measured
+1,080-second round would take 1,460 seconds at 50 km/h. A round
+one second longer becomes 1,461.4 seconds, beyond the 1,461-second
+year. At 55% load there are enough seats either way. The estimated
+fall in frequency puts 26% of paid trips at risk. Count the higher
+loss from seats or departures once, capped at the ordinary fare.
+
+* The 354,390 express costs 128,004 more to buy and 21,334 more
+  per year to run. The protected fares have to cover about
+  57,907 per year over 3.5 years.
+* A competing company cannot use that risk to justify extra credit
+  or a wait for cash. After all facility bills the actual surplus
+  must be at least 36,573 per year for the purchase premium alone.
+  Easy must also afford the purchase after its usual reserve and
+  still have enough money for a year of bills. With 155,000 of
+  site costs and 59,065 to run the bus, the minimum starting cash
+  in this check is 568,455. The tests include one unit below
+  both the earnings and the cash limits.
+
+On Valley with two towns, draw 7, bank 180, turn 0 and 1× speed,
+the express returned in 1,268 seconds. The cheaper bus would
+take 1,723.2 seconds. With 274,708 in receipts, the share of trips
+at risk was worth about 72,567 a year. After site costs this
+route already earned 60,632. Normal never opened.
+All three entered with the usual zero balance and the same offers.
+
+| Operator and year | Cash before | Cash after | Journeys before | Journeys after |
+|---|---:|---:|---:|---:|
+| Easy 25 | 958,969 | 4,181,455 | 393 | 618 |
+| Hard 25 | 7,265,524 | 4,190,122 | 806 | 620 |
+| Easy 40 | −196,377 | 8,693,829 | 493 | 1,060 |
+| Hard 40 | 15,770,831 | 6,444,625 | 1,497 | 925 |
+
+Easy went from an operating loss of 75,012 in year 25 to a
+profit of 492,114. It still fell as low as −1,184,658. Hard
+still led at year 25 and both companies earned a profit in year
+40. They moved five fewer passengers between them by then. Most
+of the gain for Easy came from competing for existing traffic.
+
+Across 1,440 two-town starts at year 25 the change affected four
+Easy companies, all of which ended with more cash. The number
+growing with operating profit increased from 375 to 377. Easy
+carried 365 more passengers and Hard carried 317 fewer. Hard led
+840 times instead of 842. Its own earnings pass count stayed at
+968. The number finishing below zero on each difficulty was
+unchanged. Easy still carried no one in 960 of the starts.
+
+At year 40 on the same starts, 396 Easy and 957 Hard companies
+passed both earnings checks, up from 394 and 951. Normal stayed at
+471. Hard led 820 times, down from 823. One fewer Easy company
+and two fewer Hard companies finished below zero. This change
+did not alter any of the 3,600 single-operator results or any
+of the 4,320 three-operator starts on the fixed four- to six-town
+layouts at year 25. On three towns, Easy passed both checks at
+year 40 in 619 of 1,440 starts, up from 617. Hard led 975 times
+with either renewal rule.
+
+## How much can asset values change the order?
+
+The [in-game check](../docs/GAME_TESTING.md) includes constructions
+and the depreciated value of vehicles. The offline comparison
+above uses cash after principal. To check how sensitive those
+results are, I recorded the vehicles and buildings at the end of
+each run, outside the planner. The planner cannot see another
+company's balance sheet.
+
+For the 1960 passenger scenarios each garage cost 582,450.
+Each street stop cost `21 × 3,100 = 65,100`. The fleet total uses
+the catalogue purchase price of every bus still owned, including
+idle buses. Exclude buses that have been sold or replaced.
+The companies in these starts own no other vehicles or buildings.
+For each of the three players, sum the prices of the models in
+`world.vehicles` using `world.buses`. Count `world.depots` and
+`world.stations` at the same instant.
+
+* **Low** is cash less principal plus garages at cost, with no
+  value for buses or street stops.
+* **High** adds the fleet at full price and all street stops at
+  cost. Each company can be anywhere within its own range.
+* A lead survives the whole range when Hard's low estimate is
+  positive and strictly higher than both rivals' high estimates.
+  The upper count gives Hard its high estimate and both rivals
+  their low estimates. Both extremes deliberately favour one side.
+  Neither one models the game's depreciation schedule.
+
+| Four to six towns | Starts | Hard leads by cash | Leads throughout the range | Upper count |
+|---|---:|---:|---:|---:|
+| `8aac27ac` | 4,320 | 3,262 | 2,853 | 3,629 |
+| Revised | 4,320 | 3,678 | 3,423 | 3,873 |
+| Earlier, Hard last | 1,440 | 944 | 780 | 1,119 |
+| Revised, Hard last | 1,440 | 1,136 | 1,029 | 1,221 |
+| Earlier, Hard last at 4× | 720 | 407 | 320 | 499 |
+| Revised, Hard last at 4× | 720 | 529 | 463 | 574 |
+
+If everyone gets the full purchase value of vehicles and stops,
+Hard still leads in 3,678 revised starts. The total hides 24
+gains and 24 losses compared with the cash ranking. Requiring
+the full order Hard above Normal above Easy to hold across the
+range gives 2,910 starts, up from 2,672. This stricter check
+requires Hard's low estimate above Normal's high estimate and
+Normal's low estimate above Easy's high estimate.
+
+That conclusion depends on the streets. When Hard was last in
+[groups A–E](#streets-and-demand-outside-the-fixed-layouts),
+its cash leads fell from 562 to 458 of 800. The count holding
+across the whole range fell from 471 to 407. At 4× it fell
+from 207 to 148 of 400, compared with 257 to 179 on cash.
+From last in F–H, cash leads rose from 286 to 319 of 480 and
+leads across the range rose from 239 to 296. Giving vehicles
+a value does not explain away the regression in A–E.
+
+The asset check repeated 12,000 starts per version across 17 fixed
+layouts and eight groups with shifted streets. Recording the final
+holdings reproduced the cash, journeys, debt, growth and operating
+results for all 36,000 companies with each planner.
+
+### What still needs a game run
+
+The previous [RafterPine run](#repeating-the-opening-on-ed5c08f0)
+ended with Hard third and 62 observations below zero. Earlier,
+Easy finished SpruceVale with −2,464,095 in cash and all six
+vehicles past their lifetimes. Those failures are still open.
+Repeat both from the ordinary menu with the original seat orders
+and record the first loan, worst balance, renewals and company
+values. Complete the [ten-map trial](#three-company-trial-design)
+on one build and check unfamiliar seeds separately. The offline
+runs cannot establish the ranking in the game.

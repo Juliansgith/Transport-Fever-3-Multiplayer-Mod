@@ -471,8 +471,11 @@ one of its first two routes. On a long route an opponent may wait
 for another round to see if the queue lasts.
 
 **When a bus wears out** Easy can save for a faster replacement
-if the company depends on that one bus. Hard checks whether a
-smaller model could keep up with the timetable and still carry
+if the company depends on that one bus. With competitors, even
+a half-full bus can be worth keeping if the cheaper model would
+stretch a round trip past a year. Easy needs the money for the
+replacement and a year of bills before it makes that choice.
+Hard checks whether a smaller model could keep up and still carry
 the paying passengers. It also considers missed connections
 between two profitable lines. An overdrawn company can give
 its last working bus another chance if closing the line would

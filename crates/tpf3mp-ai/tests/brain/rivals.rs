@@ -3928,3 +3928,46 @@ fn keep_the_first_opening_when_a_second_survey_is_unnecessary() {
         }
     }
 }
+
+#[test]
+fn keep_the_yearly_round_when_it_is_the_only_source_of_fares() {
+    // All three companies start from zero. Normal never finds
+    // an opening. A cheaper bus on the only Easy route leaves
+    // Hard most of the passengers after the first renewal.
+    let map = Map::Valley(2);
+    let [easy, normal, hard] = play_market(map, 7, 1, 0, Trial::Approach, 180);
+    assert_eq!(normal.world.loans_taken, 0);
+    for p in [&easy, &hard] {
+        assert!(
+            p.growing() && p.operating_profit() > 0,
+            "{:?} moved {} cash {} from {} operating {}",
+            p.level,
+            p.moved,
+            p.world.money,
+            p.at_twenty,
+            p.operating_profit()
+        );
+        assert!(p.moved >= 600 && p.world.money > 4_000_000);
+    }
+    assert!(hard.world.money > easy.world.money);
+    assert!(easy.economy.minimum > -1_200_000);
+
+    let [later, _, rival] = play_months::<480, 3>(
+        map,
+        7,
+        1,
+        0,
+        Trial::Approach,
+        180,
+        [(0, LEVELS[0]), (1, LEVELS[1]), (2, LEVELS[2])],
+    );
+    for p in [&later, &rival] {
+        assert!(
+            p.world.owed.is_empty()
+                && p.operating_profit() > 0
+                && p.world.money > 6_000_000
+                && p.moved > 900
+        );
+    }
+    assert!(later.world.money > easy.world.money && later.moved > 1_000);
+}
