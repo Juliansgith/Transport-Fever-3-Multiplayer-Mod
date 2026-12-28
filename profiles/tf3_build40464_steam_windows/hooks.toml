@@ -426,6 +426,14 @@ offset = 0
 prologue = "48 8B 45 10 48 3B 45 18 74 16 49 8B 45 30 48 85 C0 74 0D 48 8B 48 10 48 8D 55 10 E8"
 required = false
 
+# RVA 0x117df28. Stack rectangle handed to the wildlife grid rasterizer.
+[[target]]
+name = "ecs::BoundingVolumeCollisionHandler::vf4/rect"
+signature = "4C 8D 44 24 20 48 89 F1 48 89 FA E8 28 00 00 00"
+offset = 0
+prologue = "4C 8D 44 24 20"
+required = true
+
 # RVA 0x106a9b5
 [[target]]
 name = "ecs::PersonMoveSystem::Update2/arrival batch"

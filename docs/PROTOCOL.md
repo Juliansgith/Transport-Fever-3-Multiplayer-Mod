@@ -1,9 +1,10 @@
 # Protocol
 
-Current integration: protocol **23**, bridge **29**, action schema **29**.
-This selective combination differs from both prior dev and PR #37; all
-participants and the relay must be upgraded together. Numbers in feature
-history below describe their original introduction.
+This revision uses protocol **26**, the local hook and agent bridge
+**49**, and action schema **29**. The hook and agent must agree on
+the bridge version. Cargo delivery targets are local observations
+and do not change the room protocol or its log. Numbers in feature
+history below describe the versions that introduced those features.
 
 This page defines the semantics and invariants of the TPF3-MP protocol. The
 exact fields live in `crates/tpf3mp-proto`, which is the source of truth; this
@@ -424,6 +425,14 @@ events for `sealed_through + 1` at once, without running a step.
   announced.
 - **Loading.** The clock holds until every member has reported progress
   `0`, meaning it has loaded the world.
+- **Shared reloads.** A player who was pacing the room when it was
+  handed a replacement world still holds the clock. It acknowledges the
+  load with the save's executed step, then replays the already sealed
+  turns until within the pacing window. In the meantime the frontier
+  stays put. Progress for a different step and checkpoint or save votes
+  arriving before that acknowledgement can belong to the previous
+  world and are dropped. The load timeout runs from the new offer.
+  The normal stall timeout applies once replay starts.
 - **Catching up.** A member who reconnects does not hold the room until its
   progress is back within the pacing window.
 - **Stalls.** A member stops holding the room when either:

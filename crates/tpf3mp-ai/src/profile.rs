@@ -4,7 +4,38 @@
 
 use std::time::Duration;
 
-use tpf3mp_proto::AiDifficulty;
+use tpf3mp_proto::{AiDifficulty, PlayerId};
+
+/// A seat keeps its business preferences when another player takes over
+/// driving the room. Difficulty independently limits pace and ambition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    Freight,
+    Passenger,
+    Expansion,
+    Prudent,
+}
+
+impl Strategy {
+    pub fn of(seat: &PlayerId) -> Self {
+        match seat.as_bytes()[31] % 4 {
+            0 => Self::Freight,
+            1 => Self::Passenger,
+            2 => Self::Expansion,
+            _ => Self::Prudent,
+        }
+    }
+
+    /// Keep exploring alternatives. A specialist favours its market on
+    /// two of three surveys, but switches if its settled lines lose money.
+    pub fn survey_cargo(self, turn: u32) -> bool {
+        match self {
+            Self::Freight => turn % 3 != 2,
+            Self::Passenger => turn % 3 == 2,
+            Self::Prudent | Self::Expansion => turn % 2 == 1,
+        }
+    }
+}
 
 /// What a difficulty decides with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,7 +106,7 @@ impl Profile {
                 pick_among: 3,
                 towns_weighed: 5,
                 buses_first: 1,
-                buses_most: 2,
+                buses_most: 3,
                 young_most: 1,
                 stops_most: 2,
                 reserve_percent: 30,
@@ -97,8 +128,8 @@ impl Profile {
                 pick_among: 2,
                 towns_weighed: 20,
                 buses_first: 1,
-                buses_most: 4,
-                young_most: 2,
+                buses_most: 8,
+                young_most: 4,
                 stops_most: 3,
                 reserve_percent: 15,
                 best_models: true,
@@ -119,8 +150,8 @@ impl Profile {
                 pick_among: 1,
                 towns_weighed: 160,
                 buses_first: 1,
-                buses_most: 6,
-                young_most: 3,
+                buses_most: 12,
+                young_most: 6,
                 stops_most: 3,
                 reserve_percent: 5,
                 best_models: true,
@@ -135,6 +166,19 @@ impl Profile {
                 passenger_trains: true,
             },
         }
+    }
+
+    /// A competing passenger line only becomes visible once a bus
+    /// actually runs on it. Allow for founding, a loan, stops, a depot,
+    /// the line, purchase and assignment, plus survey and confirmation
+    /// time. No rival plan or reservation passes between companies.
+    pub fn opening_lead(&self) -> Duration {
+        let actions = if self.difficulty == AiDifficulty::Easy {
+            8
+        } else {
+            10
+        };
+        (self.action_gap * actions + Duration::from_secs(10)).max(Duration::from_secs(30))
     }
 
     /// How long until the next look at the company, at a room speed in
@@ -168,6 +212,20 @@ mod tests {
             hard.action_gap >= Duration::from_secs(1),
             "no faster than a quick player"
         );
+    }
+
+    #[test]
+    fn opening_surveys_leave_room_for_the_previous_operators_pace() {
+        for (difficulty, seconds) in [
+            (AiDifficulty::Easy, 170),
+            (AiDifficulty::Normal, 60),
+            (AiDifficulty::Hard, 30),
+        ] {
+            assert_eq!(
+                Profile::of(difficulty).opening_lead(),
+                Duration::from_secs(seconds)
+            );
+        }
     }
 
     #[test]

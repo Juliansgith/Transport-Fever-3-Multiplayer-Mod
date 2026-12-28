@@ -172,6 +172,21 @@ end
 -- runs game scripts on a pool of states, so each learns on its own.
 local callbacks = true
 
+-- What the game said of a command it refused, where its answer says: its
+-- error state's messages. Run 59's feeder bus lines were refused with
+-- nothing said; this is read for the log alone, the same in every game.
+local function refusedBecause(data)
+	local ok, said = pcall(function()
+		local state = data and (data.errorState or (data.resultProposalData and data.resultProposalData.errorState))
+		local messages = {}
+		for _, m in ipairs(state and state.messages or {}) do messages[#messages + 1] = tostring(m) end
+		if state and state.critical then messages[#messages + 1] = "critical" end
+		return table.concat(messages, "; ")
+	end)
+	if ok and said ~= "" then return said end
+	return nil
+end
+
 -- Sends `command`, which runs at once, and returns what the game answered,
 -- its command data and result entities (nil, where it answers nothing
 -- here). A command the game refuses raises, and apply.run reports it.
@@ -182,7 +197,11 @@ local function sendNow(command)
 			heard, went, data, entities = true, success, d, e
 		end)
 		if sent then
-			if heard and went ~= true then error("the game refused it", 0) end
+			if heard and went ~= true then
+				local why = refusedBecause(data)
+				if why then error("the game refused it: " .. why, 0) end
+				error("the game refused it", 0)
+			end
 			return data, entities
 		end
 		-- The game refuses a callback before it runs anything: sent again
@@ -953,70 +972,67 @@ end
 -- float rounding of the edges' boxes.
 local NEAR_MARGIN = 2
 
--- The existing edges whose boxes reach within `reach` of `p` horizontally,
--- at any height, as the engine's octree holds them: their ids, each once;
--- nil where this game has no octree to ask or it did not answer. Only ids
--- are collected in the engine's callback (tpf3mp/lanes.lua, spatial): a
--- Lua error there is fatal.
-local function edgesNear(p, reach)
+-- Collect only IDs in the octree callback. A Lua error there is
+-- fatal. Inspect components after the engine has finished walking.
+local function entitiesNear(p, reach)
 	local octree = api.engine.system and api.engine.system.octreeSystem
 	if not (octree and octree.findIntersectingEntities and api.type.Box3) then return nil end
 	local found = {}
-	local ok, out = pcall(function()
+	local ok = pcall(function()
 		local box = api.type.Box3.new(api.type.Vec3f.new(p[1] - reach, p[2] - reach, -1000000),
 			api.type.Vec3f.new(p[1] + reach, p[2] + reach, 1000000))
 		octree.findIntersectingEntities(box, function(e) found[#found + 1] = e end)
-		local edges, seen = {}, {}
-		for _, e in ipairs(found) do
-			if not seen[e] then
-				seen[e] = true
-				if api.engine.getComponent(e, api.type.ComponentType.BASE_EDGE) then edges[#edges + 1] = e end
-			end
-		end
-		return edges
 	end)
-	if not ok then return nil end
-	return out
+	if ok then return found end
 end
 
--- The nodes of `network` within `tol` of `p` horizontally, as readNodes
--- gives them, found through the engine's octree instead of every node of
--- the network (2026-10-16: a late game's street network took 130-150 ms to
--- read whole in the GUI, once for each preview of another player's road,
--- several a second). Every node of the network has an edge of it, which
--- runs through the node's position, so the edges the octree finds there
--- (edgesNear) name such nodes at one of their ends; each is then read
--- afresh, as readNodes reads it, and kept where it is near enough. Nil
--- where the octree cannot say: then the caller reads them all. For
--- previews only (nodesOfNetwork).
+-- Local network nodes for previews and rail alignment checks.
+-- A failed read leaves the choice of fallback to the caller.
 local function nodesNear(network, p, tol)
 	local t0 = costs and clock()
-	local ids = edgesNear(p, tol + NEAR_MARGIN)
+	-- For AI street previews the box can include the node itself
+	-- without any of its edges (405 of 2,058 endpoints on 40464).
+	-- Consider both sources together so a tie still fails closed.
+	local direct = dry and acting and acting.aiVerdict and network == "Street"
+	local ids = entitiesNear(p, tol + NEAR_MARGIN)
 	if ids == nil then return nil end
+	local edges = 0
 	local ok, nodes = pcall(function()
 		local C = api.type.ComponentType
 		local streets = api.engine.system.streetSystem
 		local seen, out = {}, {}
-		for _, e in ipairs(ids) do
-			local edge = api.engine.getComponent(e, C.BASE_EDGE)
-			for _, node in ipairs(edge and { edge.node0, edge.node1 } or {}) do
-				if not seen[node] then
-					seen[node] = true
-					local segments
-					if network == "Track" then segments = streets.getNodeTrackSegments(node)
-					else segments = streets.getNodeStreetSegments(node) end
-					local c = segments and #segments > 0 and api.engine.getComponent(node, C.BASE_NODE)
-					if c and c.position then
-						local pos = arr(c.position)
-						local dx, dy = pos[1] - p[1], pos[2] - p[2]
-						if dx * dx + dy * dy <= tol * tol then out[#out + 1] = { id = node, pos = pos } end
-					end
+		local function add(node, known)
+			if seen[node] then return end
+			seen[node] = true
+			local segments
+			if network == "Track" then segments = streets.getNodeTrackSegments(node)
+			else segments = streets.getNodeStreetSegments(node) end
+			if not segments or #segments == 0 then return end
+			local c = known or api.engine.getComponent(node, C.BASE_NODE)
+			if c and c.position then
+				local pos = arr(c.position)
+				local dx, dy = pos[1] - p[1], pos[2] - p[2]
+				if dx * dx + dy * dy <= tol * tol then out[#out + 1] = { id = node, pos = pos } end
+			end
+		end
+		local read = {}
+		for _, id in ipairs(ids) do
+			if not read[id] then
+				read[id] = true
+				local edge = api.engine.getComponent(id, C.BASE_EDGE)
+				if edge then
+					edges = edges + 1
+					add(edge.node0)
+					add(edge.node1)
+				elseif direct and not seen[id] then
+					local node = api.engine.getComponent(id, C.BASE_NODE)
+					if node and node.position then add(id, node) end
 				end
 			end
 		end
 		return out
 	end)
-	spend("near " .. tostring(network), t0, #ids)
+	spend("near " .. tostring(network), t0, edges)
 	if not ok then return nil end
 	return nodes
 end
@@ -1041,10 +1057,9 @@ local function nodesOfNetwork(network, index)
 		end
 		if all == nil then
 			-- An AI player's verdicts share one whole read a while
-			-- (tpf3mp/ai.lua, `nodeCache`): the octree misses a node often
-			-- enough that a verdict read the whole network nearly every time,
-			-- holding the driving game's frame for 26 to 71 ms (2026-10-30,
-			-- two games). A node gone since only makes a verdict refuse.
+			-- (tpf3mp/ai.lua, `nodeCache`). This is still needed if the
+			-- octree missed both the node and its edges. A node gone
+			-- since can make a preview fail.
 			local cache = dry and acting and acting.nodeCache
 			all = cache and cache[network] or nil
 			if all == nil then
@@ -3041,6 +3056,82 @@ local function signalTrack(nodes, a, b)
 	return found
 end
 
+-- A local read for the AI only. Replay still resolves against the full
+-- network. Missing octree data, ambiguous nodes and changed track all
+-- prevent the upgrade. Bound the work to a single side of one loop.
+local function trackNodesAt(points)
+	local nodes = {}
+	for _, p in ipairs(points) do
+		local near = nodesNear("Track", arr(p), SIGNAL_END_TOLERANCE)
+		if not near then error("cannot read the local railway", 0) end
+		for _, n in ipairs(near) do nodes[#nodes+1] = n end
+	end
+	return nodes
+end
+
+-- EDGE_OBJECT only exposes the model and position. The signal window
+-- reads one-way status from SIGNAL_LIST. Ask the signal system for the
+-- signal that governs travel along the queried path: its network edge
+-- can itself run opposite the base track.
+local function correctExit(t, id, model, want)
+	local C = api.type.ComponentType
+	local c = api.engine.getComponent(id, C.EDGE_OBJECT)
+	local list = api.engine.getComponent(id, C.SIGNAL_LIST)
+	local signal = list and #list.signals == 1 and list.signals[1]
+	local at = t.forward and want.at or 1 - want.at
+	if not c or not signal or signal.type ~= api.type.Signal.Type.ONE_WAY_SIGNAL
+		or math.abs(c.param - at) > 0.001 then return false end
+	-- A base resource may be read back with its explicit namespace.
+	if c.edgeObjectConstruction ~= model and c.edgeObjectConstruction ~= "::/" .. model then return false end
+	local edge = signal.edgePr[1]
+	if edge.entity ~= t.id or edge.index < 0 then return false end
+	local network = api.engine.getComponent(edge.entity, C.TRANSPORT_NETWORK)
+	if not network or edge.index >= #network.edges then return false end
+	local geometry = network.edges[edge.index + 1].geometry
+	local tangent = arr(api.type.EdgeGeometry.calcPos(geometry, 0.5)[2])
+	local dot = (t.p1[1] - t.p0[1]) * tangent[1] + (t.p1[2] - t.p0[2]) * tangent[2]
+	if not (math.abs(dot) > 0.001) then return false end
+	local reversed = (want.left == t.forward) ~= (dot < 0)
+	local governs = api.engine.system.signalSystem.getSignal(edge, reversed)
+	return governs and governs.entity == id and governs.index == 0
+end
+
+function apply.aiRailPath(path, owner)
+	local C = api.type.ComponentType
+	local function ours(id)
+		local c = api.engine.getComponent(id, C.PLAYER_OWNED)
+		return c and c.player == owner
+	end
+	local nodes = path.nodes
+	if type(owner) ~= "number" or owner < 0 or #nodes < 2 or #nodes > 5 then return "Unknown" end
+	local nearby = trackNodesAt(nodes)
+	local function degree(n)
+		return #api.engine.system.streetSystem.getNodeTrackSegments(n)
+	end
+	local previous, ends, exit
+	for i = 2, #nodes do
+		local t = signalTrack(nearby, nodes[i - 1], nodes[i])
+		local e = t.comp
+		if not ours(t.id) or e.type ~= enum("BaseEdgeType").NORMAL then return "Unknown" end
+		local start = t.forward and e.node0 or e.node1
+		if i == 2 then ends = degree(start)
+		elseif previous ~= start or degree(start) ~= 2 then return "Unknown" end
+		previous = t.forward and e.node1 or e.node0
+		local objects = e.objects
+		if not objects then return "Unknown" end
+		if #objects > 0 then
+			if i ~= #nodes or #objects ~= 1 or objects[1][2] ~= enum("EdgeObjectType").SIGNAL then return "Unknown" end
+			local id = objects[1][1]
+			if not ours(id) or not correctExit(t, id, path.exit[1], path.exit[2]) then return "Unknown" end
+			exit = true
+		end
+	end
+	if degree(previous) ~= ends then return "Unknown" end
+	if ends == 2 and not exit then return "Single" end
+	if ends == 3 then return exit and "Signalled" or "Joined" end
+	return "Unknown"
+end
+
 -- A track's length along its curve, in metres (its Hermite curve in 32
 -- steps: near enough for SIGNAL_TOLERANCE on the tracks a game draws).
 local function trackLength(t)
@@ -3091,10 +3182,18 @@ end
 function HANDLERS.PlaceSignals(sig)
 	local C = api.type.ComponentType
 	local SIGNAL = enum("EdgeObjectType").SIGNAL
-	local nodes = readNodes("Track")
+	-- Only the AI's two-signal dry run uses the bounded local lookup.
+	local nodes
+	if not dry then nodes = readNodes("Track") end
 	local tracks, seen = {}, {}
 	for i, entry in ipairs(sig.edges) do
-		local t = signalTrack(nodes, entry.edge.a, entry.edge.b)
+		local a, b = entry.edge.a, entry.edge.b
+		local t = signalTrack(nodes or trackNodesAt({a, b}), a, b)
+		if dry then
+			local owned = api.engine.getComponent(t.id, C.PLAYER_OWNED)
+			if not owned or owned.player ~= company() or #t.comp.objects ~= 0
+				or #entry.add ~= 1 or #entry.remove ~= 0 then error("the loop exit changed", 0) end
+		end
 		if seen[t.id] then error("a signal build that names a track twice", 0) end
 		seen[t.id] = true
 		tracks[i] = t
@@ -3643,10 +3742,35 @@ local function lineComponent(data, ctx)
 	return line
 end
 
+-- A line's stops as the game reads them, for the log where it refuses the
+-- line: each stop's station group, the station and terminal it names, and
+-- what that group holds (its stations, and each one's terminals).
+local function stopsSaid(line)
+	local ok, said = pcall(function()
+		local out = {}
+		for i, stop in ipairs(line.stops) do
+			local group = api.engine.getComponent(stop.stationGroup, api.type.ComponentType.STATION_GROUP)
+			local held = {}
+			for k, st in ipairs(group and group.stations or {}) do
+				local station = api.engine.getComponent(st, api.type.ComponentType.STATION)
+				held[k] = tostring(st) .. "/" .. tostring(station and #station.terminals)
+			end
+			out[i] = string.format("%d: group %s station %s terminal %s holds %s", i, tostring(stop.stationGroup),
+				tostring(stop.station), tostring(stop.terminal), table.concat(held, ","))
+		end
+		return table.concat(out, "; ")
+	end)
+	return ok and said or "unread"
+end
+
 function HANDLERS.CreateLine(create, ctx)
 	local line = lineComponent(create.line, ctx)
-	local data, entities = send(api.cmd.makeLineCreateCmd(create.name, tint(create.color),
+	local sent, data, entities = pcall(send, api.cmd.makeLineCreateCmd(create.name, tint(create.color),
 		company(), line))
+	if not sent then
+		log("a line refused, " .. tostring(create.name) .. ": " .. stopsSaid(line))
+		error(data, 0)
+	end
 	return true, madeBy("resultEntity", data, entities)
 end
 
@@ -4148,7 +4272,8 @@ function apply.proposalOf(action, ctx)
 	if type(action) ~= "table" then return nil, "an action is a table" end
 	local kind, body = next(action)
 	if kind == nil or next(action, kind) ~= nil then return nil, "an action is a table of one entry" end
-	if not apply.PREVIEWS[kind] then return nil, "no preview of " .. tostring(kind) end
+	local pair = kind == "PlaceSignals" and ctx and ctx.aiVerdict and body.one_way and #body.edges == 2
+	if not apply.PREVIEWS[kind] and not pair then return nil, "no preview of " .. tostring(kind) end
 	local allowed, why = acceptance.check(action)
 	if not allowed then return nil, why end
 	dry, acting = true, ctx

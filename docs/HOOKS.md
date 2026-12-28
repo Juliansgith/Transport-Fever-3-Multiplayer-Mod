@@ -417,6 +417,13 @@ commands are described in [tpfre](../tools/tpfre/README.md#game-update-workflow-
 at most 60 KiB each. It has no async runtime or network code, so the hook can
 link it. The agent's side is `tpf3mp_agent::bridge`.
 
+Bridge 47 carries a survey larger than one frame as consecutive
+`AiAnswerPart` messages. Each has a question ID, total length, offset and
+at most 48 KiB of data. The agent accepts only one answer at a time,
+up to 512 KiB. It checks all lengths, the order, the repeated ID and
+that the bytes encode exactly one successful `AiAnswer`. Other messages
+keep their existing size limits. This is local to the driver.
+
 - **From the agent (`ToHook`):**
   - `Hello`: always first.
   - `Begin`: a game starts, and saves go in this directory. It also names the
@@ -930,6 +937,15 @@ rules in order:
   checkpoint the steps to it are spread evenly over the calls they take
   (`4 3 3`, not `4 4 2`), over fewer calls while a backlog waits (`5 5`),
   so rooms with checkpoints only a few steps apart keep their pace.
+
+In fast rooms that request at least 16 updates per fixed batch, the
+driver can spread the next checkpoint or known order across the same
+number of calls. For example, 50 available updates in four calls become
+`13 13 12 12`. This avoids a two-update tail that would leave little
+time to compute the following batch while displaying it. When a queued
+order holds back new releases, the driver continues to balance the
+updates leading up to that order. Ordinary room
+rates, the replay cap and outstanding local commands keep their timing.
 
 A rate of steps per call within 0.15 of a whole number is taken as that
 number; a rate between (7 steps a second against 5 calls) carries its
@@ -4047,6 +4063,69 @@ see (sent before the click, without the type); the cost of a type (the
 replay builds at the game's cost for its proposal).
 ### AI players' questions
 
+A question can enter the GUI queue while the hook reads releases
+ahead. It asks about the driver's current view. An earlier command,
+save, load or end still stops the read. The driver confirms the actual
+effect of its actions through subsequent company observations.
+
+Bridge 49 carries the optional adjusted delivery time of each output
+in games that expose it. The industry survey reads
+`api.engine.util.stock.getAdjustedDeliveryTime(id)`, as the cargo
+lifetime window does. Only positive whole seconds fit the answer.
+A missing or invalid read affects just that cargo type. The lookup
+runs once per ID per industry survey, including when a survey spans
+frames. The next survey picks up any change with the year. The value
+stays local to the driver.
+
+Bridge 48 adds local shopping and work trips, unused annual capacity
+for each input, and optional output stock and annual shipments by cargo.
+Only stock groups dedicated to a single product contribute to its
+stock count. A missing observation stays unknown. For station siting,
+the AI compares the industry's local stock list ID with up to 32 entries
+in the station's reported catchment. These IDs are used only within
+the driver's local observations. They never go into the AI memo or a
+room action. A missing list of inputs falls back to remaining output
+capacity. A known list reporting zero room stays zero.
+
+Bridge 46 adds the number of active rival passenger lines per town
+pair in `AiTravel.services`. A line that visits a town more than
+once counts once. The existing list of linked towns can also establish
+that at least one rival serves a corridor.
+
+Bridge 46 adds the optional `AiCompany.infrastructure` to the company
+answer. Annual maintenance covers the company's stations and depots,
+counting each construction once and both halves of a two-sided street
+stop. The estimate follows the facility window's year progression
+and cost settings. The construction and maintenance factors for new
+sites are in thousandths. If those reads fail, existing line journals
+and the fallback capital estimates are still available. The driver
+can log these same company observations locally with
+`RUST_LOG=info,tpf3mp_agent::ai::books=debug`. This adds no queries,
+seat messages, room protocol fields or log format changes.
+
+Bridge 45 added `AiQuestion::RailPath`. The driver supplies up to five
+positions in travel order and the expected exit signal. The mod checks
+nearby track through the octree, including ownership, objects and the
+number of tracks meeting each node. A clear path can be single or have
+a switch at each end. A signalled path also needs the right model and
+position, a one-way `SIGNAL_LIST` entry and a matching directional
+`signalSystem.getSignal` lookup on the transport network. Missing or
+ambiguous data returns `Unknown`. Each side of the loop gets a separate
+frame, with no other AI queries in that frame.
+
+An AI verdict can price a pair of one-way exits together using the
+existing `PlaceSignals` action. It checks both local edges are still
+clear and owned by the company. The normal acceptance switch still
+applies. Player previews and ordered replay keep their existing behavior.
+Only the agent-to-hook bridge version changes.
+
+Bridge 44 added `AiQuestion::BusRoute`. Each direction is a separate
+pathfinder request in bus mode with the existing `AiAnswer::Route`
+reply. The agent checks both before placing intercity stops. Truck
+queries still use `AiQuestion::Route` in truck mode. The agent and hook
+must agree on bridge version. The room protocol and log format stay
+unchanged.
+
 Since bridge version 39 both rooms the agent hands the game, the main
 menu's lobby (`LobbyRoom`) and the running game's (`RoomInfo`), say whether
 its owner may seat AI players (`ai_seats`: the server seats them,
@@ -4055,7 +4134,7 @@ only where it is, and the game's Lua sees it as `room.ai_seats` and
 `status.ai_seats`.
 
 An AI player (docs/AI_PLAYERS.md, D32) thinks in the agent of the member
-whose game drives it, and asks that game about the world (bridge 40):
+whose game drives it, and asks that game about the world (bridge 41):
 the agent sends `ToHook::AiAsk { id, ask }` (`tpf3mp_bridge::ai`: the
 seat's company (its rail stations with their track ends since bridge
 version 33: where the world's track meets each, and whether any does
@@ -4085,7 +4164,12 @@ do; since bridge version 37 what other companies have at it: their
 stations held by a construction within 300 m, and their cargo lines that
 stop at its own station), the streets near a place (each edge's ends, its curve's middle,
 template, owner, objects and structure), whether trucks can drive
-between two places (the game's pathfinder), the vehicle models of a
+between two places (the game's pathfinder; since bridge version 42 with
+how long the road it found is, the lengths of its edges together, each
+path item naming an edge of a `TRANSPORT_NETWORK`; since bridge version
+43 the company answer says of each of its stations how many industries
+and other cargo takers stand in its catchment,
+`catchmentAreaSystem.getStationCatchables(station, true)`), the vehicle models of a
 transport mode (of a cargo: those whose loads take one of its classes,
 with their capacity for it; since bridge version 33 a land vehicle's
 engine power, tractive effort, empty weight, length and whether its
@@ -4095,11 +4179,19 @@ vehicle store reads them), the land on a grid of at most 24 by 24 cells
 within its half diagonal, water, a construction, a street or a track;
 since bridge version 40 whether its constructions are town houses alone,
 the town buildings' own (`TOWN_BUILDING.construction`);
-16 by 16 cells read in about 7 ms on the rig's big fixture), or the
-game's verdict on an action), the session
+16 by 16 cells read in about 7 ms on the rig's big fixture), the towns
+(since bridge version 41 with how many people each one's houses hold
+(`getLandUsePersonCapacities`), the share of them riding lines
+(`getTownLineUsage`) and, for the eight other towns most of them work
+and shop in, how many do and how many of those by a line
+(`getSourceToDestinationCount` for shops and workplaces, the town
+window's destinations; the whole answer 23 ms for the fixture's 55
+towns), or the game's verdict on an action), the session
 hands it on as `Notice::AiAsk`, and `crate::ai` keeps it until the GUI
-takes it. The mod's GUI state (`tpf3mp/ai.lua`, every frame within 1.5
-ms) calls `tpf3mp_native.aiAsk()` for the next question, a table
+takes it. A town survey can span frames, keeping only plain Lua data
+and preserving question order. Costs per question include all its slices.
+A single game operation can still exceed the 1.5 ms frame budget.
+The mod's GUI state (`tpf3mp/ai.lua`) calls `tpf3mp_native.aiAsk()` for the next question, a table
 `{ id, seat, question }` (a verdict's action as the table `apply` reads),
 and answers with `tpf3mp_native.aiAnswer(id, ok, answer)`: a table in the
 game's units, which the hook converts with `tpf3mp_proto::lua::from_lua`
@@ -4112,11 +4204,24 @@ The questions are dropped while a world loads; the agent asks again.
 A verdict is answered alone in its frame and at least 250 ms after the
 last (`ai.VERDICT_GAP`), the questions behind it waiting in their order,
 so several AIs' verdicts are spread over frames rather than stacked in
-one. Where the octree misses one of an edge's ends, the proposal reads
-the network's nodes whole (`tpf3mp/apply.lua`, 26 to 71 ms on the rig's
+one. AI street previews check the street junctions returned by the
+octree directly as well as both ends of nearby edges. A junction can
+be in the search box even when all its edges are absent. A candidate
+must belong to the street network and pass the existing position,
+height and ambiguity checks. If this local lookup fails the preview
+still reads the network's nodes whole (`tpf3mp/apply.lua`, 26 to 71 ms on the rig's
 big fixture); the verdicts share that read for 5 seconds
 (`ai.NODE_CACHE_FOR`, passed as `nodeCache`, dry runs only, never an
 applied action), and a node gone since only makes a verdict refuse.
+The optional Lua call `aiClock()` supplies monotonic seconds from the
+first read in this process. The HUD uses it to budget work in fractions
+of a millisecond. Older hooks use Lua's clock. Neither feeds back into
+the game simulation. The frame report counts survey frames that exceeded
+the budget separately from frames dedicated to build verdicts, including
+the cost of handing an answer back to the hook. The last question in the
+slowest survey frame identifies where work ended in that frame. A question
+can span several frames.
+
 Once a minute while it answers, the mod logs what the answers cost the
 frames, by kind of question (how many, the mean and the slowest, and for
 the slowest verdict its parts: its proposal, apply's parts of that, and
@@ -6226,6 +6331,36 @@ that still receives a fault outside the routines and a write fault
 inside them, and a child process whose stray fault still ends in its
 last-chance filter.
 
+### Wildlife grid boundaries on Steam build 40464
+
+In two [local games](../investigation/AI_NETWORKS_1.7.0.md#two-clients-disagree-on-a-single-row-of-the-wildlife-map)
+a bird chose a different destination before spatial allocations and
+vehicle traffic diverged. The underlying difference was a count of
+nearby fish. The movement notifier checks the 64 m cell of the
+midpoint of a bounding volume. Until the cell changes again, a removal
+must visit the same neighbours as the insertion. At a change of
+exponent, adding or subtracting 64 in single precision can round an
+endpoint onto an adjacent cell. That can leave a residual count or
+subtract from zero in one copy of the map.
+
+`wildlife.rs` checks the single precision calculation on both axes at
+the last instruction before the rectangle is passed to the rasterizer.
+It accepts only the owner's fish and predator grids, a scale and
+radius of 64, and the expected temporary rectangle. When an endpoint
+would give the wrong cell it uses the next lower representable float
+only if that reaches the exact neighbour of the centre cell. Unreadable
+or inconsistent inputs leave the call alone. The code writes only
+the two pairs of floats on that thread's stack. The engine still owns
+positions, map updates, placement scores and random choices.
+
+The selected profile requires the unique site at RVA `0x117df28`.
+The frame, registers, arithmetic, stores, call and start of the grid
+calculation are checked against the mapped image. A missing site or
+a failed installation refuses the hook. An older bundle has no such
+site. Validate its equivalent before enabling this on a different build.
+The hook logs the installation and counts at powers of two. It retains
+no actor identities or world data.
+
 ### The person-order fixes
 
 `crates/tpf3mp-hook/src/persons.rs` ports silver2127's TPF2 Multiplayer
@@ -6466,7 +6601,11 @@ across that gap without discarding earlier evidence.
   divergent checkpoint or its room-wide lane-dump request arrives, each
   game writes the latest 64 retained intervals up to that checkpoint to
   `hook.log`, newest interval first so the byte budget prioritizes the
-  failure. Proven no-op modifications remain in the aggregate counts but
+  failure. A faster peer may already have passed every requested
+  sample. For a valid recent request it still checks its retained
+  operations for the indicated divergence in the current world, subject
+  to the same diagnostic limits. Expired lane samples stay unavailable.
+  Proven no-op modifications remain in the aggregate counts but
   are counted as `unchanged` instead of consuming detail slots.
   This includes an allocator split well before the first lane mismatch,
   without continuously filling the hook's 192 KiB/minute diagnostic upload

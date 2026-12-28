@@ -126,6 +126,7 @@
 //!   cost, in milliseconds: the game's evaluation, filling the renderer and
 //!   composing the terrain, or nothing when the game evaluated nothing.
 //!   Optional in the contract.
+//! - `aiClock()`: optional monotonic seconds for the GUI's survey budget.
 //! - `version`: [`VERSION`].
 //!
 //! Everything reaches Lua through [`LuaApi`]: in the game, the C API
@@ -919,9 +920,11 @@ pub unsafe fn register(api: &LuaApi, l: State) {
                 (b"drawn", native_drawn),
                 (b"drawcost", native_drawcost),
                 (b"undraw", native_undraw),
+                (b"aiClock", native_ai_clock),
                 (b"aiAsk", native_ai_ask),
                 (b"aiSeat", native_ai_seat),
                 (b"aiAnswer", native_ai_answer),
+                (b"aiPage", native_ai_page),
             ] {
                 if api.touserdata.is_none() && matches!(name, b"laneRows" | b"junctionConfig") {
                     continue;
@@ -1703,6 +1706,19 @@ unsafe extern "C-unwind" fn native_previews(l: State) -> c_int {
     unsafe { push_or_nil(api, l, Some(&list)) }
 }
 
+/// Seconds since the first read. Windows Lua's clock rounds to whole
+/// milliseconds, too coarse for a 1.5 ms frame budget. GUI timing only.
+unsafe extern "C-unwind" fn native_ai_clock(l: State) -> c_int {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let Some(api) = API.get() else {
+        return 0;
+    };
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    // SAFETY: Lua supplied this state on its calling thread.
+    unsafe { (api.pushnumber)(l, elapsed.as_secs_f64()) };
+    1
+}
+
 /// `aiAsk()`: the next question an AI seat this game drives asks about the
 /// world (docs/AI_PLAYERS.md), `{ id =, seat = "<64 hex digits>", question
 /// = ... }`: `question` is `"Company"`, `"Towns"`, `{ Streets = { at =, radius
@@ -1777,6 +1793,20 @@ fn ai_question(ask: &tpf3mp_bridge::ai::AiAsk) -> Result<LuaValue, String> {
 /// or with `ok` false why it has none. `true`, or `false` and why the answer
 /// does not read; the agent hears that instead.
 unsafe extern "C-unwind" fn native_ai_answer(l: State) -> c_int {
+    // SAFETY: Lua calls this with its own state, on its thread.
+    unsafe { deliver_ai_answer(l, false) }
+}
+
+/// Optional aiPage(id, index, count, part). Each page is typed before
+/// the next frame and the agent still gets exactly one answer.
+unsafe extern "C-unwind" fn native_ai_page(l: State) -> c_int {
+    // SAFETY: Lua calls this with its own state, on its thread.
+    unsafe { deliver_ai_answer(l, true) }
+}
+
+/// # Safety
+/// Lua's own state, on its thread.
+unsafe fn deliver_ai_answer(l: State, paged: bool) -> c_int {
     let Some(api) = API.get() else {
         return 0;
     };
@@ -1784,13 +1814,14 @@ unsafe extern "C-unwind" fn native_ai_answer(l: State) -> c_int {
     let top = unsafe { (api.gettop)(l) };
     let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: as above.
-        unsafe { ai_answer_from(api, l) }
+        unsafe { ai_answer_from(api, l, paged) }
     }))
     .unwrap_or_else(|_| Err((None, "the hook failed reading the AI answer".into())));
     // SAFETY: as above.
     unsafe { (api.settop)(l, top) };
     let outcome = match read {
-        Ok((id, answer)) => {
+        Ok((_, None)) => Ok(()),
+        Ok((id, Some(answer))) => {
             crate::ai::answer(id, answer);
             Ok(())
         }
@@ -1813,7 +1844,8 @@ unsafe extern "C-unwind" fn native_ai_answer(l: State) -> c_int {
 unsafe fn ai_answer_from(
     api: &LuaApi,
     l: State,
-) -> Result<(u32, Result<tpf3mp_bridge::ai::AiAnswer, Text<256>>), (Option<u32>, String)> {
+    paged: bool,
+) -> Result<(u32, Option<Result<tpf3mp_bridge::ai::AiAnswer, Text<256>>>), (Option<u32>, String)> {
     // SAFETY: the caller's.
     unsafe {
         if (api.gettop)(l) < 3 || (api.type_of)(l, 1) != TNUMBER {
@@ -1825,32 +1857,28 @@ unsafe fn ai_answer_from(
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let id = number as u32;
-        if (api.toboolean)(l, 2) == 0 {
+        if !paged && (api.toboolean)(l, 2) == 0 {
             let why = string_arg(api, l, 3, 256).unwrap_or_else(|| "no answer".to_owned());
-            return Ok((id, Err(Text::lossy(&why))));
+            return Ok((id, Some(Err(Text::lossy(&why)))));
         }
-        if (api.type_of)(l, 3) != TTABLE {
+        let at = if paged { 4 } else { 3 };
+        if (api.type_of)(l, at) != TTABLE {
             return Err((Some(id), "an answer is a table".into()));
         }
         let mut nodes = 0;
-        let tree = read(api, l, 3, 0, &mut nodes).map_err(|why| (Some(id), why))?;
+        let tree = read(api, l, at, 0, &mut nodes).map_err(|why| (Some(id), why))?;
         let answer = tpf3mp_proto::lua::from_lua::<tpf3mp_bridge::ai::AiAnswer>(&tree)
             .map_err(|error| (Some(id), format!("the answer does not read: {error}")))?;
-        // The link carries a message of at most MAX_MESSAGE: one larger
-        // would be refused there, so the agent hears why here.
-        let size = tpf3mp_bridge::encode(&tpf3mp_bridge::ToAgent::AiAnswer {
-            id,
-            answer: Ok(answer.clone()),
-        })
-        .map(|bytes| bytes.len())
-        .unwrap_or(usize::MAX);
-        if size > tpf3mp_bridge::MAX_MESSAGE {
-            return Err((
-                Some(id),
-                format!("the answer is {size} bytes, over the link's message size"),
-            ));
-        }
-        Ok((id, Ok(answer)))
+        // The session encodes once and pages a large survey on the
+        // local link. Avoid a clone and a trial encode on the HUD thread.
+        let complete = if paged {
+            let index = whole_arg(api, l, 2, u32::MAX).map_err(|why| (Some(id), why))?;
+            let count = whole_arg(api, l, 3, u32::MAX).map_err(|why| (Some(id), why))?;
+            crate::ai::page(id, index, count, nodes, answer).map_err(|why| (Some(id), why))?
+        } else {
+            Some(answer)
+        };
+        Ok((id, complete.map(Ok)))
     }
 }
 
@@ -4993,6 +5021,173 @@ my_timetables";
                 "local c = tpf3mp_native.previews()                  return #c, c[1].from:sub(1, 4), tostring(c[1].action), #tpf3mp_native.previews()"
             ),
             Ok("1|abab|nil|0".into())
+        );
+    }
+
+    /// Exercise the shipping answer path with an ordinary fleet and a
+    /// large one. Time only the completed GUI reply, not the survey.
+    #[test]
+    fn ai_pages_only_deliver_one_complete_checked_answer() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        reset();
+        crate::ai::clear();
+        let lua = Lua::new();
+        lua.register();
+        lua.run(
+            r#"
+            page=tpf3mp_native.aiPage
+            function report(index)
+                return {Company={company=7, year=1960, money=440000, month=121750, loans=0,
+                    offers={},owed={},depots={},stations={},lines={},
+                    vehicles={{id=index,line=22,model="bus",worn=12,age=6,idle=false}}}}
+            end
+            assert(page(42,1,3,report(1)))
+            assert(page(42,2,3,report(2)))
+        "#,
+        )
+        .unwrap();
+        assert!(crate::ai::take_answers().is_empty());
+        lua.run("assert(page(42,3,3,report(3)))").unwrap();
+        let answers = crate::ai::take_answers();
+        assert_eq!(answers.len(), 1);
+        let (42, Ok(tpf3mp_bridge::ai::AiAnswer::Company(report))) = &answers[0] else {
+            panic!("missing completed report")
+        };
+        assert_eq!(report.money, 440_000);
+        assert_eq!(
+            report.vehicles.iter().map(|v| v.id.0).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        // No splicing across reconnects, kinds, terms, missing pages or
+        // changes of total. No partial data on a failed last page.
+        lua.run("assert(page(43,1,2,report(1)))").unwrap();
+        crate::ai::clear();
+        lua.run(
+            r#"
+            assert(not page(43,2,2,report(2)))
+            assert(page(44,1,2,report(1)))
+            local other=report(2) other.Company.money=0
+            assert(not page(44,2,2,other))
+            assert(page(45,1,2,report(1)))
+            assert(not page(45,2,2,{Towns={}}))
+            assert(page(46,1,3,report(1)))
+            assert(not page(46,3,3,report(3)))
+            assert(page(47,1,2,report(1)))
+            assert(not page(47,2,3,report(2)))
+            assert(page(48,1,2,report(1)))
+            assert(not page(48,2,2,{Company={}}))
+            assert(not page(49,1.5,2,report(1)))
+            assert(not page(50,1,0,report(1)))
+            assert(page(51,1,2,report(1)))
+            assert(not page(52,2,2,report(2)))
+            local big=report(1)
+            for i=2,513 do big.Company.vehicles[i]=report(i).Company.vehicles[1] end
+            assert(page(53,1,2,big))
+            assert(not page(53,2,2,big))
+        "#,
+        )
+        .unwrap();
+        let failed = crate::ai::take_answers();
+        assert_eq!(failed.len(), 10);
+        assert!(failed.iter().all(|(_, report)| report.is_err()));
+        crate::ai::clear();
+    }
+
+    #[test]
+    #[ignore = "a benchmark: report the cost of handing a fleet to the hook"]
+    fn survey_delivery_cost() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        reset();
+        let lua = Lua::new();
+        lua.register();
+        lua.run(&format!(
+            "package.path = '../../mod/tpf3mp_1/content/scripts/?.lua' AI=(function()\n{}\nend)() BRIDGE=(function()\n{}\nend)()",
+            include_str!("../../../mod/tpf3mp_1/content/scripts/tpf3mp/ai.lua"),
+            include_str!("../../../mod/tpf3mp_1/content/scripts/tpf3mp/bridge.lua")
+        ))
+        .unwrap();
+        lua.run(r#"
+            function timeCompany(n, each, paged)
+                local company={company=1,year=1980,money=12000000,month=121750,stations={},depots={},
+                    lines={},vehicles={},offers={},owed={},loans=0,
+                    infrastructure={annual=200000,construction_scale=3200,maintenance_scale=3200}}
+                for i=1,n do
+                    company.stations[i]={id=i,pos={x=i*100,y=i*50,z=1}, terminals=2,waiting=20,
+                        ends={},reach=3,catchables={i+100,i+200,i+300}}
+                    local fleet={}
+                    for j=1,each do
+                        local v=#company.vehicles+1
+                        fleet[j]=v
+                        company.vehicles[v]={id=v,line=i,model="::/vehicle/bus/yellow_w/yellow_w.mdl",
+                            worn=j*10,age=j*6,idle=false}
+                    end
+                    company.lines[i]={id=i,name="Intercity "..i,stops={i,1+i%n},vehicles=fleet,
+                        load=56,waiting=20,profit=350000,income=550000,recent=100000,round=367,problems=0}
+                end
+                local samples,reply={}, { Company=company }
+                local now,send=tpf3mp_native.aiClock,tpf3mp_native.aiAnswer
+                local link=assert(BRIDGE.attach(tpf3mp_native))
+                local ask,frames=nil,0
+                tpf3mp_native.aiAsk=function() local q=ask ask=nil return q end
+                AI.company=function() return reply end
+                for i=1,41 do
+                    ask={id=i,seat="seat",question="Company"}
+                    local peak=0
+                    frames=0
+                    repeat
+                        local t=now()
+                        local done
+                        if paged then done=AI.serve(link,{})==1
+                        else done=assert(send(i,true,reply)) end
+                        peak=math.max(peak,(now()-t)*1e6)
+                        frames=frames+1
+                        assert(frames<=20)
+                    until done
+                    samples[i]=peak
+                end
+                table.sort(samples)
+                return string.format("frames=%d peak_median_us=%.1f peak_p95_us=%.1f",frames,samples[21],samples[39])
+            end
+        "#).unwrap();
+        for (lines, each) in [(16, 5), (48, 6), (120, 8)] {
+            for paged in [false, true] {
+                crate::ai::clear();
+                let result = lua
+                    .run(&format!("return timeCompany({lines},{each},{paged})"))
+                    .unwrap();
+                let reports = crate::ai::take_answers();
+                assert_eq!(reports.len(), 41);
+                for (i, (id, answer)) in reports.into_iter().enumerate() {
+                    assert_eq!(id as usize, i + 1);
+                    let Ok(tpf3mp_bridge::ai::AiAnswer::Company(c)) = answer else {
+                        panic!("no company")
+                    };
+                    assert_eq!(c.lines.len(), lines);
+                    assert_eq!(c.vehicles.len(), lines * each);
+                    assert_eq!(c.stations[0].pos.x, 100_000);
+                    assert_eq!(
+                        c.vehicles[lines * each - 1].line,
+                        c.lines.last().map(|l| l.id)
+                    );
+                }
+                println!(
+                    "GUI reply {lines} lines, {} vehicles, paged={paged}: {result}",
+                    lines * each
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_optional_ai_clock_is_monotonic() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        reset();
+        let lua = Lua::new();
+        lua.register();
+        assert_eq!(
+            lua.run("local t = tpf3mp_native.aiClock() return tostring(t >= 0 and tpf3mp_native.aiClock() >= t)"),
+            Ok("true".into())
         );
     }
 

@@ -548,6 +548,7 @@ pub struct Bridge<L> {
     scan_plan: Result<tpf3mp_proto::ScanPlan, &'static str>,
     /// The AI seats this game drives.
     ai: crate::ai::AiDriver,
+    surveys: tpf3mp_bridge::ai::AnswerBuffer,
     link: L,
     options: BridgeOptions,
     follower: Option<TurnFollower>,
@@ -747,6 +748,7 @@ impl<L: HookLink> Bridge<L> {
             held_events: VecDeque::new(),
             held_bytes: 0,
             ai: crate::ai::AiDriver::default(),
+            surveys: tpf3mp_bridge::ai::AnswerBuffer::default(),
             held: VecDeque::new(),
         }
     }
@@ -872,7 +874,11 @@ impl<L: HookLink> Bridge<L> {
             return Ok(());
         }
         let ready = self.begun && self.hook_ready && self.world == World::Ready;
-        let speed = self.speed.map_or(100, |speed| speed.0);
+        let rate = self.room.as_ref().map_or(
+            tpf3mp_proto::RoomSettings::DEFAULT.steps_per_second,
+            |room| room.settings.steps_per_second,
+        );
+        let speed = ai_simulation_speed(self.speed.unwrap_or(Speed::NORMAL), rate);
         for out in self.ai.tick(speed, ready) {
             match out {
                 crate::ai::AiOut::Ask { id, ask } => {
@@ -980,6 +986,9 @@ impl<L: HookLink> Bridge<L> {
             if !self.hook_ready && !matches!(message, ToAgent::Hello { .. }) {
                 return Err(BridgeFault::Unexpected("a message before its hello"));
             }
+            if self.surveys.pending() && !matches!(message, ToAgent::AiAnswerPart(_)) {
+                return Err(BridgeError::AnswerParts.into());
+            }
             // What the game reports of a world that is being replaced
             // describes nothing the room plays.
             let current = self.world == World::Ready;
@@ -1022,6 +1031,11 @@ impl<L: HookLink> Bridge<L> {
                     self.commands += 1;
                 }
                 ToAgent::AiAnswer { id, answer } => self.ai.answer(id, answer),
+                ToAgent::AiAnswerPart(part) => {
+                    if let Some((id, answer)) = self.surveys.push(part)? {
+                        self.ai.answer(id, Ok(answer));
+                    }
+                }
                 ToAgent::Ran { step } if current => {
                     self.progress = Some(step);
                     self.status(|status| status.step = Some(step));
@@ -2240,6 +2254,16 @@ pub(crate) struct Outbox {
 /// About how much the outbox holds before the bridge stops taking turns.
 const OUTBOX_BYTES: usize = 16 << 20;
 
+/// A TF3 simulation step always advances 200 ms. The local rig can ask
+/// for more of them per second. Give planning (loan deadlines, departures
+/// and survey intervals) the combined pace, leaving action limits on the
+/// real clock and the hook's speed control at the selected multiplier.
+fn ai_simulation_speed(speed: Speed, rate: u16) -> u16 {
+    let percent = u32::from(speed.0) * u32::from(rate)
+        / u32::from(tpf3mp_proto::RoomSettings::DEFAULT.steps_per_second);
+    u16::try_from(percent).unwrap_or(u16::MAX)
+}
+
 /// The speed to tell the hook after a turn at `now`: the turn's, unless
 /// the hook was last told it. The first turn always tells it, so the game's
 /// Multiplayer window shows a room at normal speed too.
@@ -3255,6 +3279,15 @@ mod tests {
             playout.on_turn(follower.sealed_through(), follower.speed(), now);
         }
         (follower, playout)
+    }
+
+    #[test]
+    fn ai_plans_departures_at_the_combined_step_rate_and_room_speed() {
+        assert_eq!(ai_simulation_speed(Speed(400), 5), 400);
+        assert_eq!(ai_simulation_speed(Speed(400), 10), 800);
+        assert_eq!(ai_simulation_speed(Speed(200), 20), 800);
+        assert_eq!(ai_simulation_speed(Speed::PAUSED, 20), 0);
+        assert_eq!(ai_simulation_speed(Speed::MAX, 240), u16::MAX);
     }
 
     #[test]

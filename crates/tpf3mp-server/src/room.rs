@@ -779,10 +779,57 @@ pub(crate) struct Timeouts {
 enum Pace {
     /// Loading the world after the start; holds the clock.
     Loading,
+    /// A pacing player was sent a replacement world. Its first report
+    /// after loading must name the save's executed step.
+    Reloading(u64),
+    /// Replaying the sealed backlog of a shared reload. Keep the
+    /// frontier fixed until this player is within the pacing window.
+    Replaying(u64),
     /// Executing close to the frontier; the slowest of these paces the room.
     Following(u64),
     /// Too far behind to pace the room (after reconnecting, for example).
     CatchingUp(Option<u64>),
+}
+
+impl Member {
+    fn offered_world(&mut self, step: u64, now: Instant) {
+        match self.pace {
+            Pace::Loading => {}
+            Pace::CatchingUp(_) => self.pace = Pace::CatchingUp(None),
+            Pace::Following(_) | Pace::Reloading(_) | Pace::Replaying(_) => {
+                self.pace = Pace::Reloading(step);
+                self.advanced = now;
+            }
+        }
+    }
+
+    fn progress(&mut self, step: u64, sealed: u64, window: u64, now: Instant) {
+        let near = step.saturating_add(window) >= sealed;
+        let pace = match self.pace {
+            // Progress in flight from the old world can be *ahead*
+            // of the load. Only the exact load acknowledgement counts.
+            Pace::Reloading(expected) if step != expected => return,
+            Pace::Following(previous) | Pace::Replaying(previous) if step <= previous => return,
+            Pace::Reloading(_) | Pace::Replaying(_) if !near => Pace::Replaying(step),
+            Pace::CatchingUp(_) if !near => Pace::CatchingUp(Some(step)),
+            _ => Pace::Following(step),
+        };
+        if !matches!(pace, Pace::CatchingUp(_)) {
+            self.advanced = now;
+        }
+        self.pace = pace;
+    }
+
+    fn stalled(&self, sealed: u64, started: Instant, now: Instant, timeouts: Timeouts) -> bool {
+        match self.pace {
+            Pace::Loading => now.saturating_duration_since(started) >= timeouts.load,
+            Pace::Reloading(_) => now.saturating_duration_since(self.advanced) >= timeouts.load,
+            Pace::Following(step) | Pace::Replaying(step) => {
+                step < sealed && now.saturating_duration_since(self.advanced) >= timeouts.stall
+            }
+            Pace::CatchingUp(_) => false,
+        }
+    }
 }
 
 enum Phase {
@@ -2947,21 +2994,7 @@ impl Room {
             member.pace = Pace::CatchingUp(None);
             return;
         }
-        let pace = match member.pace {
-            Pace::Loading => Pace::Following(step),
-            Pace::Following(previous) => Pace::Following(previous.max(step)),
-            Pace::CatchingUp(_) if step.saturating_add(window) >= sealed => Pace::Following(step),
-            Pace::CatchingUp(_) => Pace::CatchingUp(Some(step)),
-        };
-        let moved = match (member.pace, pace) {
-            (Pace::Following(before), Pace::Following(after)) => after > before,
-            (_, Pace::Following(_)) => true,
-            _ => false,
-        };
-        if moved {
-            member.advanced = Instant::now();
-        }
-        member.pace = pace;
+        member.progress(step, sealed, window, Instant::now());
     }
 
     /// Stops members who stopped advancing from holding the room: one that
@@ -2978,19 +3011,11 @@ impl Room {
                 member.advanced = now;
                 continue;
             }
-            let stalled = match member.pace {
-                Pace::Loading => now.saturating_duration_since(started) >= self.timeouts.load,
-                Pace::Following(step) => {
-                    step < sealed
-                        && now.saturating_duration_since(member.advanced) >= self.timeouts.stall
-                }
-                Pace::CatchingUp(_) => false,
-            };
-            if stalled {
+            if member.stalled(sealed, started, now, self.timeouts) {
                 info!(room = %self.id, player = %member.player, pace = ?member.pace, "a member stopped advancing; the room no longer waits for it");
                 metrics::increment(&self.metrics.stalls);
                 member.pace = match member.pace {
-                    Pace::Following(step) => Pace::CatchingUp(Some(step)),
+                    Pace::Following(step) | Pace::Replaying(step) => Pace::CatchingUp(Some(step)),
                     _ => Pace::CatchingUp(None),
                 };
             }
@@ -3016,6 +3041,11 @@ impl Room {
         else {
             return;
         };
+        // The stream now names the new world. A final report in
+        // flight before its load acknowledgement belongs to the old one.
+        if matches!(self.members[order].pace, Pace::Reloading(_)) {
+            return;
+        }
         if step == 0 || !step.is_multiple_of(interval) || step > game.sealed_through {
             debug!(room = %self.id, %player, step, "ignoring a checkpoint that is not due");
             return;
@@ -3154,7 +3184,10 @@ impl Room {
         };
         // Only a member whose stream carried the save can have made it.
         let member = &self.members[order];
-        if !member.streaming || member.stream_from > event {
+        if !member.streaming
+            || member.stream_from > event
+            || matches!(member.pace, Pace::Reloading(_))
+        {
             debug!(room = %self.id, %player, event, "ignoring a report of a save this member never saw");
             return;
         }
@@ -3540,10 +3573,8 @@ impl Room {
             member.needs = Needs::Nothing;
             member.offered = offered;
             member.loaded = offered;
-            // A player still loading the first world keeps holding the
-            // clock; anyone else catches up.
-            if member.pace != Pace::Loading {
-                member.pace = Pace::CatchingUp(None);
+            if let Some((step, _, _)) = handed {
+                member.offered_world(step, now);
             }
             member.stream_from = stream_from;
         }
@@ -4092,7 +4123,7 @@ fn holds_clock(member: &Member) -> bool {
 fn round_complete(members: &[Member], round: &Round) -> bool {
     members
         .iter()
-        .filter(|m| m.streaming && matches!(m.pace, Pace::Loading | Pace::Following(_)))
+        .filter(|m| m.streaming && !matches!(m.pace, Pace::CatchingUp(_)))
         .all(|m| round.reports.iter().any(|report| report.player == m.player))
 }
 
@@ -4104,7 +4135,7 @@ fn save_complete(members: &[Member], round: &SaveRound) -> bool {
         .filter(|m| {
             m.streaming
                 && m.stream_from <= round.point.event
-                && matches!(m.pace, Pace::Loading | Pace::Following(_))
+                && !matches!(m.pace, Pace::CatchingUp(_))
         })
         .all(|m| {
             round
@@ -4204,7 +4235,7 @@ fn slowest_pacer(members: &[Member]) -> Option<u64> {
     let mut slowest: Option<u64> = None;
     for member in members.iter().filter(|m| holds_clock(m)) {
         match member.pace {
-            Pace::Loading => return None,
+            Pace::Loading | Pace::Reloading(_) | Pace::Replaying(_) => return None,
             Pace::Following(step) => {
                 slowest = Some(slowest.map_or(step, |current| current.min(step)));
             }
@@ -5985,6 +6016,55 @@ mod tests {
             assert!(decide_round(&mut round).is_empty(), "step {step}");
             assert!(game.rounds.insert(step, round).is_none());
         }
+    }
+
+    #[test]
+    fn both_players_hold_the_clock_while_reloading_a_shared_save() {
+        // A 40464 rebase from step 58,912. The second peer took 27s
+        // to report a load, longer than the ordinary 20s stall timeout.
+        // Old progress could put it back on the clock before the load,
+        // then demote it while it was still loading. Its checks eventually
+        // arrived more than 30s late and stopped being compared.
+        let started = Instant::now();
+        let now = started + Duration::from_secs(400);
+        let stalled = Timeouts {
+            stall: Duration::from_secs(20),
+            load: Duration::from_secs(300),
+            abandoned: Duration::from_secs(3600),
+        };
+        let mut players = [59_447, 59_425].map(|p| Member {
+            pace: Pace::Following(p),
+            streaming: true,
+            ..test_member()
+        });
+        let (snapshot, frontier, window) = (58_912, 59_470, 160);
+        for m in &mut players {
+            m.offered_world(snapshot, now);
+        }
+        let first = now + Duration::from_secs(17);
+        players[0].progress(snapshot, frontier, window, first);
+        players[0].progress(59_360, frontier, window, first);
+        assert_eq!(players[0].pace, Pace::Following(59_360));
+        // A final packet from the replaced world comes in late.
+        players[1].progress(59_445, frontier, window, now);
+        assert_eq!(slowest_pacer(&players), None);
+        let later = now + Duration::from_secs(27);
+        assert!(!players[1].stalled(frontier, started, later, stalled));
+        assert!(players[1].stalled(frontier, started, now + stalled.load, stalled));
+        players[1].progress(snapshot, frontier, window, later);
+        assert_eq!(slowest_pacer(&players), None, "still replaying the backlog");
+        assert!(players[1].stalled(frontier, started, later + stalled.stall, stalled));
+        players[1].progress(59_320, frontier, window, later);
+        assert_eq!(slowest_pacer(&players), Some(59_320));
+
+        // A new connection that was already catching up cannot block
+        // everyone by joining late, and still has to get close to pace.
+        players[1].pace = Pace::CatchingUp(None);
+        players[1].offered_world(snapshot, later);
+        players[1].progress(snapshot, frontier, window, later);
+        assert_eq!(slowest_pacer(&players), Some(59_360));
+        players[1].progress(59_310, frontier, window, later);
+        assert_eq!(slowest_pacer(&players), Some(59_310));
     }
 
     fn test_member() -> Member {

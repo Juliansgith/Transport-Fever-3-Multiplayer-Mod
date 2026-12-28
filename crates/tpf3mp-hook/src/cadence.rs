@@ -499,6 +499,34 @@ impl Cadence {
                 (nominal + repay, Pick::Repay)
             }
         };
+        // A fast test room can demand the full native batch limit.
+        // The game computes a batch while showing its predecessor.
+        // A tiny last batch then leaves no time to compute the next
+        // full one (16,16,16,2 at a 50-step checkpoint). Divide the
+        // work over the same number of calls (13,13,12,12). Keep
+        // short caps, history replay and ordinary rooms unchanged.
+        let limit = u64::from(crate::step::MAX_STEPS_PER_CALL);
+        let boundary = if barrier {
+            to_checkpoint.min(available)
+        } else {
+            to_checkpoint
+        };
+        let steps = if self.fixed
+            && base >= limit
+            && u64::from(cap) == limit
+            && steps >= limit
+            && boundary > limit
+            && !command
+            && !self.paused
+            // An ordered event blocks the read of later releases.
+            // Its timestamp can age while we drain a perfectly known
+            // queue. A genuine release drought still drains at once.
+            && (barrier || !stale)
+        {
+            boundary.div_ceil(boundary.div_ceil(limit))
+        } else {
+            steps
+        };
         choice.steps = u32::try_from(steps.min(u64::from(cap))).unwrap_or(cap);
         choice.pick = pick;
         choice
@@ -593,6 +621,87 @@ impl CatchUp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_order_hides_new_releases_while_a_fast_room_catches_up() {
+        let start = Instant::now();
+        let mut cadence = Cadence::new(true);
+        cadence.set_fixed(true);
+        cadence.begin(20);
+        cadence.speed(Speed(400));
+        let mut first = 1u64;
+        let mut got = Vec::new();
+        // Keep the same frontier for two complete checks and one order.
+        // On the second check there has been no new visible release
+        // for longer than STALE_AFTER. The order is already on hand.
+        for n in 0..10 {
+            let at = start + Duration::from_millis(n * 160);
+            let remaining = 50 - ((first - 1) % 50);
+            let choice = cadence.choose(
+                first,
+                119,
+                u32::try_from(remaining.min(16)).unwrap(),
+                remaining,
+                true,
+                false,
+                at,
+            );
+            assert_eq!(choice.pick, Pick::Barrier);
+            assert!(choice.steps > 0 && choice.steps <= choice.cap);
+            first += u64::from(choice.steps);
+            got.push(choice.steps);
+        }
+        assert_eq!(got, [13, 13, 12, 12, 13, 13, 12, 12, 10, 9]);
+        assert_eq!(first, 120);
+    }
+
+    #[test]
+    fn fast_rooms_share_a_checkpoint_across_the_same_number_of_batches() {
+        let start = Instant::now();
+        for boundary in 16u64..=96 {
+            for barrier in [false, true] {
+                let mut cadence = Cadence::new(true);
+                cadence.set_fixed(true);
+                cadence.begin(20);
+                cadence.speed(Speed(400));
+                let mut first = 1;
+                let mut groups = Vec::new();
+                while first <= boundary {
+                    let left = boundary - first + 1;
+                    // In one case a release stream goes past the checkpoint.
+                    // In the other, an order arrives before that checkpoint.
+                    let (released, to_checkpoint) = if barrier {
+                        (boundary, left + 20)
+                    } else {
+                        (boundary + 160, left)
+                    };
+                    let cap = u32::try_from(left.min(16)).unwrap();
+                    let choice =
+                        cadence.choose(first, released, cap, to_checkpoint, barrier, false, start);
+                    assert!((1..=cap).contains(&choice.steps));
+                    groups.push(choice.steps);
+                    first += u64::from(choice.steps);
+                }
+                assert_eq!(first, boundary + 1);
+                assert_eq!(groups.len() as u64, boundary.div_ceil(16));
+                let low = groups.iter().min().unwrap();
+                let high = groups.iter().max().unwrap();
+                assert!(high - low <= 1, "{boundary} {barrier}: {groups:?}");
+                if boundary == 50 {
+                    assert_eq!(groups, [13, 13, 12, 12]);
+                }
+            }
+        }
+        // Default 4x and history replay keep their usual drain sizes.
+        for (rate, cap) in [(5, 16), (20, 64)] {
+            let mut cadence = Cadence::new(true);
+            cadence.set_fixed(true);
+            cadence.begin(rate);
+            cadence.speed(Speed(400));
+            let choice = cadence.choose(1, 200, cap, 80, true, false, start);
+            assert_eq!(choice.steps, cap);
+        }
+    }
 
     #[test]
     fn capped_far_feedback_does_not_time_drains_or_checkpoint_tails_as_steady() {

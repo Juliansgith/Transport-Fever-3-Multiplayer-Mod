@@ -12,13 +12,13 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
-use tpf3mp_bridge::ai::{AiLand, AiStreet, land};
+use tpf3mp_bridge::ai::{AiLand, AiQuestion, AiStreet, land};
 use tpf3mp_proto::{
     BoundedVec, Text,
     action::{
-        ConstructionBuild, EdgeEnds, EdgeObjectKind, EdgeRef, Link, Network, Param, ParamValue,
-        PlaceStop, Polyline, Pos, ResName, Resolve, Structure, Tangent, TrackBuild, Transform,
-        UnitDir, Vertex,
+        ConstructionBuild, EdgeEnds, EdgeRef, Fraction, Link, Network, NewSignal, Param,
+        ParamValue, PlaceSignals, Polyline, Pos, ResName, Resolve, SignalEdge, Structure, Tangent,
+        TrackBuild, Transform, Vertex,
     },
 };
 
@@ -84,13 +84,19 @@ pub const DEPOT_TRIES: usize = DEPOT_PLACES.len() + DEPOT_LINE_PLACES.len();
 /// (8.5 % and 55 m to build), for early locomotives and a line's speed.
 pub const MAX_GRADE: f64 = 0.025;
 pub const STEEPEST: f64 = 0.04;
+/// The grades a line may climb at where none within [`STEEPEST`] meets
+/// what it must cross, tried in turn: a street cleared by a bridge 7.5 m
+/// up and a level crossing 150 m on leave no heights at 4 %, and a line of
+/// 8.9 km found none between any of its station places (run 66). Each
+/// metre beyond [`MAX_GRADE`] still costs [`STEEP`], so the line is steep
+/// only where it must be; the simple track builds to 8.5 %.
+pub const STEEPER: [f64; 2] = [0.06, 0.075];
 pub const MIN_RADIUS: f64 = 180.0;
 /// What a metre climbed or fallen beyond [`MAX_GRADE`] costs: dear enough
 /// that a line keeps to its grade unless it cannot, for a steep line slows
 /// its trains, which no build price shows.
 pub const STEEP: f64 = 100_000.0;
-/// The land grid's cell, in metres, and a tile's cells a side: a tile is
-/// one question, about 7 ms of the driving game's frame.
+/// The land grid's cell, in metres. The driver reads a tile a few cells at a time.
 pub const STEP: f64 = 40.0;
 /// How far a passenger station reaches people on foot, in metres walked
 /// from its front: along its own street to the nearest of the town's, then
@@ -147,7 +153,10 @@ pub const FRONT_JOINS: usize = 4;
 /// on open ground (up to 800,000 for its 40 by 20 metres), over a track's
 /// width of some 8 m.
 pub const HOUSE_PER_M: f64 = 8_000.0;
+/// The grid still rounds to the same 16-cell boundaries. In any
+/// complete 48 x 48 block four 24-cell questions replace nine.
 pub const TILE: u8 = 16;
+const LARGE_TILE: u8 = 24;
 /// How far beyond the line's two ends the land is read, in metres.
 pub const MARGIN: f64 = 480.0;
 /// How far the line runs straight out of a station before the route
@@ -589,6 +598,24 @@ fn depot_joined(
 /// the most houses on foot ([`Land::people`]) first.
 #[allow(clippy::cast_precision_loss)]
 pub fn sites(land: &Land, target: P, other: P, radii: &[f64], passengers: bool) -> Vec<Station> {
+    sites_of(land, target, other, radii, passengers, 3)
+}
+
+/// [`sites`] for stations of `modules` track modules (3, 4, 6, 8 or 10, as
+/// the station tool's lengths go): a longer train needs longer platforms.
+#[allow(clippy::cast_precision_loss)]
+pub fn sites_of(
+    land: &Land,
+    target: P,
+    other: P,
+    radii: &[f64],
+    passengers: bool,
+    modules: i32,
+) -> Vec<Station> {
+    // As the station tool lays them out (`modular_station.script.lua`,
+    // `createTemplateFn`): the odd module of an even count at its inner end.
+    let first = -((modules - 1) / 2);
+    let last = first + modules - 1;
     let towards = (other.y - target.y).atan2(other.x - target.x);
     let mut out = Vec::new();
     for r in radii {
@@ -625,6 +652,8 @@ pub fn sites(land: &Land, target: P, other: P, radii: &[f64], passengers: bool) 
                     angle_between(a, towards),
                     Station {
                         passengers,
+                        first,
+                        last,
                         ..Station::new(origin, heading)
                     },
                 )
@@ -683,6 +712,25 @@ pub struct Land {
     pub read: Vec<bool>,
 }
 
+/// A rectangle of large tiles and two disjoint strips of small ones.
+/// The order and coordinates depend only on the survey bounds.
+fn tiles(w: usize, h: usize) -> impl Iterator<Item = (usize, usize, u8)> {
+    let block = 3 * usize::from(TILE);
+    let (x, y) = (w / block * block, h / block * block);
+    [
+        (0, 0, x, y, LARGE_TILE),
+        (x, 0, w, y, TILE),
+        (0, y, w, h, TILE),
+    ]
+    .into_iter()
+    .flat_map(|(left, bottom, right, top, size)| {
+        let step = usize::from(size);
+        (bottom..top)
+            .step_by(step)
+            .flat_map(move |j| (left..right).step_by(step).map(move |i| (i, j, size)))
+    })
+}
+
 impl Land {
     /// The grid around a line from `a` to `b`, [`MARGIN`] beyond both,
     /// whole tiles, nothing read yet.
@@ -705,49 +753,50 @@ impl Land {
             h,
             z: vec![0.0; w * h],
             flags: vec![0; w * h],
-            read: vec![false; tw * th],
+            read: vec![false; tiles(w, h).count()],
         }
     }
 
-    fn tiles_wide(&self) -> usize {
-        self.w / usize::from(TILE)
-    }
-
-    /// The next tile not read yet: its number and its first cell's centre.
+    /// Index, first cell's centre and side of the next unread tile.
     #[allow(clippy::cast_precision_loss)]
-    pub fn next_tile(&self) -> Option<(usize, Pos)> {
+    pub fn next_tile(&self) -> Option<(usize, Pos, u8)> {
         let n = self.read.iter().position(|r| !r)?;
-        let tw = self.tiles_wide();
-        let (tx, ty) = (n % tw, n / tw);
-        let tile = f64::from(TILE) * STEP;
+        let (x, y, size) = tiles(self.w, self.h).nth(n)?;
         let at = P {
-            x: self.x0 + tx as f64 * tile,
-            y: self.y0 + ty as f64 * tile,
+            x: self.x0 + x as f64 * STEP,
+            y: self.y0 + y as f64 * STEP,
             z: 0.0,
         };
-        Some((n, at.pos()))
+        Some((n, at.pos(), size))
     }
 
-    /// The game's answer for tile `n`, put in its place.
-    pub fn put(&mut self, n: usize, answer: &AiLand) {
-        let t = usize::from(TILE);
-        let tw = self.tiles_wide();
-        let (tx, ty) = (n % tw, n / tw);
+    /// Missing cells cannot count as clear, level ground. Reject the
+    /// entire answer before writing either array.
+    pub fn put(&mut self, n: usize, answer: &AiLand) -> bool {
+        let Some((x, y, size)) = tiles(self.w, self.h).nth(n) else {
+            return false;
+        };
+        let t = usize::from(size);
+        if answer.heights.len() != t * t
+            || answer.flags.len() != t * t
+            || self.read.get(n) != Some(&false)
+            || self.z.len() != self.w * self.h
+            || self.flags.len() != self.z.len()
+            || x + t > self.w
+            || y + t > self.h
+        {
+            return false;
+        }
         for j in 0..t {
             for i in 0..t {
                 let k = j * t + i;
-                let cell = (ty * t + j) * self.w + tx * t + i;
-                if let (Some(z), Some(f)) = (answer.heights.get(k), answer.flags.get(k))
-                    && cell < self.z.len()
-                {
-                    self.z[cell] = f64::from(*z) / 100.0;
-                    self.flags[cell] = *f;
-                }
+                let cell = (y + j) * self.w + x + i;
+                self.z[cell] = f64::from(answer.heights[k]) / 100.0;
+                self.flags[cell] = answer.flags[k];
             }
         }
-        if let Some(r) = self.read.get_mut(n) {
-            *r = true;
-        }
+        self.read[n] = true;
+        true
     }
 
     /// The cell a point falls in, if on the grid.
@@ -1082,7 +1131,14 @@ pub const SEARCH_MOST: usize = 200_000;
 /// `from` to the one [`LEAD`] short of `to`. It turns 22.5° at most a
 /// step, never on two steps running, each turn costing a little, and keeps
 /// off built land and other tracks.
-#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+///
+/// A long line over rough land opens more states than [`SEARCH_MOST`]
+/// before it arrives: its estimate, flat track all the way, is far under
+/// what earth and bridges cost, and the search spreads wide. It is then
+/// searched again [`GREEDY`] times as keen on getting nearer, three times
+/// as long: a dearer line than the cheapest, where there was none. Every
+/// AI of runs 67 to 72 found "no route" for an 8.4 km oil railway reckoned
+/// at seven million a year in fares.
 pub fn route(
     land: &Land,
     prices: &Prices,
@@ -1090,6 +1146,33 @@ pub fn route(
     from_heading: f64,
     to: P,
     to_heading: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let search = |keen: f64, most: usize| {
+        route_keen(land, prices, from, from_heading, to, to_heading, keen, most)
+    };
+    search(1.0, SEARCH_MOST).or_else(|| search(GREEDY, 3 * SEARCH_MOST))
+}
+
+/// How much more than flat track a metre still to go counts in a route's
+/// second search.
+pub const GREEDY: f64 = 3.0;
+
+/// [`route`]'s search, a metre still to go counted `keen` times flat
+/// track's price, opening `most` states at most.
+#[allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
+fn route_keen(
+    land: &Land,
+    prices: &Prices,
+    from: P,
+    from_heading: f64,
+    to: P,
+    to_heading: f64,
+    keen: f64,
+    most: usize,
 ) -> Option<Vec<(f64, f64)>> {
     let flat = prices.ground(0.0);
     let (fx, fy) = unit(from_heading);
@@ -1104,10 +1187,11 @@ pub fn route(
         d: nearest_move(from_heading),
         turned: true,
     };
-    // No metre costs less than flat track: the estimate never overshoots.
+    // No metre costs less than flat track: at `keen` 1 the estimate never
+    // overshoots.
     let h = |i: usize, j: usize| {
         let (x, y) = land.centre(i, j);
-        flat * (x - goal_x).hypot(y - goal_y)
+        keen * flat * (x - goal_x).hypot(y - goal_y)
     };
     let mut open = BinaryHeap::new();
     let mut best: HashMap<State, f64> = HashMap::new();
@@ -1136,7 +1220,7 @@ pub fn route(
             return Some(cells);
         }
         opened += 1;
-        if opened > SEARCH_MOST {
+        if opened > most {
             return None;
         }
         let here = land.centre(state.i, state.j);
@@ -1468,6 +1552,24 @@ fn kinds(hold: Hold, z: f64) -> &'static [Kind] {
     clippy::cast_precision_loss
 )]
 pub fn profile(land: &Land, prices: &Prices, nodes: &[Node], holds: &[Hold]) -> Option<Vec<Node>> {
+    std::iter::once(STEEPEST)
+        .chain(STEEPER)
+        .find_map(|steepest| profile_within(land, prices, nodes, holds, steepest))
+}
+
+/// [`profile`] with no grade steeper than `steepest`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn profile_within(
+    land: &Land,
+    prices: &Prices,
+    nodes: &[Node],
+    holds: &[Hold],
+    steepest: f64,
+) -> Option<Vec<Node>> {
     let n = nodes.len();
     if n < 2 || holds.len() != n {
         return None;
@@ -1521,7 +1623,7 @@ pub fn profile(land: &Land, prices: &Prices, nodes: &[Node], holds: &[Hold]) -> 
     }
     for k in 1..n {
         let len = lengths[k - 1];
-        let reach = (STEEPEST * len / LEVEL).ceil() as usize;
+        let reach = (steepest * len / LEVEL).ceil() as usize;
         for i in 0..count {
             if !allowed(k, i) {
                 continue;
@@ -1535,7 +1637,7 @@ pub fn profile(land: &Land, prices: &Prices, nodes: &[Node], holds: &[Hold]) -> 
                 }
                 let z0 = height(k - 1, j);
                 // Held heights lie off the levels by up to half of one.
-                if (z1 - z0).abs() > STEEPEST * len + LEVEL / 2.0 {
+                if (z1 - z0).abs() > steepest * len + LEVEL / 2.0 {
                     continue;
                 }
                 // A level crossing lies level: the game refuses one on a
@@ -1831,6 +1933,57 @@ pub fn tightest(nodes: &[Node]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// On straight, level ground three 100 m edges can be laid as two
+/// 150 m edges with the same alignment. Keep crossings, structures,
+/// grades and bends exactly as planned. The normal verdict and piece
+/// limits still apply to the result.
+pub(crate) fn compact_straights(nodes: &[Node]) -> Vec<Node> {
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut i = 0;
+    while i < nodes.len() {
+        let a = nodes[i];
+        if let Some(span) = nodes.get(i..i + 4) {
+            let b = span[3];
+            let dx = b.at.x - a.at.x;
+            let dy = b.at.y - a.at.y;
+            let length = dx.hypot(dy);
+            let heading = dy.atan2(dx);
+            let flat = (260.0..=320.0).contains(&length)
+                && span.iter().all(|n| {
+                    n.kind == Kind::Ground
+                        && n.crossing.is_none()
+                        && (n.at.z - a.at.z).abs() < 0.0005
+                        && angle_between(n.heading, heading) < 1e-5
+                        && ((n.at.x - a.at.x) * dy - (n.at.y - a.at.y) * dx).abs() < 0.001 * length
+                })
+                && span.windows(2).all(|pair| {
+                    let p = pair[0].at;
+                    let q = pair[1].at;
+                    (q.x - p.x) * dx + (q.y - p.y) * dy > 0.0
+                });
+            if flat {
+                let half = cost(&span[..3]) * 0.5;
+                out.push(Node { cost: half, ..a });
+                out.push(Node {
+                    at: P {
+                        x: a.at.x + dx / 2.0,
+                        y: a.at.y + dy / 2.0,
+                        z: a.at.z,
+                    },
+                    heading,
+                    cost: half,
+                    ..a
+                });
+                i += 3;
+                continue;
+            }
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
 /// One build of a line's track: the nodes it lays, from `first` to `last`,
 /// and what it should cost.
 #[derive(Debug, Clone, PartialEq)]
@@ -1848,11 +2001,38 @@ pub struct Piece {
 /// [`Resolve::Split`]s the street edge). Each edge's tangents follow the
 /// track's heading, their length the edge's; a bridge is `prices`'s bridge.
 pub fn pieces(nodes: &[Node], year: i32, prices: &Prices) -> Vec<Piece> {
+    split_pieces(nodes, year, prices, false)
+}
+
+/// Group up to nine plain ground links or one kilometre per order.
+/// The alignment, price estimate and all vertices are unchanged. Keep
+/// short trials over structures and crossings so refusals stay local.
+pub(crate) fn split_pieces(
+    nodes: &[Node],
+    year: i32,
+    prices: &Prices,
+    group_ground: bool,
+) -> Vec<Piece> {
     let mut out = Vec::new();
     let last = nodes.len().saturating_sub(1);
     let mut k = 0;
     while k < last {
         let mut end = (k + PIECE_EDGES).min(last);
+        if group_ground {
+            let mut metres = 0.0;
+            for (i, pair) in nodes[k..].windows(2).take(9).enumerate() {
+                let (a, b) = (pair[0], pair[1]);
+                metres += a.at.flat_distance(b.at);
+                if a.kind != Kind::Ground
+                    || a.crossing.is_some()
+                    || b.crossing.is_some()
+                    || metres > 1_000.0
+                {
+                    break;
+                }
+                end = end.max(k + i + 1);
+            }
+        }
         while end < last && nodes[end].crossing.is_some() {
             end += 1;
         }
@@ -1936,6 +2116,8 @@ pub const LOOP_OFFSET: f64 = 5.0;
 /// The edges of line a passing loop runs beside: about 300 m, room for a
 /// train of six wagons to wait clear of the other's.
 pub const LOOP_EDGES: usize = 3;
+/// The same for a train of twelve: about 400 m.
+pub const LOOP_EDGES_LONG: usize = 4;
 /// The most a passing loop's stretch of line turns, node to node.
 pub const LOOP_TURN: f64 = 3.0 * std::f64::consts::PI / 180.0;
 /// The shortest line given a passing loop, in metres.
@@ -1972,21 +2154,33 @@ fn beside(node: &Node, side: f64) -> P {
 /// twice as long gets two, and room for three trains.
 pub const LOOP_SPACING: f64 = 2_500.0;
 
+/// Keep a loop straight, on ordinary lengths of track. Check this
+/// again when recovering the site from a previous driver.
+pub(crate) fn suitable_span(span: &[Node]) -> bool {
+    span.windows(2).all(|w| {
+        let (a, b) = (w[0], w[1]);
+        let length = a.at.flat_distance(b.at);
+        let direction = (b.at.y - a.at.y).atan2(b.at.x - a.at.x);
+        (80.0..=165.0).contains(&length)
+            && (b.at.z - a.at.z).abs() <= length * MAX_GRADE + 0.002
+            && angle_between(a.heading, b.heading) <= LOOP_TURN
+            && angle_between(a.heading, direction) <= LOOP_TURN
+            && angle_between(b.heading, direction) <= LOOP_TURN
+    })
+}
+
 /// The side a passing loop beside the line's nodes from `k` may take, if
 /// it fits there: [`LOOP_EDGES`] edges on the ground, straight (each node
 /// turned [`LOOP_TURN`] at most), crossing no street, clear of the
 /// stations, with free land on that side of them.
-fn loop_fits(land: &Land, nodes: &[Node], k: usize) -> Option<f64> {
-    if k == 0 || k + LOOP_EDGES + 1 >= nodes.len() {
+fn loop_fits(land: &Land, nodes: &[Node], k: usize, edges: usize) -> Option<f64> {
+    if k == 0 || k + edges + 1 >= nodes.len() {
         return None;
     }
-    let span = &nodes[k..=k + LOOP_EDGES];
-    let ground = span[..LOOP_EDGES].iter().all(|n| n.kind == Kind::Ground)
+    let span = &nodes[k..=k + edges];
+    let ground = span[..edges].iter().all(|n| n.kind == Kind::Ground)
         && span.iter().all(|n| n.crossing.is_none());
-    let straight = span
-        .windows(2)
-        .all(|w| angle_between(w[0].heading, w[1].heading) <= LOOP_TURN);
-    if !ground || !straight {
+    if !ground || !suitable_span(span) {
         return None;
     }
     [1.0, -1.0].into_iter().find(|side| {
@@ -2002,26 +2196,40 @@ fn loop_fits(land: &Land, nodes: &[Node], k: usize) -> Option<f64> {
 /// [`LOOP_FROM`], else one for each [`LOOP_SPACING`] of it (one at least),
 /// each as near its even share of the line as one fits ([`loop_fits`]), no
 /// two touching. Each loop's first node and side, along the line.
+pub fn loop_sites(land: &Land, nodes: &[Node], edges: usize) -> Vec<(usize, f64)> {
+    select_loops(land, nodes, edges, false)
+}
+
+/// A single loop serves two trains best near the middle, even on a
+/// line long enough for more than one loop.
+pub(crate) fn middle_loop(land: &Land, nodes: &[Node], edges: usize) -> Option<(usize, f64)> {
+    select_loops(land, nodes, edges, true).into_iter().next()
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-pub fn loop_sites(land: &Land, nodes: &[Node]) -> Vec<(usize, f64)> {
+fn select_loops(land: &Land, nodes: &[Node], edges: usize, single: bool) -> Vec<(usize, f64)> {
     let mut along = vec![0.0];
     for w in nodes.windows(2) {
         along.push(along.last().copied().unwrap_or(0.0) + w[0].at.flat_distance(w[1].at));
     }
     let length = along.last().copied().unwrap_or(0.0);
-    if nodes.len() < LOOP_EDGES + 3 || length < LOOP_FROM {
+    if nodes.len() < edges + 3 || length < LOOP_FROM {
         return Vec::new();
     }
-    let count = ((length / LOOP_SPACING).floor() as usize).max(1);
+    let count = if single {
+        1
+    } else {
+        ((length / LOOP_SPACING).floor() as usize).max(1)
+    };
     let mut out: Vec<(usize, f64)> = Vec::new();
     for i in 1..=count {
         let target = length * i as f64 / (count + 1) as f64;
-        let middle = |k: usize| (along[k] + along[k + LOOP_EDGES]) / 2.0;
-        let mut firsts: Vec<usize> = (1..nodes.len().saturating_sub(LOOP_EDGES + 1)).collect();
+        let middle = |k: usize| (along[k] + along[k + edges]) / 2.0;
+        let mut firsts: Vec<usize> = (1..nodes.len().saturating_sub(edges + 1)).collect();
         firsts.sort_by(|a, b| {
             (middle(*a) - target)
                 .abs()
@@ -2031,11 +2239,11 @@ pub fn loop_sites(land: &Land, nodes: &[Node]) -> Vec<(usize, f64)> {
             // Apart from the loops chosen: a node of single track between.
             let apart = out
                 .iter()
-                .all(|(o, _)| k > o + LOOP_EDGES + 1 || k + LOOP_EDGES + 1 < *o);
+                .all(|(o, _)| k > o + edges + 1 || k + edges + 1 < *o);
             if !apart {
                 return None;
             }
-            loop_fits(land, nodes, k).map(|side| (k, side))
+            loop_fits(land, nodes, k, edges).map(|side| (k, side))
         });
         out.extend(site);
     }
@@ -2046,8 +2254,14 @@ pub fn loop_sites(land: &Land, nodes: &[Node]) -> Vec<(usize, f64)> {
 /// `k`, where it leaves the line as a switch, `side` of it, back onto it at
 /// node `k` + [`LOOP_EDGES`]; each edge's tangents along the line's heading,
 /// its inner nodes at the line's heights.
-pub fn passing_loop(nodes: &[Node], k: usize, side: f64, year: i32) -> Option<TrackBuild> {
-    let m = k + LOOP_EDGES;
+pub fn passing_loop(
+    nodes: &[Node],
+    k: usize,
+    edges: usize,
+    side: f64,
+    year: i32,
+) -> Option<TrackBuild> {
+    let m = k + edges;
     let at = |i: usize| {
         if i == k || i == m {
             nodes[i].at
@@ -2110,102 +2324,74 @@ pub fn passing_loop(nodes: &[Node], k: usize, side: f64, year: i32) -> Option<Tr
 /// beside the trains it controls on a right-hand railway (as on TPF2).
 pub const FORWARD_LEFT: bool = false;
 
-/// A point `t` along the cubic Hermite curve from `a` (tangent `ta`) to
-/// `b` (tangent `tb`), and its unit direction there, as the game draws an
-/// edge.
-fn hermite(a: P, ta: (f64, f64, f64), b: P, tb: (f64, f64, f64), t: f64) -> (P, (f64, f64, f64)) {
-    let (t2, t3) = (t * t, t * t * t);
-    let (h00, h10, h01, h11) = (
-        2.0 * t3 - 3.0 * t2 + 1.0,
-        t3 - 2.0 * t2 + t,
-        -2.0 * t3 + 3.0 * t2,
-        t3 - t2,
-    );
-    let at = P {
-        x: h00 * a.x + h10 * ta.0 + h01 * b.x + h11 * tb.0,
-        y: h00 * a.y + h10 * ta.1 + h01 * b.y + h11 * tb.1,
-        z: h00 * a.z + h10 * ta.2 + h01 * b.z + h11 * tb.2,
-    };
-    let (d00, d10, d01, d11) = (
-        6.0 * t2 - 6.0 * t,
-        3.0 * t2 - 4.0 * t + 1.0,
-        -6.0 * t2 + 6.0 * t,
-        3.0 * t2 - 2.0 * t,
-    );
-    let d = (
-        d00 * a.x + d10 * ta.0 + d01 * b.x + d11 * tb.0,
-        d00 * a.y + d10 * ta.1 + d01 * b.y + d11 * tb.1,
-        d00 * a.z + d10 * ta.2 + d01 * b.z + d11 * tb.2,
-    );
-    let n = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt().max(1e-9);
-    (at, (d.0 / n, d.1 / n, d.2 / n))
-}
+/// The two paths, each in its train's direction. Use exactly the same
+/// exit edge, side and position for construction and confirmation. A
+/// reverse path already reverses the side relative to the original edge.
+pub(crate) struct LoopPaths([BoundedVec<Pos, 5>; 2]);
 
-/// A one-way signal on the track edge from `a` (heading `ha`) to `b`
-/// (heading `hb`), `t` along it, passing trains towards `b` (`forward`) or
-/// towards `a`: the signal tool's placement, its place on the edge's curve
-/// as the edge was laid (its tangents along the headings, as long as the
-/// edge).
-#[allow(clippy::cast_possible_truncation)]
-fn one_way_signal(a: P, ha: f64, b: P, hb: f64, t: f64, forward: bool, year: i32) -> PlaceStop {
-    let len = a.flat_distance(b);
-    let tangent = |h: f64| {
-        let (ux, uy) = unit(h);
-        (ux * len, uy * len, b.z - a.z)
-    };
-    let (at, d) = hermite(a, tangent(ha), b, tangent(hb), t);
-    let micro = |v: f64| (v * 1_000_000.0).round() as i32;
-    PlaceStop {
-        edge: EdgeRef {
-            network: Network::Track,
-            ends: EdgeEnds {
-                a: a.pos(),
-                b: b.pos(),
-            },
-        },
-        at: at.pos(),
-        left: if forward { FORWARD_LEFT } else { !FORWARD_LEFT },
-        direction: UnitDir {
-            x: micro(d.0),
-            y: micro(d.1),
-            z: micro(d.2),
-        },
-        model: res(signal_model(year)),
-        two_sided: false,
-        object: EdgeObjectKind::Signal,
-        one_way: true,
-        name: None,
-        params: BoundedVec::default(),
+impl LoopPaths {
+    pub(crate) fn new(
+        nodes: &[Node],
+        k: usize,
+        edges: usize,
+        side: f64,
+        year: i32,
+    ) -> Option<Self> {
+        let span = nodes.get(k..=k.checked_add(edges)?)?;
+        if !(LOOP_EDGES..=LOOP_EDGES_LONG).contains(&edges) || !suitable_span(span) {
+            return None;
+        }
+        let main = span.iter().map(|n| n.at.pos()).collect();
+        let back = passing_loop(nodes, k, edges, side, year)?
+            .polyline
+            .vertices
+            .iter()
+            .rev()
+            .map(|v| v.pos)
+            .collect();
+        Some(Self([
+            BoundedVec::new(main).ok()?,
+            BoundedVec::new(back).ok()?,
+        ]))
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn exit() -> NewSignal {
+        NewSignal {
+            at: Fraction(((1.0 - SIGNAL_AT) * 1_000_000.0).round() as i32),
+            left: FORWARD_LEFT,
+        }
+    }
+
+    pub(crate) fn question(&self, siding: bool, year: i32) -> AiQuestion {
+        AiQuestion::RailPath {
+            nodes: self.0[usize::from(siding)].clone(),
+            exit: (Text::lossy(signal_model(year)), Self::exit()),
+        }
+    }
+
+    /// The two one-way exits belong in a single signal-tool proposal.
+    pub(crate) fn signals(&self, year: i32) -> Option<PlaceSignals> {
+        let mut edges = Vec::with_capacity(2);
+        for path in &self.0 {
+            let &[.., a, b] = path.as_ref() else {
+                return None;
+            };
+            edges.push(SignalEdge {
+                edge: EdgeEnds { a, b },
+                add: BoundedVec::new(vec![Self::exit()]).ok()?,
+                remove: BoundedVec::default(),
+            });
+        }
+        Some(PlaceSignals {
+            model: Text::lossy(signal_model(year)),
+            one_way: true,
+            params: BoundedVec::default(),
+            edges: BoundedVec::new(edges).ok()?,
+        })
     }
 }
 
-/// The two one-way signals of a passing loop beside nodes from `k`: on the
-/// line's own track by the loop's far end, passing trains towards the
-/// line's far end; on the loop's track by its near end, passing trains
-/// back. So each direction keeps to its own track through the loop and
-/// waits at its exit, clear of the other, for the single track ahead.
-pub fn loop_signals(nodes: &[Node], k: usize, side: f64, year: i32) -> [PlaceStop; 2] {
-    let m = k + LOOP_EDGES;
-    let main = one_way_signal(
-        nodes[m - 1].at,
-        nodes[m - 1].heading,
-        nodes[m].at,
-        nodes[m].heading,
-        1.0 - SIGNAL_AT,
-        true,
-        year,
-    );
-    let back = one_way_signal(
-        nodes[k].at,
-        nodes[k].heading,
-        beside(&nodes[k + 1], side),
-        nodes[k + 1].heading,
-        SIGNAL_AT,
-        false,
-        year,
-    );
-    [main, back]
-}
 /// How near a new station's free end a rail depot of its own must join
 /// the track for the new line to share it, in metres.
 pub const DEPOT_SHARE: f64 = 400.0;
@@ -2372,6 +2558,62 @@ mod tests {
     }
     fn p(x: f64, y: f64) -> P {
         P { x, y, z: 10.0 }
+    }
+
+    #[test]
+    fn missing_tile_data_cannot_leave_flat_buildable_ground() {
+        let mut map = Land::around(p(0.0, 0.0), p(2300.0, 6800.0));
+        let answer = AiLand {
+            heights: Default::default(),
+            flags: Default::default(),
+        };
+        map.put(0, &answer);
+        assert_eq!(map.next_tile().unwrap().0, 0);
+    }
+
+    #[test]
+    fn fewer_land_questions_cover_the_same_corridor() {
+        let map = Land::around(p(0.0, 0.0), p(2300.0, 6800.0));
+        // Retain every 40 m sample and the existing search bounds.
+        assert_eq!((map.w, map.h), (96, 208));
+        assert_eq!(map.read.len(), 38);
+        // Each mixed-size layout covers every cell exactly once,
+        // including maps too narrow for one large block.
+        for wide in 1..=7 {
+            for high in 1..=7 {
+                let (w, h) = (wide * 16, high * 16);
+                let mut hits = vec![0; w * h];
+                for (x, y, size) in tiles(w, h) {
+                    let t = usize::from(size);
+                    assert!(t * t <= tpf3mp_bridge::ai::MAX_AI_LAND);
+                    assert!(x + t <= w && y + t <= h);
+                    for row in y..y + t {
+                        for i in x..x + t {
+                            hits[row * w + i] += 1;
+                        }
+                    }
+                }
+                assert!(hits.iter().all(|n| *n == 1));
+            }
+        }
+        let mut map = map;
+        while let Some((n, at, size)) = map.next_tile() {
+            let t = usize::from(size);
+            let p = P::of(at);
+            let (x, y) = map.cell(p.x, p.y).unwrap();
+            let heights = (0..t * t)
+                .map(|k| i32::try_from((y + k / t) * map.w + x + k % t).unwrap())
+                .collect();
+            let answer = AiLand {
+                heights: tpf3mp_proto::BoundedVec::new(heights).unwrap(),
+                flags: tpf3mp_proto::BoundedVec::new(vec![land::WATER; t * t]).unwrap(),
+            };
+            assert!(map.put(n, &answer));
+        }
+        for (i, z) in map.z.iter().enumerate() {
+            assert_eq!(*z, f64::from(u32::try_from(i).unwrap()) / 100.0);
+            assert_eq!(map.flags[i], land::WATER);
+        }
     }
 
     /// Flat land at 10 m with town houses wherever `houses` says, and
@@ -2692,6 +2934,69 @@ mod tests {
         }
         land.read.iter_mut().for_each(|r| *r = true);
         land
+    }
+
+    #[test]
+    fn a_long_line_over_rough_land_is_found_by_a_keener_search() {
+        // Hills and hollows 40 m high and deep every few hundred metres,
+        // 11 km across: the cheapest way opens more states than a search
+        // may.
+        let (a, b) = (p(0.0, 0.0), p(11_000.0, 2_000.0));
+        let mut land = Land::around(a, b);
+        for j in 0..land.h {
+            for i in 0..land.w {
+                let (x, y) = land.centre(i, j);
+                land.z[j * land.w + i] = 40.0 * (x / 260.0).sin() * (y / 310.0).cos();
+            }
+        }
+        land.read.iter_mut().for_each(|r| *r = true);
+        let prices = Prices::default();
+        let exact = route_keen(&land, &prices, a, 0.0, b, 0.0, 1.0, SEARCH_MOST);
+        assert!(
+            exact.is_none(),
+            "the cheapest way, within the search's most"
+        );
+        let found = route(&land, &prices, a, 0.0, b, 0.0).expect("a way all the same");
+        let (first, last) = (found[0], found[found.len() - 1]);
+        assert!((first.0 - a.x).hypot(first.1 - a.y) <= 2.0 * LEAD);
+        assert!((last.0 - b.x).hypot(last.1 - b.y) <= 2.0 * LEAD);
+        // A short line is searched once, as before: the cheapest.
+        let near = p(2_000.0, 500.0);
+        assert_eq!(
+            route(&land, &prices, a, 0.0, near, 0.0),
+            route_keen(&land, &prices, a, 0.0, near, 0.0, 1.0, SEARCH_MOST)
+        );
+    }
+
+    #[test]
+    fn a_long_station_lies_as_the_station_tool_lays_one() {
+        // Six modules: -2..3, the tool's fourth length (240 m).
+        let (target, other) = (p(0.0, 0.0), p(2_000.0, 0.0));
+        let land = flat(target, other, |_, _| false);
+        let long = sites_of(&land, target, other, &[200.0], false, 6);
+        assert!(!long.is_empty());
+        for s in &long {
+            assert_eq!((s.first, s.last), (-2, 3));
+            let build = s.build(1923, 7, "Freight").unwrap();
+            assert!(
+                build
+                    .params
+                    .iter()
+                    .any(|p| p.key.as_str() == "length" && p.value == ParamValue::Int(4))
+            );
+            let tracks = build
+                .params
+                .iter()
+                .filter(|p| {
+                    p.key.as_str().starts_with("modules[84") && p.key.as_str().ends_with(".name")
+                })
+                .count();
+            assert_eq!(tracks, 6);
+        }
+        // The short one, as before.
+        for s in sites(&land, target, other, &[200.0], false) {
+            assert_eq!((s.first, s.last), (-1, 1));
+        }
     }
 
     #[test]
@@ -3127,6 +3432,95 @@ mod tests {
     }
 
     #[test]
+    fn only_compact_straight_level_track_without_structures_or_crossings() {
+        let nodes: Vec<_> = (0..=18)
+            .map(|k| Node {
+                cost: 5_000.0,
+                ..Node::on(p(f64::from(k) * 100.0, 0.0), 0.0)
+            })
+            .collect();
+        let short = compact_straights(&nodes);
+        assert_eq!(short.len(), 13);
+        assert_eq!(cost(&short), cost(&nodes));
+        assert_eq!(short.first().unwrap().at, nodes[0].at);
+        assert_eq!(short.last().unwrap().at, nodes[18].at);
+        assert_eq!(pieces(&short, 1923, &PRICES).len(), 2);
+        assert_eq!(pieces(&nodes, 1923, &PRICES).len(), 3);
+        let a = nodes[1];
+        for change in [
+            Node {
+                at: P { z: 10.1, ..a.at },
+                ..a
+            },
+            Node {
+                at: P { y: 1.0, ..a.at },
+                ..a
+            },
+            Node { heading: 0.02, ..a },
+            Node {
+                kind: Kind::Tunnel,
+                ..a
+            },
+            Node {
+                kind: Kind::Bridge,
+                ..a
+            },
+            Node {
+                crossing: Some(EdgeEnds {
+                    a: p(100.0, -50.0).pos(),
+                    b: p(100.0, 50.0).pos(),
+                }),
+                ..a
+            },
+        ] {
+            let span = [nodes[0], change, nodes[2], nodes[3]];
+            assert_eq!(compact_straights(&span), span);
+        }
+    }
+
+    #[test]
+    fn fast_orders_keep_the_profile_and_limit_complex_pieces() {
+        let mut nodes: Vec<_> = (0..=27)
+            .map(|k| Node {
+                cost: 5_000.0,
+                ..Node::on(
+                    P {
+                        x: f64::from(k) * 100.0,
+                        y: 0.0,
+                        z: 10.0 + f64::from(k),
+                    },
+                    0.0,
+                )
+            })
+            .collect();
+        // The last node has no outgoing edge.
+        nodes.last_mut().unwrap().cost = 0.0;
+        let grouped = split_pieces(&nodes, 1923, &PRICES, true);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped.iter().map(|p| p.cost).sum::<f64>(), cost(&nodes));
+        for p in &grouped {
+            assert_eq!(p.last - p.first, 9);
+            assert!(
+                p.build
+                    .polyline
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos)
+                    .eq(nodes[p.first..=p.last].iter().map(|n| n.at.pos()))
+            );
+        }
+        nodes[2].kind = Kind::Bridge;
+        nodes[12].crossing = Some(EdgeEnds {
+            a: p(1200.0, -50.0).pos(),
+            b: p(1200.0, 50.0).pos(),
+        });
+        let mixed = split_pieces(&nodes, 1923, &PRICES, true);
+        assert_eq!(mixed[0].last, PIECE_EDGES);
+        assert_eq!(mixed[1].last, 13);
+        assert!(mixed.iter().all(|p| nodes[p.last].crossing.is_none()));
+    }
+
+    #[test]
     fn pieces_chain_from_station_to_station() {
         let (a, b) = (p(0.0, 0.0), p(2_000.0, 0.0));
         let land = flat(a, b, |_, _| false);
@@ -3224,19 +3618,67 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_must_clear_a_street_too_soon_for_its_grade_climbs_steeper() {
+        // Flat land; a street it may not cross on the level 120 m out of
+        // one station and 120 m short of the other: a bridge 7.5 m up needs
+        // 6.25 %, where the line keeps to 4 % wherever it can.
+        let (a, b) = (p(0.0, 0.0), p(240.0, 0.0));
+        let land = flat(a, b, |_, _| false);
+        let nodes = [
+            Node::on(a, 0.0),
+            Node::on(p(60.0, 0.0), 0.0),
+            Node::on(p(120.0, 0.0), 0.0),
+            Node::on(p(180.0, 0.0), 0.0),
+            Node::on(b, 0.0),
+        ];
+        let holds = [
+            Hold::At(10.0),
+            Hold::Free,
+            Hold::Clear(10.0),
+            Hold::Free,
+            Hold::At(10.0),
+        ];
+        assert!(
+            profile_within(&land, &PRICES, &nodes, &holds, STEEPEST).is_none(),
+            "no heights within 4 %"
+        );
+        let planned = profile(&land, &PRICES, &nodes, &holds).expect("heights at a steeper grade");
+        assert!(planned[2].at.z >= 10.0 + OVER - 1e-9, "{}", planned[2].at.z);
+        let steepest = planned
+            .windows(2)
+            .map(|w| (w[1].at.z - w[0].at.z).abs() / w[0].at.flat_distance(w[1].at))
+            .fold(0.0, f64::max);
+        // Held heights lie off the levels by up to half of one.
+        assert!(
+            steepest <= STEEPER[1] + LEVEL / 2.0 / 60.0 + 1e-9,
+            "{steepest}"
+        );
+        // A line with room keeps to its grade as before.
+        let easy = [
+            Hold::At(10.0),
+            Hold::Free,
+            Hold::Free,
+            Hold::Free,
+            Hold::At(10.0),
+        ];
+        let level = profile(&land, &PRICES, &nodes, &easy).unwrap();
+        assert!((level[2].at.z - 10.0).abs() < LEVEL);
+    }
+
+    #[test]
     fn a_long_line_gets_a_passing_loop_with_a_signal_at_each_exit() {
         let (a, b) = (p(0.0, 0.0), p(3_000.0, 0.0));
         let land = flat(a, b, |_, _| false);
         let cells = route(&land, &PRICES, a, 0.0, b, 0.0).unwrap();
         let nodes = track(&land, &PRICES, a, 0.0, b, 0.0, &cells).unwrap();
-        let sites = loop_sites(&land, &nodes);
+        let sites = loop_sites(&land, &nodes, LOOP_EDGES);
         assert_eq!(sites.len(), 1, "one loop on 3 km");
         let (k, side) = sites[0];
         // Near the middle, clear of the stations.
         let m = k + LOOP_EDGES;
         assert!(k > 0 && m < nodes.len() - 1);
         assert!(nodes[k].at.x > 800.0 && nodes[m].at.x < 2_200.0, "{k}");
-        let build = passing_loop(&nodes, k, side, 1923).unwrap();
+        let build = passing_loop(&nodes, k, LOOP_EDGES, side, 1923).unwrap();
         let v = &build.polyline.vertices;
         assert_eq!(v.len(), LOOP_EDGES + 1);
         // Off the line's nodes at its ends, as switches; beside it between.
@@ -3252,37 +3694,41 @@ mod tests {
             assert!((d - LOOP_OFFSET).abs() < 0.01, "{d}");
             assert_eq!(vertex.resolve, Resolve::New);
         }
-        let [main, back] = loop_signals(&nodes, k, side, 1923);
-        for s in [&main, &back] {
-            assert_eq!(s.object, EdgeObjectKind::Signal);
-            assert!(s.one_way);
-            assert_eq!(s.edge.network, Network::Track);
-            assert_eq!(s.model.as_str(), "infrastructure/signal/signal_path_a.con");
+        let paths = LoopPaths::new(&nodes, k, LOOP_EDGES, side, 1923).unwrap();
+        let pair = paths.signals(1923).unwrap();
+        assert_eq!(pair.edges.len(), 2);
+        assert!(pair.one_way);
+        assert_eq!(
+            pair.model.as_str(),
+            "infrastructure/signal/signal_path_a.con"
+        );
+        let (main, back) = (&pair.edges[0], &pair.edges[1]);
+        // The line's own track passes trains on. The opposite exit on
+        // the siding names the actual laid edge in reverse.
+        assert_eq!(main.edge.a, nodes[m - 1].at.pos());
+        assert_eq!(main.edge.b, nodes[m].at.pos());
+        assert!(main.edge.b.x > main.edge.a.x);
+        assert_eq!(back.edge.a, v[1].pos);
+        assert_eq!(back.edge.b, nodes[k].at.pos());
+        assert!(back.edge.b.x < back.edge.a.x);
+        for exit in [main, back] {
+            assert!(exit.remove.is_empty());
+            assert_eq!(exit.add.len(), 1);
+            assert_eq!(exit.add[0].left, FORWARD_LEFT);
+            assert_eq!(exit.add[0].at, Fraction(250_000));
+            let length = P::of(exit.edge.a).flat_distance(P::of(exit.edge.b));
+            assert!(length * 0.75 > 60.0, "clear of the switch");
         }
-        // On the line's own track by the loop's far end, passing trains on.
-        assert_eq!(main.edge.ends.a, nodes[m - 1].at.pos());
-        assert_eq!(main.edge.ends.b, nodes[m].at.pos());
-        assert_eq!(main.left, FORWARD_LEFT);
-        // Clear of the switches, where the game takes a signal.
-        let at = P::of(main.at);
-        assert!(at.flat_distance(nodes[m].at) > 60.0, "{at:?}");
-        assert!(at.flat_distance(nodes[m].at) > at.flat_distance(nodes[m - 1].at));
-        assert!(main.direction.x > 900_000, "{:?}", main.direction);
-        // On the loop's by its near end, passing trains back.
-        assert_eq!(back.edge.ends.a, nodes[k].at.pos());
-        assert_eq!(back.edge.ends.b, v[1].pos);
-        assert_eq!(back.left, !FORWARD_LEFT);
-        assert!(P::of(back.at).flat_distance(nodes[k].at) > 60.0);
         // A short line has none, nor one whose middle is all built about.
         let (c, d) = (p(0.0, 0.0), p(1_500.0, 0.0));
         let short = flat(c, d, |_, _| false);
         let cells = route(&short, &PRICES, c, 0.0, d, 0.0).unwrap();
         let nodes = track(&short, &PRICES, c, 0.0, d, 0.0, &cells).unwrap();
-        assert!(loop_sites(&short, &nodes).is_empty());
+        assert!(loop_sites(&short, &nodes, LOOP_EDGES).is_empty());
         let crowded = flat(a, b, |_, y| y.abs() > 0.0 && y.abs() < 60.0);
         let cells: Vec<(f64, f64)> = (0..=75).map(|i| (f64::from(i) * 40.0, 0.0)).collect();
         let nodes = align(&crowded, a, 0.0, b, 0.0, &cells);
-        assert!(loop_sites(&crowded, &nodes).is_empty());
+        assert!(loop_sites(&crowded, &nodes, LOOP_EDGES).is_empty());
     }
 
     #[test]
@@ -3291,7 +3737,7 @@ mod tests {
         let land = flat(a, b, |_, _| false);
         let cells = route(&land, &PRICES, a, 0.0, b, 0.0).unwrap();
         let nodes = track(&land, &PRICES, a, 0.0, b, 0.0, &cells).unwrap();
-        let sites = loop_sites(&land, &nodes);
+        let sites = loop_sites(&land, &nodes, LOOP_EDGES);
         assert_eq!(sites.len(), 2, "{sites:?}");
         // Near a third and two thirds of the line, single track between.
         let (k0, k1) = (sites[0].0, sites[1].0);

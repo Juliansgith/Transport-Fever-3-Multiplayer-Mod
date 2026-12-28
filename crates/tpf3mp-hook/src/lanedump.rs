@@ -75,6 +75,29 @@ pub struct Ask {
     pub diverged: u64,
 }
 
+/// An expired lane sample cannot be reconstructed. A peer can still
+/// compare its allocator history for a valid, recent checkpoint.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    Invalid(String),
+    Past { next: u64, history: Option<u64> },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Past { next, history } => {
+                write!(f, "this game is past its steps (it runs step {next} next)")?;
+                if let Some(step) = history {
+                    write!(f, ", checking retained operations for step {step}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The chat line for `ask`.
 pub fn announce(ask: &Ask) -> String {
     let join = |items: &mut dyn Iterator<Item = String>| items.collect::<Vec<_>>().join(",");
@@ -340,7 +363,7 @@ impl LaneDumps {
         next_step: u64,
         interval: u64,
         now: Instant,
-    ) -> Option<Result<Ask, String>> {
+    ) -> Option<Result<Ask, Refused>> {
         let ask = parse(text)?;
         Some(self.take_heard(ask, next_step, interval, now))
     }
@@ -351,9 +374,9 @@ impl LaneDumps {
         next_step: u64,
         interval: u64,
         now: Instant,
-    ) -> Result<Ask, String> {
+    ) -> Result<Ask, Refused> {
         if self.setting.off {
-            return Err(format!("lane dumps are off ({ENV})"));
+            return Err(Refused::Invalid(format!("lane dumps are off ({ENV})")));
         }
         if interval == 0
             || ask.lanes.is_empty()
@@ -361,32 +384,46 @@ impl LaneDumps {
             || ask.steps.is_empty()
             || ask.steps.len() > CHECKPOINTS
         {
-            return Err("it names no lanes or steps, or too many".into());
+            return Err(Refused::Invalid(
+                "it names no lanes or steps, or too many".into(),
+            ));
         }
         if ask
             .steps
             .iter()
             .any(|s| *s == 0 || !s.is_multiple_of(interval))
         {
-            return Err(format!(
+            return Err(Refused::Invalid(format!(
                 "a step it names is not a checkpoint (every {interval})"
-            ));
+            )));
         }
         let furthest = next_step.saturating_add(MAX_AHEAD.saturating_mul(interval));
         if ask.steps.iter().any(|s| *s > furthest) {
-            return Err(format!(
+            return Err(Refused::Invalid(format!(
                 "a step it names lies more than {MAX_AHEAD} checkpoints ahead"
-            ));
+            )));
         }
         if ask.steps.iter().all(|s| *s < next_step) {
-            return Err(format!(
-                "this game is past its steps (it runs step {next_step} next)"
-            ));
+            let recent = next_step.saturating_sub(ask.diverged)
+                <= interval
+                    .saturating_mul(crate::persons::freed_ids::trace::KEPT_CHECKPOINTS as u64);
+            let comparable = recent
+                && self.rested(now)
+                && ask.diverged != 0
+                && ask.diverged.is_multiple_of(interval)
+                && ask.steps.iter().all(|&s| s > ask.diverged)
+                && ask.lanes.iter().all(|&lane| lane < LANES);
+            return Err(Refused::Past {
+                next: next_step,
+                history: comparable.then_some(ask.diverged),
+            });
         }
         // The same steps as a dump taken: its lanes join; else one a minute.
         let joins = ask.steps.iter().all(|s| self.planned.contains_key(s));
         if !joins && !self.rested(now) {
-            return Err("a lane dump was asked for less than a minute ago".into());
+            return Err(Refused::Invalid(
+                "a lane dump was asked for less than a minute ago".into(),
+            ));
         }
         self.plan(&ask, now);
         Ok(ask)
@@ -540,7 +577,7 @@ mod tests {
             diverged: 400,
         });
         let refused = dumps.heard(&later, 410, EVERY, t0 + Duration::from_secs(30));
-        assert!(matches!(refused, Some(Err(why)) if why.contains("minute")));
+        assert!(matches!(refused, Some(Err(why)) if why.to_string().contains("minute")));
         assert!(dumps.heard(&later, 410, EVERY, t0 + GAP).unwrap().is_ok());
         assert_eq!(
             dumps.heard("hello", 410, EVERY, t0 + GAP),
@@ -613,6 +650,84 @@ mod tests {
                 .is_err()
         );
         assert_eq!(off.diverged(250, &[3], 262, EVERY, now), None);
+    }
+
+    #[test]
+    fn a_late_peer_can_still_compare_retained_allocator_history() {
+        let now = Instant::now();
+        let ask = Ask {
+            lanes: vec![3],
+            steps: vec![58_100, 58_150],
+            diverged: 58_050,
+        };
+        let late = |setting, ask: &Ask, next| {
+            let mut d = LaneDumps::new(setting);
+            let result = d
+                .heard(&announce(ask), next, EVERY, now)
+                .unwrap()
+                .unwrap_err();
+            assert!(d.take(58_100).is_none());
+            result
+        };
+        let malformed = Ask {
+            steps: vec![],
+            ..ask.clone()
+        };
+        assert!(
+            LaneDumps::new(Setting::default())
+                .heard(&announce(&malformed), 59_447, EVERY, now)
+                .is_none()
+        );
+        let why = late(Setting::default(), &ask, 59_447);
+        assert_eq!(
+            why,
+            Refused::Past {
+                next: 59_447,
+                history: Some(58_050)
+            }
+        );
+        for invalid in [
+            Ask {
+                diverged: 0,
+                ..ask.clone()
+            },
+            Ask {
+                lanes: vec![LANES],
+                ..ask.clone()
+            },
+            Ask {
+                diverged: 58_051,
+                ..ask.clone()
+            },
+            Ask {
+                diverged: 58_200,
+                ..ask.clone()
+            },
+            Ask {
+                steps: vec![58_101],
+                ..ask.clone()
+            },
+            Ask {
+                steps: vec![0],
+                ..ask.clone()
+            },
+        ] {
+            assert!(
+                !late(Setting::default(), &invalid, 59_447)
+                    .to_string()
+                    .contains("retained")
+            );
+        }
+        assert!(
+            !late(Setting::default(), &ask, 100_000)
+                .to_string()
+                .contains("retained")
+        );
+        assert!(
+            !late(Setting::from_env(Some("off")).0, &ask, 59_447)
+                .to_string()
+                .contains("retained")
+        );
     }
 
     #[test]

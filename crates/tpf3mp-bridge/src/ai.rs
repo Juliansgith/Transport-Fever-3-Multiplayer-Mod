@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use tpf3mp_proto::{
     BoundedVec, Payload, PlayerId, Text,
-    action::{LineId, LoanTerms, Pos, ResName, StationId, TownId, VehicleId},
+    action::{LineId, LoanTerms, NewSignal, Pos, ResName, StationId, TownId, VehicleId},
 };
 
 /// Most towns a [`AiAnswer::Towns`] lists: the largest.
@@ -19,8 +19,11 @@ pub const MAX_AI_TOWNS: usize = 160;
 pub const MAX_AI_STREETS: usize = 320;
 /// Most vehicle models a [`AiAnswer::Models`] lists.
 pub const MAX_AI_MODELS: usize = 48;
-/// Most stations, depots, lines or vehicles an [`AiCompany`] lists.
+/// Most stations, depots or lines an [`AiCompany`] lists.
 pub const MAX_AI_OWNED: usize = 160;
+/// A company may run many vehicles per line. Include purchases in
+/// depots as well as the vehicles on active lines.
+pub const MAX_AI_VEHICLES: usize = 1024;
 /// Most messages an [`AiVerdict`] carries.
 pub const MAX_AI_MESSAGES: usize = 8;
 /// Most industries a [`AiAnswer::Industries`] lists.
@@ -33,10 +36,14 @@ pub const MAX_AI_NEEDS: usize = 4;
 pub const MAX_AI_LAND: usize = 576;
 /// Most track ends an [`AiStation`] lists.
 pub const MAX_AI_ENDS: usize = 8;
+/// Individual cargo catchables retained for a station's live check.
+pub const MAX_AI_CATCHABLES: usize = 32;
 /// The game's months [`AiLine::recent`] reaches back.
 pub const RECENT_MONTHS: u32 = 3;
 /// Most towns a [`AiTown::linked`] lists.
 pub const MAX_AI_LINKED: usize = 8;
+/// Most towns a [`AiTown::travel`] lists: those most of its people go to.
+pub const MAX_AI_TRAVEL: usize = 8;
 /// How far from one of a town's districts' centres a stop is in that town,
 /// in metres.
 pub const TOWN_REACH: f64 = 600.0;
@@ -102,6 +109,28 @@ pub enum AiQuestion {
     /// seat's company would build it, and what it would cost: the game's
     /// own verdict, nothing built ([`AiVerdict`]).
     Verdict(Payload),
+    /// A directional road path for a passenger bus. A truck path need
+    /// not be legal for buses, and one-way streets can break the return.
+    BusRoute { from: Pos, to: Pos },
+    /// One side of a possible passing loop, in travel order, and the
+    /// expected signal at its exit. The world may be ahead of the memo.
+    RailPath {
+        nodes: BoundedVec<Pos, 5>,
+        exit: (ResName, NewSignal),
+    },
+}
+
+/// A local observation of the company's own ground track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiRailPath {
+    /// Missing, changed, ambiguous or unreadable.
+    Unknown,
+    /// Bare track, no switches.
+    Single,
+    /// Bare track with a switch at each end.
+    Joined,
+    /// Both switches and exactly the requested one-way exit signal.
+    Signalled,
 }
 
 /// What the game answers.
@@ -115,6 +144,7 @@ pub enum AiAnswer {
     Industries(BoundedVec<AiIndustry, MAX_AI_INDUSTRIES>),
     Route(AiRoute),
     Land(AiLand),
+    RailPath(AiRailPath),
 }
 
 /// An AI seat's company as its game sees it.
@@ -128,12 +158,15 @@ pub struct AiCompany {
     pub money: i64,
     /// The game's year.
     pub year: i32,
+    /// Annual facility costs and this year's road construction rates,
+    /// when the game exposes them. They are outside the line journals.
+    pub infrastructure: Option<AiInfrastructure>,
     /// Its station groups.
     pub stations: BoundedVec<AiStation, MAX_AI_OWNED>,
     /// Its depots.
     pub depots: BoundedVec<AiDepot, MAX_AI_OWNED>,
     pub lines: BoundedVec<AiLine, MAX_AI_OWNED>,
-    pub vehicles: BoundedVec<AiVehicle, MAX_AI_OWNED>,
+    pub vehicles: BoundedVec<AiVehicle, MAX_AI_VEHICLES>,
     /// The loans the game offers the company now, on their terms: a
     /// founded company starts with no money and borrows (tpf3mp/companies.lua,
     /// "loans").
@@ -146,6 +179,15 @@ pub struct AiCompany {
     /// The game's month, in its milliseconds (`getDefaultMonthDuration`):
     /// what an offer's term is counted in; 0 unknown.
     pub month: u32,
+}
+
+/// Current costs of the company's stations and depots. The two
+/// multipliers are thousandths of the base price at 1x cost settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiInfrastructure {
+    pub annual: i64,
+    pub construction_scale: u32,
+    pub maintenance_scale: u32,
 }
 
 /// A company loan with a monthly share of the full-term interest.
@@ -173,6 +215,15 @@ pub struct AiStation {
     /// A rail station's track ends: where its construction's tracks meet
     /// the world, and whether nothing meets them yet.
     pub ends: BoundedVec<AiEnd, MAX_AI_ENDS>,
+    /// How many industries and other cargo takers stand in its catchment
+    /// (`getStationCatchables` for cargo); none where the game did not
+    /// say. A station 250 m from a quarry reached none, and its train
+    /// loaded nothing for a year (run 74).
+    pub reach: Option<u16>,
+    /// Driver-local stock list identities in the cargo catchment. Used
+    /// only to compare two observations of the current simulation.
+    #[serde(default)]
+    pub catchables: BoundedVec<u32, MAX_AI_CATCHABLES>,
 }
 
 /// A station track's end.
@@ -228,6 +279,11 @@ pub struct AiLine {
     pub recent: Option<i64>,
     /// Problems the game sees on it (no path, no vehicle, ...).
     pub problems: u16,
+    /// How long a vehicle takes round it, in the game's seconds, as the
+    /// game reckons its frequency (`getMaxFrequency`, its vehicles a
+    /// second); 0 unknown. A line between two towns takes most of a year:
+    /// what it earns shows only after rounds of it.
+    pub round: u32,
 }
 
 /// A vehicle of the company's.
@@ -243,6 +299,8 @@ pub struct AiVehicle {
     pub worn: u16,
     /// On no line: in a depot, or waiting for one.
     pub idle: bool,
+    /// How many of the game's months ago it was bought (its oldest part).
+    pub age: u16,
 }
 
 /// A town.
@@ -267,6 +325,34 @@ pub struct AiTown {
     pub rivals: u16,
     /// The towns another company's line already joins it to, each once.
     pub linked: BoundedVec<TownId, MAX_AI_LINKED>,
+    /// How many people its houses hold (its residential capacity): the
+    /// town window's size of it.
+    pub residents: u32,
+    /// The share of its people who travel by a line, in percent (the town
+    /// window's line usage).
+    pub usage: u8,
+    /// In-town shops and workplaces whose residents do not use a
+    /// line yet, in that order. Both district counts must be known.
+    #[serde(default)]
+    pub local_travel: Option<[u32; 2]>,
+    /// Where its people work and shop in other towns, the towns most go to
+    /// first: the town window's destinations. What a line between two
+    /// towns may carry, as a player reads it there.
+    pub travel: BoundedVec<AiTravel, MAX_AI_TRAVEL>,
+}
+
+/// The people of a town who work or shop in another
+/// (`getSourceToDestinationCount`): one for each person's workplace there
+/// and one for each one's shop, and those of them who go by a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiTravel {
+    pub to: TownId,
+    pub people: u32,
+    pub riding: u32,
+    /// Other companies' working passenger lines between these towns.
+    /// Count a line once, even if it serves several stops in a town.
+    #[serde(default)]
+    pub services: u8,
 }
 
 /// A cargo a town takes: how much it was supplied and may take, as the
@@ -294,6 +380,14 @@ pub struct AiIndustry {
     pub terminals: u8,
     /// The cargo it takes in, by file (`::/cargos/grain/grain.cargo`).
     pub inputs: BoundedVec<ResName, MAX_AI_CARGOS>,
+    /// Locally identifies the industry in the game's public station
+    /// catchment. Never a room ID, order field or piece of a seat memo.
+    #[serde(default)]
+    pub stock_list: Option<u32>,
+    /// Capacity still free for each input after the past year's
+    /// consumption, in the same order. Empty on an incomplete reading.
+    #[serde(default)]
+    pub input_room: BoundedVec<u32, MAX_AI_CARGOS>,
     /// What it makes.
     pub outputs: BoundedVec<AiOutput, MAX_AI_CARGOS>,
     /// It stands on water, as fishing grounds do: no road or rail reaches
@@ -306,6 +400,11 @@ pub struct AiIndustry {
     /// line little: run 47's two AIs each built a cement railway from one
     /// plant, and each lost 0.7 to 0.8 million in its first year.
     pub carried: u16,
+    /// What was carried away from it over the last year, all it makes
+    /// together, by anyone (`getCargoShippedPerYear`): what it makes less
+    /// this is free for a new line. The fixture's largest farm makes 602
+    /// grain a year, 483 of it carried by its player's train.
+    pub shipped: u32,
 }
 
 /// One cargo an industry makes.
@@ -318,6 +417,17 @@ pub struct AiOutput {
     /// How much it made over the last year, and could make at most.
     pub per_year: u32,
     pub most: u32,
+    /// Last year's shipments of this cargo, across all carriers.
+    #[serde(default)]
+    pub shipped: Option<u32>,
+    /// Items held in dedicated output stocks. This is separate from
+    /// a terminal's queue, which can be empty for a busy cargo line.
+    #[serde(default)]
+    pub stock: Option<u32>,
+    /// Current delivery target from the cargo lifetime window, in
+    /// game seconds. This changes with the year and the cargo type.
+    #[serde(default)]
+    pub delivery_seconds: Option<u32>,
 }
 
 /// Whether two places are joined by street for trucks.
@@ -326,6 +436,10 @@ pub struct AiRoute {
     pub connected: bool,
     /// The edges of the path the game found; 0 for none.
     pub edges: u32,
+    /// How long that path is, in metres, by its edges' own lengths; 0
+    /// where the game did not say. A road between two places may run half
+    /// as far again as the straight line a fare pays for.
+    pub length: u32,
 }
 
 /// A street edge.
@@ -365,7 +479,7 @@ pub struct AiModel {
     /// What it carries, and how fast it goes, in km/h.
     pub capacity: u32,
     pub speed: u32,
-    /// How many years it lasts.
+    /// Service life in game seconds, as in maintenance.lifespan.
     pub lifespan: u32,
     /// A land vehicle's engine: its power in kW and tractive effort in kN,
     /// 0 for a vehicle with none (a wagon); its weight empty in tonnes; its
@@ -402,4 +516,73 @@ pub struct AiVerdict {
     /// street, split for its entrance, which the game names among its
     /// collisions with "Collision" said of every depot it builds).
     pub collisions: u16,
+}
+
+/// A large survey is transferred in consecutive local messages. A
+/// full industry list with eight 128-byte inputs and eight outputs per
+/// manufacturer fits here. No game action uses this allowance.
+pub const MAX_ANSWER_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerPart {
+    pub id: u32,
+    pub total: u32,
+    pub offset: u32,
+    pub bytes: Payload,
+}
+
+/// A single in-flight answer. The hook sends every part before it can
+/// send another message. Reject a gap, overlap or change of question.
+#[derive(Default)]
+pub struct AnswerBuffer {
+    id: u32,
+    total: usize,
+    bytes: Vec<u8>,
+}
+
+impl AnswerBuffer {
+    pub fn pending(&self) -> bool {
+        !self.bytes.is_empty()
+    }
+
+    pub fn push(
+        &mut self,
+        part: AnswerPart,
+    ) -> Result<Option<(u32, AiAnswer)>, crate::BridgeError> {
+        use crate::{BridgeError, ToAgent};
+        let total = part.total as usize;
+        let offset = part.offset as usize;
+        let invalid = BridgeError::AnswerParts;
+        if total <= crate::MAX_MESSAGE
+            || total > MAX_ANSWER_BYTES
+            || offset != self.bytes.len()
+            || offset >= total
+            || part.bytes.len() != (total - offset).min(tpf3mp_proto::MAX_PAYLOAD)
+            || (self.pending() && (self.id != part.id || self.total != total))
+        {
+            self.bytes.clear();
+            return Err(invalid);
+        }
+        self.id = part.id;
+        self.total = total;
+        self.bytes.extend_from_slice(part.bytes.as_bytes());
+        if self.bytes.len() < total {
+            return Ok(None);
+        }
+        let decoded = postcard::take_from_bytes::<ToAgent>(&self.bytes)
+            .map(|(message, rest)| (message, rest.is_empty()));
+        self.bytes.clear();
+        // This path carries answers only. A second message or a nested
+        // part must never reach normal command processing.
+        match decoded? {
+            (
+                ToAgent::AiAnswer {
+                    id,
+                    answer: Ok(answer),
+                },
+                true,
+            ) if id == self.id => Ok(Some((id, answer))),
+            _ => Err(invalid),
+        }
+    }
 }

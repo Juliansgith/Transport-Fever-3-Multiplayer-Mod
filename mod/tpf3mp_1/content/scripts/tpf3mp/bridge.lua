@@ -6,6 +6,8 @@
 --
 --   tpf3mp_native = {
 --     version = 17,                 -- bridge.VERSION; anything else is refused
+--     aiPage = function(id, index, total, part), -- optional, large AI replies only
+--     aiClock = function(),         -- optional monotonic seconds for AI GUI reads
 --     command = function(action, password), -- the player acted: an action
 --                                   -- table, for the room to order, and a
 --                                   -- company's password for joining or
@@ -485,9 +487,14 @@ end
 
 -- In the GUI: the answer to AI question `id`: a table, or with `ok` false
 -- why there is none. True, or nil and why the hook did not take it.
-function Link:aiAnswer(id, ok, answer)
-	if type(self.native.aiAnswer) ~= "function" then return nil, "this hook drives no AI" end
-	local called, took, why = pcall(self.native.aiAnswer, id, ok, answer)
+function Link:aiAnswer(id, ok, answer, index, total)
+	local called, took, why
+	if index then
+		called, took, why = pcall(self.native.aiPage, id, index, total, answer)
+	else
+		if type(self.native.aiAnswer) ~= "function" then return nil, "this hook drives no AI" end
+		called, took, why = pcall(self.native.aiAnswer, id, ok, answer)
+	end
 	if not called then return nil, tostring(took) end
 	if took ~= true then return nil, tostring(why or "the hook did not take it") end
 	return true

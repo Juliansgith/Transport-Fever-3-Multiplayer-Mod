@@ -332,7 +332,7 @@ pub fn check_context(
 }
 
 /// Reads `len` bytes of the game's code, if readable.
-fn read_code(at: u64, len: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_code(at: u64, len: usize) -> Option<Vec<u8>> {
     let address = usize::try_from(at).ok()?;
     crate::image::readable(address, len).then(|| {
         // SAFETY: `len` readable bytes of the game's image.
@@ -1171,6 +1171,14 @@ pub mod freed_ids {
                 summary
             }
 
+            fn retained(&mut self, step: u64) -> Vec<String> {
+                if self.history.iter().any(|w| w.step == step) {
+                    self.incident(step)
+                } else {
+                    Vec::new()
+                }
+            }
+
             fn incident(&mut self, diverged: u64) -> Vec<String> {
                 self.incident_at(diverged, Instant::now())
             }
@@ -1724,6 +1732,15 @@ pub mod freed_ids {
             trace().detail_at(step, Instant::now(), true)
         }
 
+        /// Late chat requests can only consult the current world's
+        /// retained samples. A miss does not spend the incident budget.
+        pub fn retained_lines(step: u64) -> Vec<String> {
+            if !on() {
+                return Vec::new();
+            }
+            trace().retained(step)
+        }
+
         /// Flushes retained simulation-engine modifications after a divergent
         /// checkpoint. The same request may reach us as both a notice and a
         /// room-chat lane-dump ask; only the first writes the detail.
@@ -1832,6 +1849,19 @@ pub mod freed_ids {
                 assert!(trace.incident_at(2050, now)[0].contains("rate-limited"));
                 let mut missing = Trace::new();
                 assert!(missing.detail_at(2000, now, true)[0].contains("complete=false"));
+            }
+
+            #[test]
+            fn a_late_request_only_flushes_a_retained_checkpoint_once() {
+                let mut trace = Trace::new();
+                trace.checkpoint(58_050, queue());
+                trace.checkpoint(58_100, queue());
+                assert!(trace.retained(57_950).is_empty());
+                let log = trace.retained(58_050);
+                assert!(log[0].contains("diverged=58050"));
+                assert!(log[0].contains("newest=58050"));
+                assert!(trace.retained(58_050).is_empty());
+                assert!(trace.retained(58_100)[0].contains("rate-limited"));
             }
 
             #[test]

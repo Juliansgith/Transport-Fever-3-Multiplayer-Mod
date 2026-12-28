@@ -464,6 +464,45 @@ fn the_room_panel_keeps_large_rosters_and_unicode_chat_inside_scroll_areas() {
 }
 
 #[test]
+fn ai_companies_show_their_difficulty_instead_of_a_join_button() {
+    let lua = gui();
+    lua.load(FAKE_HOOK).exec().unwrap();
+    lua.load(FAKE_CMD).exec().unwrap();
+    lua.load(
+        r#"
+        local prefix = '747066336d702d61692d736561743a3a'
+        local first, second = prefix .. string.rep('a',32), prefix .. string.rep('b',32)
+        HOOK.room = true
+        HOOK.status = { room = 'Game', me_id = 'me', ai_seats = true,
+            players = { { name = 'Ann', id = 'me', connected = true, me = true, owner = true } },
+            ais = { { id = first, name = 'Rossi Transport', difficulty = 'hard', yours = true } } }
+        BAR = mount(loadPlugin()) BAR.step() BAR.render()
+        local shared = package.loaded['tpf3mp.ui']
+        shared.companies = { list = {}, members = {}, loans = {} }
+        api.type.Vec3f = { new = function(x,y,z) return { x=x, y=y, z=z } end }
+        for i, founder in ipairs({'me',first,second,'other'}) do
+            shared.companies.list[i] = { id=i-1, entity=i, name='Fleet '..i, founder=founder,
+                color={0.8,0.2,0.1}, balance=50000, owed=35000 }
+        end
+        views(BAR.layout)[1].params.onClick()
+        local layout = WINDOWS.Tpf3mpWindow.render()
+        local active, vacant, joins = false, false, 0
+        for _, v in ipairs(views(layout)) do
+            if v.view == 'TextView' then
+                if v.params.text == 'AI player (Hard)' then active = true end
+                if v.params.text == 'AI player (inactive)' then vacant = true end
+                if v.params.text == 'Join' then joins = joins + 1 end
+            end
+        end
+        assert(joins == 1, 'only a human company can be joined')
+        assert(active and vacant, 'distinguish an AI driver from an unoccupied seat')
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
 fn the_room_panel_offers_ai_players_only_where_the_server_seats_them() {
     // AI players are off on a server unless its operator turns them on
     // (`--ai-players`): the room's owner is offered none to seat there.
@@ -490,12 +529,26 @@ fn the_room_panel_offers_ai_players_only_where_the_server_seats_them() {
         .unwrap();
         lua.load(
             r#"
-            local seen, ai = false, false
+            local seen, ai, choices = false, false, false
             for _, v in ipairs(views(LAYOUT)) do
+                local layout = v.params.layout and v.params.layout.params
+                if layout and layout.orientation == 'Horizontal' then
+                    local buttons = {}
+                    for _, child in ipairs(layout.children) do
+                        if child.view == 'Button' and child.params.content.view == 'TextView' then
+                            buttons[#buttons + 1] = child.params.content.params.text
+                        end
+                    end
+                    if table.concat(buttons, ',') == 'Easy,Normal,Hard' then
+                        assert(#layout.children == 3, 'the caption clips Hard in the narrow player column')
+                        choices = true
+                    end
+                end
                 if v.view == 'TextView' and v.params.text == 'Add an AI player:' then seen = true end
                 if v.view == 'TextView' and v.params.text == 'Rossi Transport' then ai = true end
             end
             assert(ai, 'the AI player is shown either way')
+            assert(choices == AI_SEATS, 'all three choices available together only on AI servers')
             return seen
             "#,
         )
@@ -8500,6 +8553,85 @@ fn a_road_preview_finds_its_nodes_near_them() {
     }
     assert_eq!(made[1], made[0]);
     assert_eq!(made[2], made[0]);
+}
+
+/// On 40464 an endpoint can be in the box without any incident
+/// edges. Read the actual node after the callback, checking network,
+/// position and height. Duplicate hits do not create an ambiguity.
+#[test]
+fn ai_previews_can_find_the_street_node_even_when_the_box_misses_its_edges() {
+    let mut reference = None;
+    for case in ["fallback", "nodes", "both", "wrong", "ambiguous", "error"] {
+        let (lua, _script) = engine();
+        lua.load(FAKE_NETWORK).exec().unwrap();
+        lua.globals().set("OCTREE", "empty").unwrap();
+        lua.load(FAKE_OCTREE).exec().unwrap();
+        lua.globals().set("CASE", case).unwrap();
+        lua.load(
+            r#"
+            NODES[30] = { x=50, y=-40, z=8 }
+            STREETS[30] = {120}
+            NODES[31] = { x=50, y=-40, z=0 }
+            -- 31 has no street. A different street exactly at 8 is ambiguous.
+            if CASE == "ambiguous" then
+                NODES[32], STREETS[32] = NODES[8], {121}
+            end
+            local inCallback = false
+            READS101, BOXES = 0, 0
+            local get = api.engine.getComponent
+            api.engine.getComponent = function(id, t)
+                assert(not inCallback, "unsafe component read")
+                if id==101 and t==api.type.ComponentType.BASE_EDGE then READS101=READS101+1 end
+                if CASE == "error" and id == 31 and t == api.type.ComponentType.BASE_NODE then
+                    error("node gone")
+                end
+                return get(id,t)
+            end
+            api.engine.system.octreeSystem.findIntersectingEntities = function(box, visit)
+                if CASE == "fallback" then return end
+                BOXES=BOXES+1
+                inCallback = true
+                visit(30) visit(31) visit(913)
+                if CASE ~= "wrong" then visit(7) visit(7) visit(8) visit(9) end
+                if CASE == "ambiguous" then visit(32) end
+                if CASE == "both" or CASE == "ambiguous" then visit(100) visit(101) end
+                inCallback = false
+            end
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let (shape, reads): (String, u32) = lua
+            .load(format!(
+                "local apply = ug_require('tpf3mp_1::/scripts/tpf3mp/apply.lua')
+            local p,why = apply.proposalOf({ROAD}, {{aiVerdict=true,nodeCache={{}}}})
+            if not p then return tostring(why), WHOLE end
+            local streets=p.streetProposal
+            local out={{table.concat(streets.edgesToRemove, ',')}}
+            for _,e in ipairs(streets.edgesToAdd) do
+                out[#out+1]=e.entity..':'..e.comp.node0..'>'..e.comp.node1
+            end
+            return table.concat(out,' | '),WHOLE"
+            ))
+            .eval()
+            .unwrap();
+        if case == "both" {
+            let (reads, boxes): (usize, usize) = lua.load("return READS101, BOXES").eval().unwrap();
+            assert!(boxes > 0);
+            assert_eq!(reads, boxes, "one component lookup per box");
+        }
+        if case == "ambiguous" {
+            assert!(shape.contains("two nodes as near"), "{shape}");
+            continue;
+        }
+        assert!(shape.starts_with("100 | "), "{}: {shape}", case);
+        assert_eq!(shape, *reference.get_or_insert_with(|| shape.clone()));
+        assert_eq!(
+            reads == 0,
+            matches!(case, "nodes" | "both"),
+            "{case}: {reads} whole reads"
+        );
+    }
 }
 
 /// An AI player's verdicts share one whole read of a network
@@ -19090,6 +19222,39 @@ fn a_signal_keeps_the_settings_the_tool_built_it_with_in_every_game() {
         .eval()
         .unwrap_or_else(|error| panic!("{error}\n{}", hook_log(&lua)));
     assert_eq!(built, "4 1 2 18 nil");
+}
+
+#[test]
+fn an_ai_prices_both_loop_exits_together_without_building_or_scanning_the_map() {
+    let (lua, _script) = engine();
+    lua.load(FAKE_NETWORK).exec().unwrap();
+    lua.load(FAKE_STOPS).exec().unwrap();
+    lua.load(FAKE_TRACKS).exec().unwrap();
+    lua.load(r#"
+        EDGES[200].objects = {}
+        local apply = ug_require("tpf3mp_1::/scripts/tpf3mp/apply.lua")
+        api.type.Box3 = { new = function(a,b) return {a,b} end }
+        api.engine.system.octreeSystem = { findIntersectingEntities = function(_, visit)
+            visit(200) visit(201)
+        end }
+        api.engine.system.streetSystem.getNode2TrackEdgeMap = function() error("read every track") end
+        local function edge(a,b)
+            return { edge={a=NODES[a], b=NODES[b]}, add={{at=0.25, left=false}}, remove={} }
+        end
+        local pair = { PlaceSignals = {
+            model="infrastructure/signal/signal_path_c.con", one_way=true,
+            edges={ edge(20,21), edge(21,22) }, params={} } }
+        assert(not apply.proposalOf(pair, { company=25 }))
+        local p,c = apply.proposalOf(pair, { company=25, aiVerdict=true })
+        assert(p, c)
+        local signals = p.streetProposal.edgeObjectsToAdd
+        assert(#signals == 2 and signals[1].oneWay and signals[2].oneWay)
+        assert(signals[1].param == 0.25 and not signals[1].left)
+        assert(signals[2].param == 0.75 and signals[2].left)
+        assert(#SENT == 0 and #EDGES[200].objects == 0 and #EDGES[201].objects == 0)
+        api.engine.system.octreeSystem = nil
+        assert(not apply.proposalOf(pair, { company=25, aiVerdict=true }))
+    "#).exec().unwrap();
 }
 
 /// Auto Signals after its player's signal (D27; docs/MODS.md): the script's

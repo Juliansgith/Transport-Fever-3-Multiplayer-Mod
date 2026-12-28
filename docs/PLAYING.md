@@ -412,36 +412,77 @@ What the window says:
 
 ### AI players
 
-AI players are not yet released: a server offers them only where its
-operator turned them on (OPERATIONS.md, "AI players"), and on any other the
-Multiplayer windows show no **Add an AI player**.
+AI players are still in development. The **Add an AI player** button
+appears only on servers that [enable them](OPERATIONS.md#ai-players).
+The room owner can use it in the game's Multiplayer window before or
+during a game. Players cannot join an AI company. **Remove** stops the
+opponent making decisions and leaves the company operating.
 
-The room's owner can seat computer players: in the room's page of the
-game's Multiplayer window before the game, or in the Multiplayer window
-during it, pick **Add an AI player** and **Easy**, **Normal** or **Hard**.
-Each AI founds a company of its own under its name, borrows to start (a
-new company has no money), and builds bus lines: stops on a town's
-streets, a depot beside them, the line, and buses on it, then the next
-town while its money lasts. Players cannot join an AI's company, and what
-it owns is protected like anyone's. **Remove** stops an AI from deciding
-anything more; its company keeps running what it built.
+Each company starts without cash and pays the same prices and loan
+instalments as you. An opponent may wait for a route that can pay its bills.
+On a two-town map there may be too few passengers for everyone.
+Even a profitable company can go overdrawn while waiting for fares.
 
-An AI has the same money, prices and rules as you, and acts no faster
-than a quick player: Easy at most every 20 seconds, Normal every 5, Hard
-every second. Harder ones weigh more towns, run more stops and buses, buy
-better buses and borrow more. One player's game drives all the AI players
-(the owner's, while it keeps up with the room); if that player leaves,
-another player's game takes over where it stopped. With nobody to drive
-them, AI players wait.
+| Difficulty | Time between actions | What to expect |
+|---|---:|---|
+| Easy | At least 20 seconds | Fewer projects at once and more cash held back. It can start with one busy route or two branches sharing a garage. |
+| Normal | At least 5 seconds | Looks for connections to its existing network and can compete for passengers a rival leaves behind. |
+| Hard | At least 1 second | Compares more routes, aims for a larger share of unmet demand and can open a third route early from a shared stop and garage. |
 
-So far AI players run town buses, and carry an industry's cargo to a
-town that needs it (fuel, meat, cement and the like, as the town's window
-lists under cargo demand): by truck, or by train where the two lie a
-couple of kilometres apart or more and the AI can afford a rail line,
-which it builds itself, stations, track, depot and train. Where the
-industry makes too little for want of its own inputs, the AI feeds it
-from the industries that make them, a production chain. Ships and planes
-come next (docs/AI_PLAYERS.md).
+These intervals use real time. At 4× more loan payments can fall due
+while a company builds. Some opponents prefer freight or passengers,
+others expand faster once profitable or hold more cash while in debt.
+A seat keeps its preference when another member takes over driving
+the AI. Without a driver the opponents wait.
+
+**On small maps** Easy can look up to 6 km away for a busy intercity
+route. It prefers a new connection to competing for the same riders.
+With other AI companies in the room, it can join a rival on the only
+link between two towns. Both directions must have paying passengers
+and enough unmet demand to fill a bus. The first bus must be able to
+earn its price and the loan fee. A quiet interchange can also let a
+struggling company reach a new town without buying a second garage.
+At a busy interchange Easy can price that second link as soon as
+another operator carries passengers one way, if it sees enough
+unserved riders to fill its bus both ways. Hard can use a smaller
+bus to connect two stops it already serves, even when the remaining
+demand cannot fill its usual bus. When Normal sees only one
+profitable route left near a busy interchange, it can check
+whether a rival has taken it before signing for a loan.
+
+At higher speeds, Easy can check another route while waiting for
+the first fares if it already sees a rival stop nearby.
+When competitors already serve every nearby route, Normal and Hard
+check the cost of a smaller loan if just one route can pay for
+its bus, stops and garage and the usual loan runs for eight years
+or less.
+
+**As the network grows** opponents run buses within and between towns
+and carry freight by truck or rail. Normal and Hard can connect bus
+routes at quiet stops, feed stations, add passing loops to busy railways
+and supply a second town from spare factory output. Companies can
+choose a delivery before a passenger service when it earns more or
+lets them share a garage sooner. One truck may be enough to start.
+
+**When service changes** a busy stop can prompt an extra bus.
+If the first bus has earned a profit, reports a full load and leaves
+another busload waiting, Hard can send help after half a round on
+one of its first two routes. On a long route an opponent may wait
+for another round to see if the queue lasts.
+
+**When a bus wears out** Easy can save for a faster replacement
+if the company depends on that one bus. With competitors, even
+a half-full bus can be worth keeping if the cheaper model would
+stretch a round trip past a year. Easy needs the money for the
+replacement and a year of bills before it makes that choice.
+Hard checks whether a smaller model could keep up and still carry
+the paying passengers. It also considers missed connections
+between two profitable lines. An overdrawn company can give
+its last working bus another chance if closing the line would
+leave it paying for an idle garage.
+
+See [AI players](AI_PLAYERS.md) for the detailed rules, test results
+and limitations.
 
 ## Updates
 

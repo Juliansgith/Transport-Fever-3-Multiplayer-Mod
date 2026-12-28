@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use tpf3mp_ai::{Brain, Out, place::P};
 use tpf3mp_bridge::ai::{
-    AiAnswer, AiCompany, AiDepot, AiEnd, AiIndustry, AiLand, AiLine, AiLoan, AiModel, AiNeed,
-    AiOutput, AiQuestion, AiRoute, AiStation, AiStreet, AiTown, AiVehicle, AiVerdict, land,
+    AiAnswer, AiCompany, AiDepot, AiEnd, AiIndustry, AiInfrastructure, AiLand, AiLine, AiLoan,
+    AiModel, AiNeed, AiOutput, AiQuestion, AiRailPath, AiRoute, AiStation, AiStreet, AiTown,
+    AiTravel, AiVehicle, AiVerdict, land,
 };
 use tpf3mp_proto::{
     AiDifficulty, BoundedVec, FixedBytes, PlayerId, RoomId, Text,
@@ -18,6 +19,9 @@ use tpf3mp_proto::{
         Network, PlaceStop, Pos, Resolve, RoadBuild, StationId, Structure, TownId, VehicleId,
     },
 };
+
+#[path = "brain/seasons.rs"]
+mod seasons;
 
 const STEP: Duration = Duration::from_millis(100);
 /// The game's month, in its milliseconds (build 40425's default).
@@ -52,7 +56,9 @@ fn place(t: &tpf3mp_proto::action::Transform, lx: f64, ly: f64) -> Pos {
 /// game's rules as far as the brain meets them.
 struct World {
     company: Option<u32>,
+    year: i32,
     money: i64,
+    infrastructure: Option<AiInfrastructure>,
     offers: Vec<LoanTerms>,
     loans: u8,
     towns: Vec<AiTown>,
@@ -70,10 +76,16 @@ struct World {
     /// Depot builds the room orders but no game applies, as one whose
     /// junction is another company's (2026-10-29).
     drop_depots: u32,
+    refuse_after: Option<(u16, usize)>,
     /// The world's industries (none unless a test puts some), whether
     /// trucks can drive between them, and each line's transport mode.
     industries: Vec<AiIndustry>,
     roads_join: bool,
+    /// Default to a straight road. A test may report an unknown
+    /// length explicitly (Some(0)), even on a connected route.
+    road_length: Option<u32>,
+    /// Optional road map. A missing path and an unknown length differ.
+    road_map: Option<fn(Pos, Pos) -> Option<u32>>,
     line_modes: Vec<(LineId, u16)>,
     /// The truck stations built.
     truck_stations: Vec<StationId>,
@@ -81,10 +93,18 @@ struct World {
     /// depots' joins among them), and the track's length laid, in metres.
     rail_stations: Vec<StationId>,
     track_nodes: Vec<Pos>,
+    ground_track: Vec<EdgeEnds>,
+    signal_pairs: Vec<tpf3mp_proto::action::PlaceSignals>,
     track_laid: f64,
     /// Rail stations refused within 600 m of here; no wagon for any cargo.
     refuse_rail_near: Option<Pos>,
     no_wagons: bool,
+    land_reads: usize,
+    freight_roads: Vec<(Pos, Pos)>,
+    bus_roads: Vec<(Pos, Pos)>,
+    engine_running: i64,
+    early_rail: bool,
+    rail_station_quote: Option<i64>,
     /// The ground's height at a point, where it is not flat at 10 m.
     ground: Option<fn(f64, f64) -> f64>,
     /// Level crossings laid: the street edges a track's vertex split.
@@ -111,6 +131,14 @@ struct World {
     /// for them; how many standing things a construction's verdict says it
     /// touches.
     station_cost: Option<fn(Pos) -> i64>,
+    /// What the game charges for a piece of track (none: 10,000).
+    track_cost: Option<i64>,
+    track_per_metre: Option<f64>,
+    track_limit: Option<usize>,
+    /// How many industries a rail station it builds reaches (none: not
+    /// said).
+    rail_reach: Option<u16>,
+    rail_catchables: [Vec<u32>; 2],
     station_quotes: Vec<(Pos, i64)>,
     touches: Option<fn(&tpf3mp_proto::action::ConstructionBuild) -> u16>,
     /// Rail depot verdicts, the first so many, that touch something.
@@ -140,6 +168,7 @@ struct World {
     refuse_roads: u32,
     /// The buses the game offers, where not the stand-in's two.
     buses: Option<Vec<AiModel>>,
+    trucks: Option<Vec<AiModel>>,
     wear_per_month: u16,
     lowest: i64,
     loans_taken: u32,
@@ -177,12 +206,18 @@ impl World {
                 needs: BoundedVec::default(),
                 rivals: 0,
                 linked: BoundedVec::default(),
+                residents: 0,
+                usage: 0,
+                local_travel: None,
+                travel: BoundedVec::default(),
             });
         }
         Self {
             company: None,
+            year: 1925,
             // A founded company starts with no money, and borrows.
             money: 0,
+            infrastructure: None,
             offers: vec![loan("Small", 500_000), loan("Large", 2_000_000)],
             loans: 0,
             towns,
@@ -195,15 +230,26 @@ impl World {
             refuse_stops_in: None,
             snaps: true,
             drop_depots: 0,
+            refuse_after: None,
             industries: Vec::new(),
             roads_join: true,
+            road_map: None,
+            road_length: None,
             line_modes: Vec::new(),
             truck_stations: Vec::new(),
             rail_stations: Vec::new(),
             track_nodes: Vec::new(),
+            ground_track: Vec::new(),
+            signal_pairs: Vec::new(),
             track_laid: 0.0,
             refuse_rail_near: None,
             no_wagons: false,
+            land_reads: 0,
+            freight_roads: Vec::new(),
+            bus_roads: Vec::new(),
+            engine_running: 60_000,
+            early_rail: false,
+            rail_station_quote: None,
             ground: None,
             crossings: Vec::new(),
             refuse_track_near: None,
@@ -216,6 +262,11 @@ impl World {
             depot_cost: None,
             depot_quotes: Vec::new(),
             station_cost: None,
+            track_cost: None,
+            track_per_metre: None,
+            track_limit: None,
+            rail_reach: None,
+            rail_catchables: Default::default(),
             station_quotes: Vec::new(),
             touches: None,
             rail_depot_touches: 0,
@@ -231,6 +282,7 @@ impl World {
             roads: Vec::new(),
             refuse_roads: 0,
             buses: None,
+            trucks: None,
             wear_per_month: 0,
             lowest: 0,
             loans_taken: 0,
@@ -278,11 +330,16 @@ impl World {
     }
 
     fn answer(&mut self, question: &AiQuestion) -> AiAnswer {
+        if let AiQuestion::Route { from, to } = question {
+            self.freight_roads.push((*from, *to));
+        }
+        self.land_reads += usize::from(matches!(question, AiQuestion::Land { .. }));
         match question {
             AiQuestion::Company => AiAnswer::Company(AiCompany {
                 company: self.company,
                 money: self.money,
-                year: 1925,
+                year: self.year,
+                infrastructure: self.infrastructure,
                 stations: BoundedVec::new(self.stations.clone()).unwrap(),
                 depots: BoundedVec::new(self.depots.clone()).unwrap(),
                 lines: BoundedVec::new(self.lines.clone()).unwrap(),
@@ -311,6 +368,9 @@ impl World {
                 AiAnswer::Streets(BoundedVec::new(near).unwrap())
             }
             AiQuestion::Models { mode, cargo } if mode.as_str() == "TRUCK" => {
+                if let Some(trucks) = &self.trucks {
+                    return AiAnswer::Models(BoundedVec::new(trucks.clone()).unwrap());
+                }
                 // A truck for each cargo, named by it.
                 let name = cargo.as_ref().map(|c| {
                     let file = c.as_str().rsplit('/').next().unwrap_or("");
@@ -403,7 +463,7 @@ impl World {
                 let engine = AiModel {
                     model: Text::new("vehicle/train/engine.mdl").unwrap(),
                     price: 1_500_000,
-                    running: 60_000,
+                    running: self.engine_running,
                     capacity: 0,
                     speed: 80,
                     lifespan: 30,
@@ -412,6 +472,30 @@ impl World {
                     weight: 80,
                     length: 180,
                     electric: false,
+                };
+                // 1922 Mogul and bulk wagon from the train selection tests.
+                let (engine, wagon) = if self.early_rail {
+                    (
+                        AiModel {
+                            price: 1_434_299,
+                            running: 239_050,
+                            speed: 75,
+                            power: 400,
+                            tractive: 80,
+                            weight: 122,
+                            ..engine
+                        },
+                        AiModel {
+                            price: 70_000,
+                            running: 11_700,
+                            capacity: 10,
+                            speed: 80,
+                            weight: 14,
+                            ..wagon
+                        },
+                    )
+                } else {
+                    (engine, wagon)
                 };
                 // Stronger, but electric: no use on track without
                 // catenary.
@@ -430,14 +514,29 @@ impl World {
                     .unwrap(),
                 )
             }
-            AiQuestion::Route { from, .. } => {
-                let joined = self.roads_join
+            AiQuestion::Route { from, to } | AiQuestion::BusRoute { from, to } => {
+                if matches!(question, AiQuestion::BusRoute { .. }) {
+                    self.bus_roads.push((*from, *to));
+                }
+                let length = self.road_map.map_or_else(
+                    || {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let length = self.road_length.unwrap_or_else(|| {
+                            P::of(*from).flat_distance(P::of(*to)).round() as u32
+                        });
+                        Some(length)
+                    },
+                    |f| f(*from, *to),
+                );
+                let joined = length.is_some()
+                    && self.roads_join
                     && !self
                         .no_road_from
                         .is_some_and(|p| P::of(*from).flat_distance(P::of(p)) <= 100.0);
                 AiAnswer::Route(AiRoute {
                     connected: joined,
                     edges: if joined { 40 } else { 0 },
+                    length: if joined { length.unwrap() } else { 0 },
                 })
             }
             AiQuestion::Models { cargo: None, .. } if self.buses.is_some() => {
@@ -474,6 +573,7 @@ impl World {
                 ])
                 .unwrap(),
             ),
+            AiQuestion::RailPath { nodes, exit } => AiAnswer::RailPath(self.rail_path(nodes, exit)),
             AiQuestion::Verdict(payload) => {
                 let action = Action::from_payload(payload).unwrap();
                 if self.rival_depots > 0
@@ -525,8 +625,75 @@ impl World {
         }
     }
 
+    // Only the links actually laid and the signals actually seen count.
+    fn rail_path(
+        &self,
+        nodes: &[Pos],
+        exit: &(
+            tpf3mp_proto::action::ResName,
+            tpf3mp_proto::action::NewSignal,
+        ),
+    ) -> AiRailPath {
+        let degree = |p| {
+            self.ground_track
+                .iter()
+                .filter(|e| e.a == p || e.b == p)
+                .count()
+        };
+        let ends = degree(nodes[0]);
+        if !(2..=3).contains(&ends)
+            || degree(*nodes.last().unwrap()) != ends
+            || nodes[1..nodes.len() - 1].iter().any(|&p| degree(p) != 2)
+        {
+            return AiRailPath::Unknown;
+        }
+        let mut state = if ends == 2 {
+            AiRailPath::Single
+        } else {
+            AiRailPath::Joined
+        };
+        for (i, w) in nodes.windows(2).enumerate() {
+            let edge = EdgeEnds { a: w[0], b: w[1] };
+            if !self.clear_ground(edge) {
+                return AiRailPath::Unknown;
+            }
+            for pair in &self.signal_pairs {
+                for e in pair
+                    .edges
+                    .iter()
+                    .filter(|e| e.edge == edge || (e.edge.a == edge.b && e.edge.b == edge.a))
+                {
+                    if state != AiRailPath::Joined
+                        || i + 2 != nodes.len()
+                        || !pair.one_way
+                        || pair.model != exit.0
+                        || e.edge != edge
+                        || e.add[..] != [exit.1]
+                    {
+                        return AiRailPath::Unknown;
+                    }
+                    state = AiRailPath::Signalled;
+                }
+            }
+        }
+        state
+    }
+
+    fn clear_ground(&self, edge: EdgeEnds) -> bool {
+        let same = |e: &EdgeEnds| *e == edge || (e.a == edge.b && e.b == edge.a);
+        self.ground_track.iter().filter(|e| same(e)).count() == 1
+            && !self.signals.iter().any(|s| same(&s.edge.ends))
+    }
+
     fn verdict(&self, action: &Action) -> AiVerdict {
         let ok = match action {
+            Action::PlaceSignals(p) => {
+                p.one_way
+                    && p.edges.len() == 2
+                    && p.edges.iter().all(|e| {
+                        self.clear_ground(e.edge) && e.remove.is_empty() && e.add.len() == 1
+                    })
+            }
             // A signal on a track of the world's: both its ends nodes laid.
             Action::PlaceStop(stop) if stop.object == EdgeObjectKind::Signal => {
                 self.track_node(stop.edge.ends.a).is_some()
@@ -548,6 +715,13 @@ impl World {
             }
             // As the game: a vertex on an existing node must find one, and
             // one splitting a street an empty street there.
+            Action::BuildTrack(track)
+                if self
+                    .track_limit
+                    .is_some_and(|n| track.polyline.links.len() > n) =>
+            {
+                false
+            }
             Action::BuildTrack(track)
                 if self.refuse_track_near.is_some_and(|p| {
                     track.polyline.vertices.iter().any(|v| {
@@ -593,12 +767,32 @@ impl World {
             && split_street(action)
                 .is_some_and(|(a, b)| !self.streets.iter().any(|s| s.a == a && s.b == b));
         let cost = match action {
+            Action::BuildConstruction(b) if b.file.as_str() == tpf3mp_ai::rail::STATION => {
+                self.rail_station_quote.unwrap_or(10_000)
+            }
             Action::BuildConstruction(b) if depot => {
                 self.depot_cost.map_or(10_000, |f| f(b.transform.origin))
             }
             Action::BuildConstruction(b) if b.file.as_str().contains("modular_terminal") => {
                 self.station_cost.map_or(10_000, |f| f(b.transform.origin))
             }
+            Action::PlaceSignals(_) if self.track_per_metre.is_some() => 18_000,
+            Action::BuildTrack(track) if self.track_per_metre.is_some() => {
+                let v = &track.polyline.vertices;
+                let length = track
+                    .polyline
+                    .links
+                    .iter()
+                    .map(|l| {
+                        let at = |i| P::of(v[usize::from(i)].pos);
+                        at(l.from).flat_distance(at(l.to))
+                    })
+                    .sum::<f64>();
+                #[allow(clippy::cast_possible_truncation)]
+                let quote = (length * self.track_per_metre.unwrap()).round() as i64;
+                quote
+            }
+            Action::BuildTrack(_) => self.track_cost.unwrap_or(10_000),
             _ => 10_000,
         };
         let collisions = match action {
@@ -649,6 +843,15 @@ impl World {
         self.towns
             .iter()
             .find(|t| f64::from(t.pos.x - at.x).hypot(f64::from(t.pos.y - at.y)) < 800_000.0)
+            // An outlying district can have its own streets more than
+            // 800 m from home. A stop on one still belongs to this town.
+            .or_else(|| {
+                self.towns.iter().find(|t| {
+                    t.centres
+                        .iter()
+                        .any(|&p| P::of(p).flat_distance(P::of(at)) <= 260.0)
+                })
+            })
             .map(|t| t.id.0)
     }
 
@@ -685,6 +888,10 @@ impl World {
                     self.loans -= 1;
                 }
             },
+            Action::PlaceSignals(pair) => {
+                assert!(pair.one_way && pair.edges.len() == 2);
+                self.signal_pairs.push(pair);
+            }
             Action::PlaceStop(stop) if stop.object == EdgeObjectKind::Signal => {
                 assert!(stop.one_way);
                 self.signals.push(stop);
@@ -697,6 +904,8 @@ impl World {
                     terminals: 2,
                     waiting: 0,
                     ends: BoundedVec::default(),
+                    reach: None,
+                    catchables: BoundedVec::default(),
                 });
                 if let Some(s) = self
                     .streets
@@ -718,8 +927,13 @@ impl World {
                     terminals: 1,
                     waiting: 0,
                     ends: BoundedVec::default(),
+                    reach: None,
+                    catchables: BoundedVec::default(),
                 });
-                self.money -= 60_000;
+                self.money -= self
+                    .station_cost
+                    .filter(|_| self.trucks.is_some())
+                    .map_or(60_000, |quote| quote(build.transform.origin));
             }
             Action::BuildConstruction(build)
                 if build.file.as_str()
@@ -777,6 +991,11 @@ impl World {
                                 open: true,
                             })
                             .collect(),
+                    )
+                    .unwrap(),
+                    reach: self.rail_reach,
+                    catchables: BoundedVec::new(
+                        self.rail_catchables[(self.rail_stations.len() - 1) % 2].clone(),
                     )
                     .unwrap(),
                 });
@@ -841,6 +1060,9 @@ impl World {
                     let (a, b) = (v[usize::from(link.from)].pos, v[usize::from(link.to)].pos);
                     let len = f64::from(b.x - a.x).hypot(f64::from(b.y - a.y)) / 1000.0;
                     assert!(len <= 200.0, "an edge of {len} m");
+                    if link.owned && link.structure == Structure::Ground {
+                        self.ground_track.push(EdgeEnds { a, b });
+                    }
                     self.track_laid += len;
                 }
                 #[allow(clippy::cast_possible_truncation)]
@@ -873,7 +1095,10 @@ impl World {
                     entrance: Some(if self.snaps { junction } else { entrance }),
                     connected: self.snaps,
                 });
-                self.money -= 120_000;
+                self.money -= self
+                    .depot_cost
+                    .filter(|_| self.trucks.is_some())
+                    .map_or(120_000, |quote| quote(o));
             }
             Action::CreateLine(create) => {
                 let id = self.id();
@@ -888,6 +1113,11 @@ impl World {
                     .map(|s| s.rules.load.iter().copied().collect())
                     .collect();
                 if create.line.modes[0] == 4 {
+                    assert_eq!(
+                        create.line.stops.len(),
+                        2,
+                        "a loading point without its buyer"
+                    );
                     // It loads at the industry's own station, at its output
                     // terminal (the second of two) alone, and unloads at a
                     // truck station of its own, of one terminal, or at the
@@ -967,6 +1197,7 @@ impl World {
                     income: None,
                     recent: None,
                     problems: 0,
+                    round: 0,
                 });
             }
             Action::BuyVehicle(buy) => {
@@ -989,8 +1220,13 @@ impl World {
                     model: buy.consist[0].model.clone(),
                     worn: 0,
                     idle: true,
+                    age: 0,
                 });
-                self.money -= 30_000;
+                self.money -= self
+                    .trucks
+                    .as_ref()
+                    .and_then(|trucks| trucks.iter().find(|m| m.model == buy.consist[0].model))
+                    .map_or(30_000, |m| m.price);
             }
             Action::AssignLine(assign) => {
                 let line = assign.line.unwrap();
@@ -1000,6 +1236,15 @@ impl World {
                     .iter()
                     .find(|(id, _)| *id == line)
                     .map(|(_, m)| *m);
+                if self.refuse_after.is_some_and(|(kind, count)| {
+                    mode == Some(kind)
+                        && self
+                            .lines
+                            .iter()
+                            .any(|l| l.id == line && l.vehicles.len() >= count)
+                }) {
+                    return;
+                }
                 for v in assign.vehicles.iter() {
                     let vehicle = self.vehicles.iter().find(|x| x.id == *v).unwrap();
                     let want = if vehicle.model.as_str().contains("truck") {
@@ -1077,10 +1322,7 @@ impl World {
         }
         self.month_at = Some(now);
         for loan in &mut self.owed {
-            let paid = loan.payment.min(loan.remaining);
-            self.money -= paid;
-            loan.remaining -= paid;
-            loan.months_left = loan.months_left.saturating_sub(1);
+            self.money -= instalment(loan);
         }
         let before = self.owed.len();
         self.owed.retain(|l| l.remaining > 0);
@@ -1137,6 +1379,8 @@ fn industry(name: &str, x: f64, y: f64, inputs: &[&str], outputs: &[(&str, u32)]
         station: Some(station),
         terminals: 2,
         inputs: BoundedVec::new(inputs.iter().map(|c| Text::new(*c).unwrap()).collect()).unwrap(),
+        stock_list: None,
+        input_room: BoundedVec::default(),
         outputs: BoundedVec::new(
             outputs
                 .iter()
@@ -1149,12 +1393,16 @@ fn industry(name: &str, x: f64, y: f64, inputs: &[&str], outputs: &[(&str, u32)]
                     },
                     per_year: *n,
                     most: *n,
+                    shipped: None,
+                    delivery_seconds: Some(2_250),
+                    stock: None,
                 })
                 .collect(),
         )
         .unwrap(),
         water: false,
         carried: 0,
+        shipped: 0,
     }
 }
 
@@ -1187,11 +1435,29 @@ fn ely_needs_planks(world: &mut World, supply: u32, limit: u32, at: Pos) {
     .unwrap();
 }
 
+/// Independent ledger. The last instalment settles rounding on both
+/// principal and interest. Principal alone reduces the outstanding debt.
+fn instalment(loan: &mut AiLoan) -> i64 {
+    let months = loan.terms.duration / i64::from(MONTH);
+    let principal = (loan.terms.amount + months / 2) / months;
+    let last = loan.months_left == 1;
+    let total =
+        loan.terms.amount + (loan.terms.amount * loan.terms.percentage + 500_000) / 1_000_000;
+    let charge = if last {
+        total - loan.payment * (months - 1)
+    } else {
+        loan.payment
+    };
+    loan.remaining = if last { 0 } else { loan.remaining - principal };
+    loan.months_left -= 1;
+    charge
+}
+
 fn loan(kind: &str, amount: i64) -> LoanTerms {
     LoanTerms {
         kind: Text::new(kind).unwrap(),
         amount,
-        duration: 31_536_000_000,
+        duration: 48 * i64::from(MONTH),
         percentage: 50_000,
         birth_day: None,
         cooldown_until: None,
@@ -1226,11 +1492,23 @@ fn seat() -> PlayerId {
 /// Plays `brain` against `world` for `time` of simulated play: every
 /// question answered at once, every action applied at once.
 fn play(brain: &mut Brain, world: &mut World, start: Instant, time: Duration) -> Instant {
+    play_with_clock(brain, world, start, time, 100)
+}
+
+/// Change the pace reported to the brain. Keep the fixture's manual
+/// account and travel observations until the test changes them.
+fn play_with_clock(
+    brain: &mut Brain,
+    world: &mut World,
+    start: Instant,
+    time: Duration,
+    speed: u16,
+) -> Instant {
     let mut now = start;
     let end = start + time;
     while now < end {
         world.month(now);
-        while let Some(out) = brain.poll(now, 100) {
+        while let Some(out) = brain.poll(now, speed) {
             match out {
                 Out::Ask(question) => {
                     let answer = world.answer(&question);
@@ -1322,6 +1600,8 @@ fn an_ai_plans_its_next_line_one_look_after_the_last_not_two() {
     // minutes, twice its 2 between looks: its rest waited one look, then
     // its look's answer waited another before the survey it led to.
     let mut world = World::new();
+    // Money for a second town's line as it reckons one: stops, a depot, a bus.
+    world.money = 1_500_000;
     let mut brain = Brain::new(seat(), "Lindqvist Lines", AiDifficulty::Normal, None);
     let mut now = Instant::now();
     // From its first line's bus put on, the line done, to its next plan.
@@ -1346,8 +1626,45 @@ fn an_ai_plans_its_next_line_one_look_after_the_last_not_two() {
 }
 
 #[test]
+fn a_towns_line_is_begun_only_with_its_stops_depot_and_bus_in_hand() {
+    // Runs 72 and 73: a town's line opened with 150,000 to spend, its stops
+    // and depot built, and no money left for a bus.
+    let mut world = World::new();
+    world.offers = Vec::new();
+    world.money = 300_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(600),
+    );
+    let said = brain.take_said();
+    assert!(said.iter().any(|l| l == "waits for money"), "{said:?}");
+    assert!(
+        world.lines.is_empty() && world.stations.is_empty(),
+        "{said:?}"
+    );
+    // With what its stops, a depot and its bus are reckoned at: a line.
+    let mut world = World::new();
+    world.offers = Vec::new();
+    world.money = 400_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(600),
+    );
+    assert_eq!(world.lines_with_buses(1), 1, "{:?}", brain.take_said());
+}
+
+#[test]
 fn a_hard_ai_serves_town_after_town_while_its_money_lasts() {
     let mut world = World::new();
+    // Loans that stretch to a second town's line as it reckons one: its
+    // stops, a depot, a bus.
+    world.offers = vec![loan("Small", 1_000_000), loan("Large", 2_000_000)];
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     play(
         &mut brain,
@@ -1397,6 +1714,8 @@ fn a_refused_depot_tries_the_other_side_and_a_refused_town_is_left_for_another()
 #[test]
 fn a_new_driver_carries_on_from_the_memo() {
     let mut world = World::new();
+    // Money for a second town's line as it reckons one: stops, a depot, a bus.
+    world.money = 1_500_000;
     let mut first = Brain::new(seat(), "Rossi Transport", AiDifficulty::Normal, None);
     // Long enough for one line, before its next look.
     play(
@@ -1488,6 +1807,8 @@ fn stops_a_project_left_behind_do_not_make_their_town_served_and_are_taken_up() 
         terminals: 2,
         waiting: 0,
         ends: BoundedVec::default(),
+        reach: None,
+        catchables: BoundedVec::default(),
     });
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     play(
@@ -1698,13 +2019,14 @@ fn it_carries_cargo_by_truck_to_a_town_that_needs_it() {
     let mut world = World::new();
     world.industries = mills();
     ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
-    // Trucks by default.
+    // Trucks by default. Long enough for its trucks to leave its depot a
+    // share of a round apart.
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     play(
         &mut brain,
         &mut world,
         Instant::now(),
-        Duration::from_secs(600),
+        Duration::from_secs(1_800),
     );
     // Buses in a town first, then the planks by truck, in turn.
     let trucks: Vec<LineId> = world
@@ -1744,7 +2066,9 @@ fn it_carries_cargo_by_truck_to_a_town_that_needs_it() {
         .iter()
         .filter(|v| v.line == Some(trucks[0]))
         .collect();
-    assert_eq!(on_it.len(), 1, "one truck to start");
+    // 60 planks a year over 5.6 km: a truck makes about one round of it a
+    // year, so it opens with as many as a line opens with at most.
+    assert_eq!(on_it.len(), 4, "the trucks its cargo needs to start");
     assert!(
         on_it
             .iter()
@@ -1754,6 +2078,18 @@ fn it_carries_cargo_by_truck_to_a_town_that_needs_it() {
     assert!(
         said.iter()
             .any(|l| l == "opened a truck line carrying planks from Witney Sawmill to Ely"),
+        "{said:?}"
+    );
+    // Its trucks leave a share of a round apart, and it looks to its next
+    // line meanwhile: run 68, a year of the game waiting on four trucks.
+    let first = said
+        .iter()
+        .position(|l| l.contains("runs 1 truck(s)") && l.ends_with("3 more to follow"))
+        .unwrap_or_else(|| panic!("{said:?}"));
+    assert!(
+        said[first..].iter().any(|l| l.starts_with("weighs")
+            || l.starts_with("plans")
+            || l.starts_with("found no")),
         "{said:?}"
     );
     // No town takes grain or stone: never planned, the livestock farm that
@@ -1867,9 +2203,9 @@ fn a_cargo_too_far_for_trucks_goes_by_train() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     play(
@@ -1927,6 +2263,148 @@ fn a_cargo_too_far_for_trucks_goes_by_train() {
     );
     // Not trucks as well.
     assert!(!world.line_modes.iter().any(|(_, m)| *m == 4));
+}
+
+#[test]
+fn money_for_a_railway_whole_looks_to_a_train_before_a_bus_line() {
+    // Run 69: a bus line first left a stone railway reckoned at five
+    // million a year in fares too dear by less than the bus line cost.
+    let mut world = World::new();
+    world.small_towns();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 240)],
+    )];
+    ely_needs_planks(&mut world, 0, 200, pos(5_320.0, -280.0));
+    world.money = 30_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    let first = said
+        .iter()
+        .find(|l| l.starts_with("plans "))
+        .unwrap_or_else(|| panic!("{said:?}"));
+    assert_eq!(
+        first, "plans a rail line carrying planks from Witney Sawmill to Ely",
+        "{said:?}"
+    );
+    // Then its buses, in turn.
+    assert!(
+        said.iter().any(|l| l.starts_with("plans a bus line")),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_long_train_too_dear_is_a_short_one_where_its_money_stretches_to_that() {
+    let mut world = World::new();
+    world.small_towns();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 480)],
+    )];
+    ely_needs_planks(&mut world, 0, 400, pos(5_320.0, -280.0));
+    // A valley between them, bridged: a line of some millions.
+    world.ground = Some(|x, _| {
+        if (x - 3_400.0).abs() < 500.0 {
+            -8.0
+        } else {
+            10.0
+        }
+    });
+    // Money for the line with short stations and a train of six (about
+    // 3.0 million reckoned, and 2.5 for its train), not for long ones and
+    // twelve (3.85).
+    world.money = 6_500_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l == "plans a train of up to 12 wagons: 142 to carry a round"),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l == "its money short of long stations, plans a train of 6 wagons"),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l
+                == "buys a train: vehicle/train/engine.mdl and 6 vehicle/train/planks_wagon.mdl"),
+        "{said:?}"
+    );
+    // With money for it: long stations, and twelve.
+    let mut world = World::new();
+    world.small_towns();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 480)],
+    )];
+    ely_needs_planks(&mut world, 0, 400, pos(5_320.0, -280.0));
+    world.ground = Some(|x, _| {
+        if (x - 3_400.0).abs() < 500.0 {
+            -8.0
+        } else {
+            10.0
+        }
+    });
+    world.money = 30_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l
+                == "buys a train: vehicle/train/engine.mdl and 12 vehicle/train/planks_wagon.mdl"),
+        "{said:?}"
+    );
+    // A company earns fares on other routes while it builds. Account
+    // movement is not the price of this railway.
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("track and facilities quoted at ")
+                && l.contains(", initially estimated up to ")
+                && l.contains(", company balance changed by ")
+                && l.ends_with(" during construction")),
+        "{said:?}"
+    );
+    let long = world
+        .actions
+        .iter()
+        .filter(|(_, a)| match a {
+            Action::BuildConstruction(b) => b.params.iter().any(|p| {
+                p.key.as_str() == "length" && p.value == tpf3mp_proto::action::ParamValue::Int(4)
+            }),
+            _ => false,
+        })
+        .count();
+    assert_eq!(long, 2, "two stations of six modules: {said:?}");
 }
 
 #[test]
@@ -2003,12 +2481,17 @@ fn a_chains_leg_refused_by_train_goes_by_truck() {
     const FOOD: &str = "::/cargos/food/food.cargo";
     world.industries = vec![
         industry("Didcot Mill", 300.0, 1_300.0, &[GRAIN], &[(FOOD, 0)]),
-        industry("Ely Farm", 4_800.0, 300.0, &[], &[(GRAIN, 120)]),
+        industry("Ely Farm", 4_800.0, 300.0, &[], &[(GRAIN, 270)]),
     ];
+    // Both potential markets support rail before the site is refused.
+    // The idle mill has the capacity to supply Ely once fed.
+    let mut food = world.industries[0].outputs[0].clone();
+    food.most = 270;
+    world.industries[0].outputs = BoundedVec::new(vec![food]).unwrap();
     world.towns[1].needs = BoundedVec::new(vec![AiNeed {
         cargo: Text::new(FOOD).unwrap(),
         supply: 0,
-        limit: 80,
+        limit: 270,
         at: pos(5_320.0, -280.0),
     }])
     .unwrap();
@@ -2095,9 +2578,9 @@ fn a_rail_line_crosses_a_country_road_on_the_level() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     // A country road from north to south between the sawmill and Ely.
     let road = street(pos(3_500.0, -2_000.0), pos(3_500.0, 2_000.0));
     world.streets.push(road.clone());
@@ -2132,6 +2615,185 @@ fn a_rail_line_crosses_a_country_road_on_the_level() {
 }
 
 #[test]
+fn a_track_dearer_at_the_games_prices_than_its_money_is_never_begun() {
+    // Run 73: a line reckoned at up to 5.5 million, laid out between other
+    // station places through 2.6 km of tunnel, took 11.2 million and left
+    // nothing for its train.
+    let mut world = World::new();
+    an_earning_line(&mut world);
+    world.small_towns();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 400)],
+    )];
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
+    world.money = 30_000_000;
+    // The game asks five million for each piece of its track.
+    world.track_cost = Some(5_000_000);
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter().any(|l| l.starts_with("found its track ")
+            && l.ends_with("with its stations, depot and train: more than it has")),
+        "{said:?}"
+    );
+    // Nothing of it built: no rail station, no track.
+    assert!(world.rail_stations.is_empty(), "{said:?}");
+    assert_eq!(world.track_laid, 0.0);
+}
+
+#[test]
+fn a_station_that_reaches_no_industry_ends_its_line_before_its_track() {
+    // Run 74: a station 250 m from its quarry reached nothing, its train
+    // loaded nothing, and a railway of 7.3 million was closed in a year.
+    let mut world = World::new();
+    an_earning_line(&mut world);
+    world.small_towns();
+    world.industries = vec![
+        industry("Witney Quarry", 1_800.0, 900.0, &[], &[(GRAIN, 240)]),
+        works("Ely Works", 5_320.0, -280.0, GRAIN, PLANKS, 20, 400),
+    ];
+    world.money = 30_000_000;
+    world.rail_reach = Some(0);
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("built a station that reaches no industry")),
+        "{said:?}"
+    );
+    assert_eq!(world.track_laid, 0.0, "{said:?}");
+    // One that reaches its industry: the line.
+    let mut world = World::new();
+    an_earning_line(&mut world);
+    world.small_towns();
+    world.industries = vec![
+        industry("Witney Quarry", 1_800.0, 900.0, &[], &[(GRAIN, 240)]),
+        works("Ely Works", 5_320.0, -280.0, GRAIN, PLANKS, 20, 400),
+    ];
+    world.money = 30_000_000;
+    world.rail_reach = Some(1);
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("runs a train on a rail line")),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_railway_that_would_not_earn_its_price_back_is_not_built_whatever_its_money() {
+    // Run 75: two layouts too dear, the Hard AI laid a stone railway
+    // reckoned at 3.6 million a year through a hill for 9.7 million.
+    let mut world = World::new();
+    // A settled line of its own that earns: a railway waits on one.
+    an_earning_line(&mut world);
+    world.small_towns();
+    // 60 planks a year over 3.7 km: 850,000 in fares, for a line and train
+    // of some five million.
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 120)],
+    )];
+    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    world.money = 30_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(1_200),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("found its rail line, up to ")
+                && l.contains(", not worth ")
+                && l.contains(" a year in fares")),
+        "{said:?}"
+    );
+    assert!(world.rail_stations.is_empty(), "{said:?}");
+    assert_eq!(world.track_laid, 0.0);
+    // Even free track could not bring back the reserved train cost.
+    assert_eq!(world.land_reads, 0, "unnecessary terrain reads");
+}
+
+#[test]
+fn a_railway_left_without_a_train_gets_one() {
+    // Run 73: its line dearer than reckoned, the Normal AI had no money for
+    // its train, gave the line up and left it idle.
+    let mut world = World::new();
+    an_earning_line(&mut world);
+    world.small_towns();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 400)],
+    )];
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
+    world.money = 30_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    let start = Instant::now();
+    let now = play(&mut brain, &mut world, start, Duration::from_secs(1_200));
+    let rail = world
+        .lines
+        .iter()
+        .find(|l| world.line_modes.contains(&(l.id, 7)))
+        .expect("a rail line")
+        .id;
+    assert!(world.vehicles.iter().any(|v| v.line == Some(rail)));
+    brain.take_said();
+    // Its train gone.
+    world.vehicles.retain(|v| v.line != Some(rail));
+    for line in &mut world.lines {
+        if line.id == rail {
+            line.vehicles = BoundedVec::default();
+        }
+    }
+    play(&mut brain, &mut world, now, Duration::from_secs(1_200));
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l == "buys a train for Witney Sawmill planks train, which has none"),
+        "{said:?}"
+    );
+    assert!(
+        world
+            .vehicles
+            .iter()
+            .any(|v| v.line == Some(rail) && v.model.as_str().contains("engine")),
+        "{said:?}"
+    );
+}
+
+#[test]
 fn a_rail_line_it_cannot_pay_for_is_never_begun() {
     let mut world = World::new();
     // A settled line of its own that earns: a railway waits on one.
@@ -2141,9 +2803,9 @@ fn a_rail_line_it_cannot_pay_for_is_never_begun() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     // A gorge 70 m deep and 1.6 km wide between them: the line across it
     // and a train cost more than the AI has.
     world.ground = Some(|x, _| {
@@ -2183,9 +2845,9 @@ fn a_line_goes_over_or_under_a_street_it_may_not_cross_on_the_level() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     // A road with stops on it from edge to edge between them: no level
     // crossing may be laid on it.
     let mut road = street(pos(3_500.0, -20_000.0), pos(3_500.0, 20_000.0));
@@ -2229,9 +2891,9 @@ fn a_line_whose_track_would_be_refused_builds_no_station() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     // The game refuses any track by the sawmill.
     world.refuse_track_near = Some(pos(1_800.0, 900.0));
     world.money = 30_000_000;
@@ -2297,6 +2959,118 @@ fn a_worn_out_bus_is_replaced_on_its_line() {
         "{said:?}"
     );
     assert!(world.sold.is_empty());
+}
+
+#[test]
+fn retire_a_losing_route_before_ordering_a_replacement() {
+    // At the last vehicle's renewal date this line has spent
+    // 25,000 to collect 5,000. It has no recovering recent margin.
+    for cash in [0, 3_000_000] {
+        let (mut w, mut brain, now) = a_running_bus_line();
+        w.money = cash;
+        w.offers.clear();
+        let line = w.lines[0].id;
+        w.lines[0].income = Some(5_000);
+        w.lines[0].profit = -20_000;
+        w.lines[0].recent = Some(-6_000);
+        w.lines[0].round = 350;
+        w.lines[0].load = 14;
+        for v in w.vehicles.iter_mut().filter(|v| v.line == Some(line)) {
+            v.worn = 104;
+            v.age = 200;
+        }
+        let old: Vec<_> = w
+            .vehicles
+            .iter()
+            .filter(|v| v.line == Some(line))
+            .map(|v| v.id)
+            .collect();
+        let next = play(&mut brain, &mut w, now, Duration::from_secs(300));
+        assert!(
+            w.replaced.is_empty() && w.sold.is_empty(),
+            "{:?}",
+            brain.take_said()
+        );
+        for v in w.vehicles.iter_mut().filter(|v| v.line == Some(line)) {
+            v.age += 4;
+        }
+        play(&mut brain, &mut w, next, Duration::from_secs(600));
+        let said = brain.take_said();
+        assert!(old.iter().all(|id| w.sold.contains(id)), "{cash} {said:?}");
+        assert!(!w.lines.iter().any(|l| l.id == line), "{cash} {said:?}");
+        assert!(
+            w.replaced.iter().all(|id| !old.contains(id)),
+            "{cash} {said:?}"
+        );
+    }
+}
+
+#[test]
+fn a_fare_before_renewal_keeps_a_recovering_route_in_business() {
+    // The full annual result is still negative, but a recent arrival
+    // has covered the last quarter. Don't discard that service.
+    let (mut w, mut brain, now) = a_running_bus_line();
+    w.offers.clear();
+    let line = w.lines[0].id;
+    let id = w.vehicles.iter().find(|v| v.line == Some(line)).unwrap().id;
+    let v = w.vehicles.iter_mut().find(|v| v.id == id).unwrap();
+    v.worn = 104;
+    v.age = 200;
+    w.lines[0].income = Some(5_000);
+    w.lines[0].profit = -20_000;
+    w.lines[0].recent = Some(-6_000);
+    w.lines[0].round = 500;
+    w.lines[0].load = 62;
+    let next = play(&mut brain, &mut w, now, Duration::from_secs(300));
+    assert!(
+        w.replaced.is_empty() && w.sold.is_empty(),
+        "{:?}",
+        brain.take_said()
+    );
+    w.lines[0].income = Some(15_000);
+    w.lines[0].profit = -10_000;
+    w.lines[0].recent = Some(4_000);
+    for v in w.vehicles.iter_mut().filter(|v| v.line == Some(line)) {
+        v.age += 3;
+    }
+    play(&mut brain, &mut w, next, Duration::from_secs(360));
+    assert_eq!(w.replaced, [id], "{:?}", brain.take_said());
+    assert!(w.sold.is_empty());
+    assert!(w.lines.iter().any(|l| l.id == line));
+}
+
+#[test]
+fn one_queue_cannot_order_several_buses_before_the_first_one_returns() {
+    let (mut w, mut brain, mut now) = a_running_bus_line();
+    let line = w.lines[0].id;
+    let count = |w: &World| w.vehicles.iter().filter(|v| v.line == Some(line)).count();
+    let initial = count(&w);
+    let l = &mut w.lines[0];
+    l.load = 100;
+    l.waiting = 40;
+    l.round = 800;
+    l.income = Some(0);
+    l.profit = -1_000;
+    now = play(&mut brain, &mut w, now, Duration::from_secs(600));
+    assert_eq!(count(&w), initial, "bought before the inaugural fare");
+    for v in &mut w.vehicles {
+        v.age = 12;
+    }
+    w.lines[0].income = Some(300_000);
+    w.lines[0].profit = 250_000;
+    now = play(&mut brain, &mut w, now, Duration::from_secs(720));
+    assert_eq!(
+        count(&w),
+        initial + 1,
+        "bought twice against the same queue"
+    );
+    // All the buses have now made a round, but the line is broken.
+    for v in &mut w.vehicles {
+        v.age = 12;
+    }
+    w.lines[0].problems = 1;
+    play(&mut brain, &mut w, now, Duration::from_secs(600));
+    assert_eq!(count(&w), initial + 1, "bought for a broken line");
 }
 
 #[test]
@@ -2408,6 +3182,26 @@ fn a_hard_ai_feeds_a_starved_feeder_in_turn_three_levels_deep() {
     assert_eq!(trucks[2].stops[1], station("Witney Sawmill"));
 }
 
+fn check_loop_exits(world: &World) {
+    assert!(
+        world.signals.is_empty(),
+        "never order loose one-way signals"
+    );
+    for pair in &world.signal_pairs {
+        assert!(pair.one_way);
+        assert_eq!(pair.edges.len(), 2);
+        let (first, back) = (&pair.edges[0], &pair.edges[1]);
+        assert!(world.ground_track.contains(&first.edge));
+        assert!(world.ground_track.contains(&EdgeEnds {
+            a: back.edge.b,
+            b: back.edge.a
+        }));
+        // Reversing the edge places equal side flags on opposite sides.
+        assert_eq!(first.add[0].left, back.add[0].left);
+        assert_eq!(first.add[0].at, back.add[0].at);
+    }
+}
+
 #[test]
 fn a_long_rail_line_gets_a_signalled_passing_loop_and_a_second_train_when_full() {
     let mut world = World::new();
@@ -2419,9 +3213,9 @@ fn a_long_rail_line_gets_a_signalled_passing_loop_and_a_second_train_when_full()
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     let start = Instant::now();
@@ -2438,8 +3232,8 @@ fn a_long_rail_line_gets_a_signalled_passing_loop_and_a_second_train_when_full()
     );
     // One signal on the line's track, one on the loop's, passing opposite
     // ways.
-    assert_eq!(world.signals.len(), 2, "{said:?}");
-    assert_ne!(world.signals[0].left, world.signals[1].left);
+    assert_eq!(world.signal_pairs.len(), 1, "{said:?}");
+    check_loop_exits(&world);
     let line = world
         .lines
         .iter()
@@ -2570,9 +3364,9 @@ fn a_longer_line_gets_two_loops_and_runs_up_to_three_trains() {
         -1_200.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 60_000_000;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     let start = Instant::now();
@@ -2582,7 +3376,8 @@ fn a_longer_line_gets_two_loops_and_runs_up_to_three_trains() {
         said.iter().any(|l| l.contains("2 passing loops")),
         "{said:?}"
     );
-    assert_eq!(world.signals.len(), 4, "{said:?}");
+    assert_eq!(world.signal_pairs.len(), 2, "{said:?}");
+    check_loop_exits(&world);
     let line = world
         .lines
         .iter()
@@ -2617,19 +3412,19 @@ fn a_second_rail_line_from_one_place_shares_the_first_ones_depot() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120), (GOODS, 90)],
+        &[(PLANKS, 400), (GOODS, 400)],
     )];
     world.towns[1].needs = BoundedVec::new(vec![
         AiNeed {
             cargo: Text::new(PLANKS).unwrap(),
             supply: 0,
-            limit: 60,
+            limit: 300,
             at: pos(5_320.0, -280.0),
         },
         AiNeed {
             cargo: Text::new(GOODS).unwrap(),
             supply: 0,
-            limit: 60,
+            limit: 300,
             at: pos(5_320.0, -280.0),
         },
     ])
@@ -2667,7 +3462,7 @@ fn a_second_rail_line_from_one_place_shares_the_first_ones_depot() {
 }
 
 /// A loan as the room offers one: `months` of the game's long, at
-/// `percent` a year.
+/// `percent` over the full term.
 fn offer(kind: &str, amount: i64, months: i64, percent: i64) -> LoanTerms {
     LoanTerms {
         duration: months * i64::from(MONTH),
@@ -2721,6 +3516,90 @@ fn an_ai_whose_lines_lose_money_borrows_no_more_and_keeps_out_of_debt() {
 }
 
 #[test]
+fn an_instalment_during_early_repayment_does_not_order_the_same_payoff_twice() {
+    // At 16x the bank took instalment 129 between the order and
+    // confirmation. The principal changed but the loan did not.
+    let (mut w, _, start) = a_running_bus_line();
+    w.money = 5_365_392;
+    w.loans = 1;
+    let mut terms = offer("Long", 36_000_000, 132, 10);
+    terms.id = Some(27);
+    w.owed.push(AiLoan {
+        terms,
+        payment: 300_000,
+        remaining: 1_090_944,
+        months_left: 4,
+    });
+    for line in &mut w.lines {
+        line.profit = 5_000_000;
+        line.income = Some(6_000_000);
+    }
+    let mut brain = Brain::new(seat(), "Hold", AiDifficulty::Hard, None);
+    let mut now = start;
+    let mut payoff = None;
+    let mut reads = 0;
+    while now < start + Duration::from_secs(30) {
+        while let Some(out) = brain.poll(now, 400) {
+            let result = match out {
+                Out::Ask(q) => {
+                    if payoff.is_some() && matches!(q, AiQuestion::Company) {
+                        reads += 1;
+                        if reads == 1 {
+                            w.money -= instalment(&mut w.owed[0]);
+                            assert_eq!(w.owed[0].remaining, 818_217);
+                        }
+                        if reads == 3 {
+                            w.apply(now, payoff.take().unwrap());
+                        }
+                    }
+                    brain.answered(Ok(w.answer(&q)), now)
+                }
+                act => Some(act),
+            };
+            if let Some(Out::Act(payload)) = result {
+                let a = Action::from_payload(&payload).unwrap();
+                assert!(
+                    payoff.is_none(),
+                    "ordered {a:?} before the bank confirmed the previous repayment"
+                );
+                if let Action::Loan(op) = &a
+                    && matches!(**op, LoanOp::Repay { .. })
+                {
+                    payoff = Some(a);
+                } else {
+                    w.apply(now, a);
+                }
+            }
+        }
+        now += STEP;
+    }
+    assert_eq!(reads, 3, "{:?}", brain.take_said());
+    assert!(w.owed.is_empty() && payoff.is_none());
+}
+
+#[test]
+fn waiting_for_replacement_money_is_not_a_replacement_order() {
+    let (mut w, mut brain, now) = a_running_bus_line();
+    w.money = 0;
+    w.offers.clear();
+    w.vehicles[0].worn = 104;
+    play(&mut brain, &mut w, now, Duration::from_secs(480));
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("waits for money to replace")),
+        "{said:?}"
+    );
+    assert!(w.replaced.is_empty());
+    assert!(
+        !said
+            .iter()
+            .any(|s| s.starts_with("replaces a worn-out vehicle")),
+        "{said:?}"
+    );
+}
+
+#[test]
 fn an_ai_whose_lines_pay_pays_its_loan_back_early() {
     let mut world = World::new();
     world.offers = vec![offer("Medium", 2_000_000, 48, 5)];
@@ -2741,6 +3620,79 @@ fn an_ai_whose_lines_pay_pays_its_loan_back_early() {
         "{said:?}"
     );
     assert!(world.owed.is_empty(), "nothing owed: {:?}", world.owed);
+}
+
+#[test]
+fn a_truck_station_cannot_split_a_company_street_or_its_configured_junction() {
+    // At Kendal the native proposal was valid, but the split would
+    // also rebuild a junction naming a competing company's edge.
+    for junction in [true, false] {
+        let mut world = World::new();
+        world.industries = mills();
+        ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+        world.money = 3_000_000;
+        world.station_cost = Some(|_| 300_000);
+        for s in &mut world.streets {
+            if s.mid.x > 4_500_000 {
+                s.company_junction = junction;
+                s.owned = !junction;
+            }
+        }
+        let mut brain = Brain::new(seat(), "South", AiDifficulty::Hard, None);
+        brain.carry_cargo(true);
+        play(
+            &mut brain,
+            &mut world,
+            Instant::now(),
+            Duration::from_secs(900),
+        );
+        assert!(!world.freight_roads.is_empty());
+        assert!(
+            world.station_quotes.is_empty(),
+            "priced a protected split (junction {junction})"
+        );
+        assert!(world.truck_stations.is_empty());
+    }
+}
+
+#[test]
+fn the_four_nearest_protected_streets_do_not_hide_a_working_terminal() {
+    let mut world = World::new();
+    world.industries = mills();
+    let centre = pos(5_300.0, -300.0);
+    ely_needs_planks(&mut world, 0, 60, centre);
+    world.money = 3_000_000;
+    world.station_cost = Some(|_| 300_000);
+    // Four spokes of one intersection, with the next block still
+    // inside the district. Ignore all four before pricing sites.
+    for road in &mut world.streets {
+        road.owned = road.a == centre;
+        road.company_junction = road.b == centre;
+    }
+    let mut brain = Brain::new(seat(), "South", AiDifficulty::Hard, None);
+    brain.carry_cargo(true);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    assert!(!world.truck_stations.is_empty(), "{:?}", brain.take_said());
+    // A terminal on a spoke is sqrt(50²+35²) metres from the centre.
+    assert!(!world.station_quotes.is_empty());
+    assert!(
+        world
+            .station_quotes
+            .iter()
+            .all(|(at, _)| P::of(*at).flat_distance(P::of(centre)) > 62.0)
+    );
+    assert!(
+        world
+            .actions
+            .iter()
+            .filter_map(|(_, a)| split_street(a))
+            .all(|(a, b)| a != centre && b != centre)
+    );
 }
 
 #[test]
@@ -2858,9 +3810,9 @@ fn a_rail_depot_touching_what_stands_goes_further_out_or_to_the_other_end() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     world.touches = Some(|b| {
         let near = P::of(b.transform.origin).flat_distance(P::of(pos(1_800.0, 900.0))) < 700.0;
@@ -2923,9 +3875,9 @@ fn a_rail_depot_touching_what_stands_at_first_goes_further_out_at_that_end() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     world.rail_depot_touches = 1;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
@@ -2981,9 +3933,9 @@ fn a_rail_depot_blocked_straight_out_turns_aside_on_a_curved_track() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     world.rail_depot_touches = 3;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
@@ -3030,6 +3982,137 @@ fn bus(model: &str, price: i64, running: i64, capacity: u32, speed: u32) -> AiMo
         weight: 0,
         length: 0,
         electric: false,
+    }
+}
+
+#[test]
+fn wait_for_the_purchase_window_before_reading_prices_and_the_new_vehicle() {
+    // At Easy the 20s between actions used to cause a fresh model
+    // survey every 1.5s, followed by as many full company surveys.
+    for level in [AiDifficulty::Easy, AiDifficulty::Normal, AiDifficulty::Hard] {
+        let mut world = World::new();
+        world.money = 3_000_000;
+        let mut brain = Brain::new(seat(), "Tanaka Express", level, None);
+        let start = Instant::now();
+        let mut now = start;
+        let mut prices = 0;
+        let mut company = 0;
+        let mut sent = false;
+        'ticks: while now < start + Duration::from_secs(400) {
+            while let Some(out) = brain.poll(now, 100) {
+                let out = match out {
+                    Out::Ask(q) => {
+                        if !world.lines.is_empty() && matches!(q, AiQuestion::Models { .. }) {
+                            prices += 1;
+                        }
+                        if !world.vehicles.is_empty() && matches!(q, AiQuestion::Company) {
+                            company += 1;
+                        }
+                        brain.answered(Ok(world.answer(&q)), now)
+                    }
+                    act => Some(act),
+                };
+                if let Some(Out::Act(payload)) = out {
+                    let a = Action::from_payload(&payload).unwrap();
+                    sent = matches!(a, Action::AssignLine(_));
+                    world.apply(now, a);
+                    if sent {
+                        break 'ticks;
+                    }
+                }
+            }
+            now += STEP;
+        }
+        assert!(sent, "{level:?} {:?}", brain.take_said());
+        assert_eq!((prices, company), (1, 1), "{level:?}");
+        for pair in world.actions.windows(2) {
+            assert!(
+                pair[1].0.duration_since(pair[0].0) >= tpf3mp_ai::Profile::of(level).action_gap
+            );
+        }
+    }
+}
+
+#[test]
+fn no_bus_offer_means_no_passenger_construction_until_a_bus_is_available() {
+    // A modded catalogue can have a gap between vehicles. A price
+    // estimate cannot take the place of an offer in that year.
+    for level in [AiDifficulty::Easy, AiDifficulty::Normal, AiDifficulty::Hard] {
+        let mut world = World::new();
+        world.money = 3_000_000;
+        world.company = Some(1);
+        world.buses = Some(vec![bus("vehicle/bus/unpriced.mdl", 0, 0, 12, 35)]);
+        let mut brain = Brain::new(seat(), "South", level, None);
+        let now = play(
+            &mut brain,
+            &mut world,
+            Instant::now(),
+            Duration::from_secs(600),
+        );
+        assert!(
+            world.actions.is_empty(),
+            "{level:?} {:?}",
+            brain.take_said()
+        );
+        world.year += 1;
+        world.buses = Some(vec![bus("vehicle/bus/new.mdl", 122_864, 20_477, 8, 30)]);
+        play(&mut brain, &mut world, now, Duration::from_secs(600));
+        assert!(
+            world.lines_with_buses(1) > 0,
+            "{level:?} {:?}",
+            brain.take_said()
+        );
+    }
+}
+
+#[test]
+fn incomplete_road_offers_cannot_win_a_purchase_or_replacement() {
+    for level in [AiDifficulty::Easy, AiDifficulty::Normal, AiDifficulty::Hard] {
+        let mut world = World::new();
+        world.money = 3_000_000;
+        world.buses = Some(vec![
+            bus("vehicle/bus/no_price.mdl", 0, 0, 12, 35),
+            bus("vehicle/bus/subsidy.mdl", 10_000, -100, 8, 30),
+            bus("vehicle/bus/unknown_speed.mdl", 5_000, 1_000, 8, 0),
+            bus("", 20_000, 1_000, 8, 40),
+            bus("vehicle/bus/regular.mdl", 122_864, 20_477, 8, 30),
+        ]);
+        let mut brain = Brain::new(seat(), "Tanaka Express", level, None);
+        let start = Instant::now();
+        play(&mut brain, &mut world, start, Duration::from_secs(600));
+        assert!(
+            !world.vehicles.is_empty(),
+            "{level:?} {:?}",
+            brain.take_said()
+        );
+        for v in &world.vehicles {
+            assert_eq!(v.model.as_str(), "vehicle/bus/regular.mdl", "{level:?}");
+        }
+        let old = world.vehicles[0].id;
+        world.vehicles[0].worn = 105;
+        let offers = world.buses.as_mut().unwrap();
+        offers.last_mut().unwrap().model = Text::new("vehicle/bus/next.mdl").unwrap();
+        play(
+            &mut brain,
+            &mut world,
+            start + Duration::from_secs(600),
+            Duration::from_secs(600),
+        );
+        assert!(
+            world.replaced.contains(&old),
+            "{level:?} {:?}",
+            brain.take_said()
+        );
+        assert_eq!(
+            world
+                .vehicles
+                .iter()
+                .find(|v| v.id == old)
+                .unwrap()
+                .model
+                .as_str(),
+            "vehicle/bus/next.mdl"
+        );
     }
 }
 
@@ -3095,6 +4178,36 @@ fn an_ai_opens_no_more_lines_while_its_young_ones_have_not_shown_what_they_earn(
 }
 
 #[test]
+fn money_idle_on_a_loan_is_put_to_work_its_young_lines_notwithstanding() {
+    // Run 70: six lines young, the Normal AI waited with four and a half
+    // million in hand, and a year on its loan had taken all of it.
+    let mut world = World::new();
+    world.money = 8_000_000;
+    let terms = loan("Large", 8_000_000);
+    world.loans = 1;
+    world.owed.push(AiLoan {
+        payment: tpf3mp_ai::money::payment(&terms, MONTH).unwrap(),
+        remaining: terms.amount,
+        months_left: 48,
+        terms,
+    });
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Easy, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(2_400),
+    );
+    let said = brain.take_said();
+    // Easy waits on one young line; not with this money on a loan.
+    assert!(world.lines.len() >= 2, "{said:?}");
+    assert!(
+        !said.iter().any(|l| l.starts_with("waits to see what its")),
+        "{said:?}"
+    );
+}
+
+#[test]
 fn a_line_that_earns_nothing_is_closed_after_its_first_months() {
     let (mut world, mut brain, now) = a_running_bus_line();
     let line = world.lines[0].id;
@@ -3122,6 +4235,67 @@ fn a_line_that_earns_nothing_is_closed_after_its_first_months() {
             .any(|l| l.starts_with("closes ") && l.contains("which earned nothing")),
         "{said:?}"
     );
+}
+
+#[test]
+fn a_line_whose_round_takes_most_of_a_year_is_given_time_for_two_before_it_is_closed() {
+    let (mut world, mut brain, now) = a_running_bus_line();
+    let line = world.lines[0].id;
+    world.month_every = Some(Duration::from_secs(60));
+    // Earning nothing, no one aboard or waiting, its bus seven months old:
+    // but a round of it takes 1,100 s, nine months, as between two towns.
+    world.line_income = Some(|_| 0);
+    world.lines[0].round = 1_100;
+    for v in &mut world.vehicles {
+        v.worn = 4;
+        v.age = 7;
+    }
+    let now = play(&mut brain, &mut world, now, Duration::from_secs(600));
+    let said = brain.take_said();
+    assert!(
+        world.lines.iter().any(|l| l.id == line),
+        "its first riders are still aboard somewhere: {said:?}"
+    );
+    // Two rounds on, 19 months old, still nothing: closed.
+    for v in &mut world.vehicles {
+        v.age = 19;
+    }
+    play(&mut brain, &mut world, now, Duration::from_secs(600));
+    let said = brain.take_said();
+    assert!(!world.lines.iter().any(|l| l.id == line), "{said:?}");
+}
+
+#[test]
+fn a_line_between_towns_losing_a_little_in_its_first_year_is_kept_for_its_rounds() {
+    // Run 76: a bus line between two towns closed having lost 15,717 over
+    // its first year, a round of it most of a year; the same line took
+    // 184,000 to 316,000 a year in runs 68 and 70.
+    let (mut world, mut brain, now) = a_running_bus_line();
+    let line = world.lines[0].id;
+    world.month_every = Some(Duration::from_secs(60));
+    // Losing money, riders aboard, its bus a year old and a twentieth
+    // through its life: but a round of it takes 1,000 s.
+    world.line_profit = Some(|_| -40_000);
+    world.line_income = Some(|_| 10_000);
+    world.lines[0].round = 1_000;
+    world.lines[0].load = 40;
+    for v in &mut world.vehicles {
+        v.worn = 6;
+        v.age = 12;
+    }
+    let now = play(&mut brain, &mut world, now, Duration::from_secs(600));
+    let said = brain.take_said();
+    assert!(
+        world.lines.iter().any(|l| l.id == line),
+        "three rounds of it first: {said:?}"
+    );
+    // Three rounds on, 26 months old, and losing still: closed.
+    for v in &mut world.vehicles {
+        v.age = 26;
+    }
+    play(&mut brain, &mut world, now, Duration::from_secs(600));
+    let said = brain.take_said();
+    assert!(!world.lines.iter().any(|l| l.id == line), "{said:?}");
 }
 
 #[test]
@@ -3198,9 +4372,10 @@ fn a_town_by_its_passenger_station_gets_buses_to_that_station() {
         .map(|s| s.pos)
         .collect();
     let near = |p: Pos| {
-        stations
-            .iter()
-            .any(|s| (f64::from(p.x - s.x) / 1000.0).hypot(f64::from(p.y - s.y) / 1000.0) <= 300.0)
+        stations.iter().any(|s| {
+            (f64::from(p.x - s.x) / 1000.0).hypot(f64::from(p.y - s.y) / 1000.0)
+                <= tpf3mp_ai::rail::WALK
+        })
     };
     let fed = world.lines.iter().any(|l| {
         !world.line_modes.contains(&(l.id, 7))
@@ -3268,9 +4443,9 @@ fn a_rail_depot_whose_track_would_touch_what_stands_goes_elsewhere_before_anythi
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    ely_needs_planks(&mut world, 0, 300, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     world.rail_link_touches = 1;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
@@ -3387,6 +4562,23 @@ fn a_passenger_train_that_lost_money_is_not_followed_by_another() {
             .iter()
             .any(|(_, kind, made)| *kind == 3 && *made < 0)
     );
+}
+
+#[test]
+fn the_previous_memo_keeps_long_platforms_and_never_invents_a_loop() {
+    let saved = tpf3mp_ai::Memo {
+        rail_lines: vec![4, 8],
+        long: vec![4, 8],
+        looped: vec![(4, 1)],
+        ..tpf3mp_ai::Memo::default()
+    };
+    let mut bytes = postcard::to_allocvec(&saved).unwrap();
+    // The last two layouts lacked the launch garages, and
+    // before that, the deferred sidings.
+    assert_eq!(bytes.pop(), Some(0));
+    assert_eq!(tpf3mp_ai::Memo::read(&bytes), Some(saved.clone()));
+    assert_eq!(bytes.pop(), Some(0));
+    assert_eq!(tpf3mp_ai::Memo::read(&bytes), Some(saved));
 }
 
 #[test]
@@ -3705,6 +4897,8 @@ fn an_earning_line(world: &mut World) {
         terminals: 2,
         waiting: 0,
         ends: BoundedVec::default(),
+        reach: None,
+        catchables: BoundedVec::default(),
     });
     world.lines.push(AiLine {
         id: LineId(9000),
@@ -3717,6 +4911,7 @@ fn an_earning_line(world: &mut World) {
         income: Some(2_000_000),
         recent: Some(300_000),
         problems: 0,
+        round: 0,
     });
     world.vehicles.push(AiVehicle {
         id: VehicleId(9002),
@@ -3724,6 +4919,7 @@ fn an_earning_line(world: &mut World) {
         model: Text::new("vehicle/bus/good.mdl").unwrap(),
         worn: 10,
         idle: false,
+        age: 0,
     });
 }
 
@@ -3803,6 +4999,9 @@ fn a_young_chains_losses_hold_nothing_back() {
     for v in &mut world.vehicles {
         v.worn = 6;
     }
+    // Its first month's books in: its lines' year as above.
+    let now = play(&mut brain, &mut world, now, Duration::from_secs(90));
+    brain.take_said();
     play(&mut brain, &mut world, now, Duration::from_secs(600));
     let said = brain.take_said();
     assert!(
@@ -3882,9 +5081,11 @@ fn a_cargo_railway_waits_until_its_settled_lines_earn_what_a_train_costs() {
         1_800.0,
         900.0,
         &[],
-        &[(PLANKS, 120)],
+        &[(PLANKS, 400)],
     )];
-    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    // 135 a year over 3.7 km: 1.9 million in fares, worth a railway of
+    // its price and short of what begins one unproven.
+    ely_needs_planks(&mut world, 0, 135, pos(5_320.0, -280.0));
     world.money = 30_000_000;
     let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
     let now = play(
@@ -4025,11 +5226,11 @@ fn a_station_whose_nearest_street_is_refused_joins_the_next() {
 #[test]
 fn an_ai_whose_settled_lines_earn_opens_twice_as_many_young_lines_at_once() {
     // Run 52: three young lines at a time, nine months each to settle; some
-    // four lines a year, all paying, its loan idle.
+    // four lines a year, all paying, its loan idle. Hard waits on six.
     let mut world = World::new();
     world.small_towns();
-    // Six more towns, 6 km apart: room for more lines than it waits on.
-    for n in 0..6 {
+    // Twelve more towns, 6 km apart: room for more lines than it waits on.
+    for n in 0..12 {
         let mut town = world.towns[0].clone();
         town.id = TownId(10 + n);
         town.name = Text::lossy(&format!("Town {n}"));
@@ -4066,9 +5267,9 @@ fn an_ai_whose_settled_lines_earn_opens_twice_as_many_young_lines_at_once() {
         Duration::from_secs(1_200),
     );
     let said = brain.take_said();
-    // Nothing proven yet: Hard's three.
-    assert_eq!(world.lines.len(), 3, "{said:?}");
-    // Two settled lines of its own earning: up to six young ones.
+    // Nothing proven yet: Hard's six.
+    assert_eq!(world.lines.len(), 6, "{said:?}");
+    // Two settled lines of its own earning: up to twelve young ones.
     an_earning_line(&mut world);
     let mut second = world.lines.last().unwrap().clone();
     second.id = LineId(9010);
@@ -4078,8 +5279,657 @@ fn an_ai_whose_settled_lines_earn_opens_twice_as_many_young_lines_at_once() {
     bus.id = VehicleId(9012);
     bus.line = Some(LineId(9010));
     world.vehicles.push(bus);
-    play(&mut brain, &mut world, now, Duration::from_secs(1_200));
+    play(&mut brain, &mut world, now, Duration::from_secs(2_400));
     let said = brain.take_said();
     let young = world.lines.iter().filter(|l| l.id.0 < 9000).count();
-    assert_eq!(young, 6, "{said:?}");
+    assert_eq!(young, 12, "{said:?}");
+}
+
+/// `people` of town `from`'s (by index) work and shop in town `to`, none
+/// of them riding a line yet.
+fn travel(world: &mut World, from: usize, to: usize, people: u32) {
+    let to = world.towns[to].id;
+    let mut travel: Vec<AiTravel> = world.towns[from].travel.iter().copied().collect();
+    travel.push(AiTravel {
+        to,
+        people,
+        riding: 0,
+        services: 0,
+    });
+    world.towns[from].travel = BoundedVec::new(travel).unwrap();
+}
+
+#[test]
+fn only_a_published_connection_changes_a_rivals_bus_plan() {
+    // Identical public worlds must allow the same opportunity. A plan
+    // inside one driver's process must not pre-empt a rival. Once a line
+    // appears in the town window, both players can react to it.
+    let mut world = World::new();
+    travel(&mut world, 0, 1, 80);
+    travel(&mut world, 1, 0, 60);
+    world.money = 3_000_000;
+    world.towns[0].linked = BoundedVec::new(vec![TownId(2)]).unwrap();
+    let mut second = Brain::new(seat(), "Lindqvist Lines", AiDifficulty::Normal, None);
+    let start = Instant::now();
+    let now = play(&mut second, &mut world, start, Duration::from_secs(600));
+    let said = second.take_said();
+    assert!(
+        !said.iter().any(|l| l.contains("between Didcot and Ely")),
+        "{said:?}"
+    );
+    assert!(said.iter().any(|l| l.starts_with("plans ")), "{said:?}");
+    world.towns[0].linked = BoundedVec::default();
+    play(&mut second, &mut world, now, Duration::from_secs(900));
+    let said = second.take_said();
+    assert!(
+        said.iter().any(|l| l.contains("between Didcot and Ely")),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn no_instalments_while_waiting_for_the_opening_survey() {
+    let mut world = World::new();
+    let mut brain = Brain::new(seat(), "Waiting", AiDifficulty::Normal, None);
+    let start = Instant::now();
+    brain.first_line_after(start + Duration::from_secs(200));
+    let now = play(&mut brain, &mut world, start, Duration::from_secs(190));
+    assert_eq!(world.company, Some(1));
+    assert_eq!(world.loans_taken, 0);
+    play(&mut brain, &mut world, now, Duration::from_secs(100));
+    assert_eq!(world.loans_taken, 1);
+}
+
+#[test]
+fn two_towns_whose_people_travel_between_them_get_a_bus_line_through_both() {
+    let mut world = World::new();
+    // Didcot and Ely, 5 km apart: 140 of their people work and shop in
+    // the other, by car.
+    travel(&mut world, 0, 1, 80);
+    travel(&mut world, 1, 0, 60);
+    // Money for a line between towns as it reckons one: its buses, its
+    // stops and a depot among houses.
+    world.money = 3_000_000;
+    let mut brain = Brain::new(seat(), "Rossi Transport", AiDifficulty::Normal, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter().any(|l| l.starts_with(
+            "plans a bus line between Didcot and Ely: 140 of their people travel between them"
+        )),
+        "{said:?}"
+    );
+    // Its first line, before any town's own buses: a fare pays by the
+    // metre, and these riders go 5 km.
+    let line = &world.lines[0];
+    assert_eq!(line.name.as_str(), "Didcot - Ely Bus", "{said:?}");
+    let towns: Vec<Option<u32>> = line
+        .stops
+        .iter()
+        .map(|id| {
+            let station = world.stations.iter().find(|s| s.id == *id).unwrap();
+            world.town_of(station.pos)
+        })
+        .collect();
+    assert!(
+        towns.contains(&Some(1)) && towns.contains(&Some(2)),
+        "stops in both towns: {towns:?}"
+    );
+    // Each town's stops together, so a bus runs through each once a round.
+    let changes = towns.windows(2).filter(|w| w[0] != w[1]).count();
+    assert_eq!(changes, 1, "{towns:?}");
+    // 140 people at three in five, some 53 fares a year over 5 km: the
+    // buses that carries, of the model it buys.
+    let buses = world
+        .vehicles
+        .iter()
+        .filter(|v| v.line == Some(line.id))
+        .count();
+    assert!((1..=4).contains(&buses), "{buses} buses: {said:?}");
+    // Its depot in the larger town, Didcot.
+    assert!(
+        world
+            .depots
+            .iter()
+            .any(|d| d.connected && world.town_of(d.at) == Some(1)),
+        "{:?}",
+        world.depots
+    );
+    // The pair is served: no second line between them.
+    let between = world
+        .lines
+        .iter()
+        .filter(|l| l.name.as_str() == "Didcot - Ely Bus")
+        .count();
+    assert_eq!(between, 1);
+}
+
+#[test]
+fn towns_whose_people_already_ride_between_them_get_no_bus_line() {
+    let mut world = World::new();
+    travel(&mut world, 0, 1, 80);
+    travel(&mut world, 1, 0, 60);
+    // Another company's line carries them all.
+    for town in &mut world.towns {
+        let riding: Vec<AiTravel> = town
+            .travel
+            .iter()
+            .map(|t| AiTravel {
+                riding: t.people,
+                ..*t
+            })
+            .collect();
+        town.travel = BoundedVec::new(riding).unwrap();
+    }
+    let mut brain = Brain::new(seat(), "Rossi Transport", AiDifficulty::Normal, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(
+        !said.iter().any(|l| l.contains("between Didcot and Ely")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().any(|l| l.starts_with("opened a bus line in")),
+        "a town's own buses, as before: {said:?}"
+    );
+}
+
+#[test]
+fn a_cargo_goes_to_the_town_that_pays_most_not_the_nearest() {
+    let mut world = World::new();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        2_000.0,
+        -200.0,
+        &[],
+        &[(PLANKS, 120)],
+    )];
+    // Both towns take planks: Didcot 2 km from the sawmill, Ely 3 km.
+    let need = |at: Pos| tpf3mp_bridge::ai::AiNeed {
+        cargo: Text::new(PLANKS).unwrap(),
+        supply: 0,
+        limit: 60,
+        at,
+    };
+    world.towns[0].needs = BoundedVec::new(vec![need(pos(20.0, 30.0))]).unwrap();
+    world.towns[1].needs = BoundedVec::new(vec![need(pos(5_020.0, 30.0))]).unwrap();
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("plans a truck line carrying planks from Witney Sawmill to Ely")),
+        "the further town pays more a plank: {said:?}"
+    );
+}
+
+/// A works at (x, y) that takes `input` and could make `most` of `output`
+/// a year, making `made` of it, all of that carried on by someone.
+fn works(
+    name: &str,
+    x: f64,
+    y: f64,
+    input: &str,
+    output: &str,
+    made: u32,
+    most: u32,
+) -> AiIndustry {
+    let mut works = industry(name, x, y, &[input], &[(output, most)]);
+    let mut outputs: Vec<AiOutput> = works.outputs.iter().cloned().collect();
+    for o in &mut outputs {
+        o.per_year = made;
+    }
+    works.outputs = BoundedVec::new(outputs).unwrap();
+    works.shipped = made;
+    works
+}
+
+#[test]
+fn a_raw_material_goes_to_the_works_that_pays_most_for_carrying_it() {
+    let mut world = World::new();
+    // A farm by Didcot and two livestock farms that make a little, carried
+    // on, of what they could: one 900 m off, one 4.7 km, by Ely. No town
+    // needs grain.
+    world.industries = vec![
+        industry("Witney Farm", 300.0, 300.0, &[], &[(GRAIN, 120)]),
+        works(
+            "Near Livestock Farm",
+            -400.0,
+            -300.0,
+            GRAIN,
+            PLANKS,
+            20,
+            200,
+        ),
+        works("Far Livestock Farm", 5_000.0, 400.0, GRAIN, PLANKS, 20, 200),
+    ];
+    world.money = 5_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter().any(|l| l.starts_with(
+            "plans a truck line carrying grain from Witney Farm to Far Livestock Farm: 120 a year"
+        )),
+        "the further works pays more a load: {said:?}"
+    );
+    // It unloads at the works' own station.
+    let line = world
+        .lines
+        .iter()
+        .find(|l| l.name.as_str() == "Witney Farm grain")
+        .unwrap_or_else(|| panic!("{said:?}"));
+    assert_eq!(Some(line.stops[1]), world.industries[2].station, "{said:?}");
+}
+
+#[test]
+fn a_road_far_longer_than_the_straight_line_is_no_truck_line() {
+    // Run 70: stone trucks over 4.6 km of road for a fare paid over 2.8 km
+    // took a year and a half over their first load.
+    let cargo_world = |road: u32| {
+        let mut world = World::new();
+        world.industries = mills();
+        ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+        world.road_length = Some(road);
+        world
+    };
+    let said_of = |mut world: World| {
+        let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+        play(
+            &mut brain,
+            &mut world,
+            Instant::now(),
+            Duration::from_secs(1_800),
+        );
+        (brain.take_said(), world)
+    };
+    // 5.6 km between them: by a road of 6 km, a truck line.
+    let (said, world) = said_of(cargo_world(6_000));
+    assert!(world.line_modes.iter().any(|(_, m)| *m == 4), "{said:?}");
+    // By a road of 30 km, none: its trucks would make a quarter of the
+    // rounds.
+    let (said, world) = said_of(cargo_world(30_000));
+    assert!(!world.line_modes.iter().any(|(_, m)| *m == 4), "{said:?}");
+    assert!(
+        said.iter().any(|l| l
+            == "found the road from Witney Sawmill to Ely 30000 m long, too far for what its trucks would earn"),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_works_no_one_carries_from_takes_nothing() {
+    // Run 67: an oil railway to a refinery no one carried from ran empty,
+    // nothing waiting at its well.
+    let mut world = World::new();
+    world.industries = vec![
+        industry("Witney Farm", 300.0, 300.0, &[], &[(GRAIN, 120)]),
+        works("Idle Livestock Farm", 5_000.0, 400.0, GRAIN, PLANKS, 0, 200),
+    ];
+    world.money = 5_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(600),
+    );
+    let said = brain.take_said();
+    assert!(
+        !said.iter().any(|l| l.contains("carrying grain")),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_works_already_turning_out_all_it_can_takes_no_more() {
+    let mut world = World::new();
+    world.industries = vec![
+        industry("Witney Farm", 300.0, 300.0, &[], &[(GRAIN, 120)]),
+        // Making all it can: another company feeds it and carries from it.
+        works(
+            "Busy Livestock Farm",
+            5_000.0,
+            400.0,
+            GRAIN,
+            PLANKS,
+            200,
+            200,
+        ),
+    ];
+    world.money = 5_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(600),
+    );
+    let said = brain.take_said();
+    assert!(
+        !said.iter().any(|l| l.contains("carrying grain")),
+        "{said:?}"
+    );
+}
+
+fn freight_start() -> World {
+    let mut world = World::new();
+    world.small_towns();
+    world.industries = vec![industry(
+        "Witney Sawmill",
+        1_800.0,
+        900.0,
+        &[],
+        &[(PLANKS, 240)],
+    )];
+    ely_needs_planks(&mut world, 0, 200, pos(9_800.0, -280.0));
+    world.money = 15_000_000;
+    world
+}
+
+#[test]
+fn try_longer_ground_sections_then_requote_short_ones_if_refused() {
+    for difficulty in [AiDifficulty::Normal, AiDifficulty::Hard] {
+        let run = |limit| {
+            let mut w = freight_start();
+            w.track_limit = limit;
+            w.track_per_metre = Some(170.0);
+            let mut brain = Brain::new(seat(), "Mainline", difficulty, None);
+            play(&mut brain, &mut w, Instant::now(), Duration::from_secs(900));
+            let said = brain.take_said();
+            assert!(
+                w.lines
+                    .iter()
+                    .any(|l| w.line_modes.contains(&(l.id, 7)) && !l.vehicles.is_empty()),
+                "{said:?}"
+            );
+            let orders: Vec<_> = w
+                .actions
+                .iter()
+                .filter_map(|(_, a)| match a {
+                    Action::BuildTrack(b) => Some(b.polyline.links.len()),
+                    _ => None,
+                })
+                .collect();
+            (w, orders, said)
+        };
+        let (w, orders, _) = run(None);
+        assert!(orders.iter().any(|&n| n > 6), "{difficulty:?} {orders:?}");
+        let (fallback, short, said) = run(Some(6));
+        assert!(short.iter().all(|&n| n <= 6));
+        assert!(orders.len() < short.len());
+        assert_eq!(w.ground_track, fallback.ground_track, "same railway");
+        assert_eq!(w.rail_stations.len(), 2);
+        assert_eq!(fallback.rail_stations.len(), 2);
+        assert!(
+            said.iter().any(|s| s.contains("shorter track orders")),
+            "{said:?}"
+        );
+    }
+}
+
+#[test]
+fn no_track_before_the_first_delivery_is_funded() {
+    // At 60 km/h the train cannot even reach the far end in four months.
+    // The company has the price of the track and train, but its bank
+    // collects instalments throughout construction, loading and travel.
+    let mut world = freight_start();
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    let loan = offer("Large", 15_000_000, 12, 4);
+    world.loans = 1;
+    world.owed.push(AiLoan {
+        payment: tpf3mp_ai::money::payment(&loan, MONTH).unwrap(),
+        terms: loan,
+        remaining: 15_000_000,
+        months_left: 12,
+    });
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(said.iter().any(|s| s.contains("first fare")), "{said:?}");
+    assert!(
+        world.rail_stations.is_empty() && world.track_laid == 0.0,
+        "{said:?}"
+    );
+}
+
+#[test]
+fn high_gross_fares_do_not_justify_a_loss_making_locomotive() {
+    let mut world = freight_start();
+    world.engine_running = 7_000_000;
+    let mut brain = Brain::new(seat(), "Tanaka Express", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(
+        world.rail_stations.is_empty() && world.track_laid == 0.0,
+        "{said:?}"
+    );
+}
+
+#[test]
+fn an_intercity_line_needs_an_affordable_bus_path_back_before_building() {
+    for detour in [false, true] {
+        let mut world = World::new();
+        travel(&mut world, 0, 1, 80);
+        travel(&mut world, 1, 0, 60);
+        world.money = 3_000_000;
+        if detour {
+            world.road_length = Some(35_000);
+        } else {
+            world.no_road_from = Some(world.towns[1].pos);
+        }
+        let mut brain = Brain::new(seat(), "Ely", AiDifficulty::Hard, None);
+        play(
+            &mut brain,
+            &mut world,
+            Instant::now(),
+            Duration::from_secs(800),
+        );
+        let said = brain.take_said();
+        assert!(said.iter().any(|s| s.contains("bus path")), "{said:?}");
+        assert!(
+            world.lines.iter().all(|l| !l.name.as_str().contains(" - ")),
+            "{said:?}"
+        );
+        assert!(
+            world.lines_with_buses(1) > 0,
+            "must still try local alternatives: {said:?}"
+        );
+    }
+}
+
+#[test]
+fn no_freight_terminal_when_quotes_leave_no_money_for_a_truck() {
+    let mut world = World::new();
+    world.industries = mills();
+    ely_needs_planks(&mut world, 0, 60, pos(5_320.0, -280.0));
+    world.money = 1_000_000;
+    // After its local bus the AI can spend 779,000. The individual
+    // station passes the game's quote, but it leaves only 9,000.
+    world.station_cost = Some(|_| 770_000);
+    let mut brain = Brain::new(seat(), "Ely", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(!world.station_quotes.is_empty(), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|s| s.contains("cannot fund the truck station")),
+        "{said:?}"
+    );
+    assert!(world.truck_stations.is_empty(), "{said:?}");
+}
+
+#[test]
+fn intercity_buses_connect_two_existing_local_loops_at_shared_stops() {
+    let mut world = World::new();
+    world.money = 4_000_000;
+    let mut brain = Brain::new(seat(), "Ely", AiDifficulty::Hard, None);
+    let now = play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let local = world.lines.clone();
+    assert_eq!(local.len(), 2);
+    let stops = world.stations.len();
+    travel(&mut world, 0, 1, 80);
+    travel(&mut world, 1, 0, 60);
+    play(&mut brain, &mut world, now, Duration::from_secs(900));
+    let said = brain.take_said();
+    let line = world
+        .lines
+        .iter()
+        .find(|l| l.name.as_str().contains(" - "))
+        .unwrap_or_else(|| panic!("{said:?}"));
+    for town in local {
+        assert!(
+            town.stops.iter().any(|s| line.stops.contains(s)),
+            "{said:?}"
+        );
+    }
+    assert_eq!(world.stations.len(), stops, "no duplicate stops: {said:?}");
+}
+
+#[test]
+fn compete_only_for_observed_unmet_demand() {
+    for difficulty in [AiDifficulty::Easy, AiDifficulty::Normal, AiDifficulty::Hard] {
+        for (riding, services, should_enter) in [
+            (0, 1, false),
+            (40, 1, true),
+            (280, 1, false),
+            (40, 2, false),
+        ] {
+            let mut world = World::new();
+            world.money = 4_000_000;
+            world.towns[0].linked = BoundedVec::new(vec![TownId(2)]).unwrap();
+            world.towns[0].travel = BoundedVec::new(vec![AiTravel {
+                to: TownId(2),
+                people: 320,
+                riding,
+                services,
+            }])
+            .unwrap();
+            let mut brain = Brain::new(seat(), "Ely", difficulty, None);
+            play(
+                &mut brain,
+                &mut world,
+                Instant::now(),
+                Duration::from_secs(900),
+            );
+            let said = brain.take_said();
+            assert_eq!(
+                world.lines.iter().any(|l| l.name.as_str().contains(" - ")),
+                should_enter && difficulty != AiDifficulty::Easy,
+                "{difficulty:?} {riding} passengers, {services} lines: {said:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strategy_is_per_seat_and_survives_driver_handover() {
+    use tpf3mp_ai::profile::Strategy;
+    let mut styles = Vec::new();
+    for i in 0..64 {
+        let seat = PlayerId::ai_seat(&RoomId(FixedBytes([9; 16])), i);
+        let b = Brain::new(seat, "A", AiDifficulty::Hard, None);
+        let restored = Brain::new(seat, "A", AiDifficulty::Hard, Some(&b.memo()));
+        assert_eq!(b.strategy(), restored.strategy());
+        if !styles.contains(&b.strategy()) {
+            styles.push(b.strategy());
+        }
+    }
+    assert_eq!(styles.len(), 4);
+    let cargo = |s: Strategy| (0..6).filter(|i| s.survey_cargo(*i)).count();
+    assert_eq!(cargo(Strategy::Freight), 4);
+    assert_eq!(cargo(Strategy::Passenger), 2);
+}
+
+#[test]
+fn the_second_station_and_the_train_must_fit_the_budget_before_the_first_station_goes_up() {
+    let mut world = freight_start();
+    world.rail_station_quote = Some(7_000_000);
+    let mut brain = Brain::new(seat(), "Ely", AiDifficulty::Hard, None);
+    play(
+        &mut brain,
+        &mut world,
+        Instant::now(),
+        Duration::from_secs(900),
+    );
+    let said = brain.take_said();
+    assert!(
+        said.iter()
+            .any(|s| s.contains("with its stations, depot and train: more than it has")),
+        "{said:?}"
+    );
+    assert!(
+        world.rail_stations.is_empty() && world.track_laid == 0.0,
+        "{said:?}"
+    );
+}
+
+#[test]
+fn the_truck_budget_counts_only_the_unshipped_share_of_a_competing_mill() {
+    for (shipped, compete) in [(0, false), (30, true), (100, false)] {
+        let mut world = World::new();
+        world.industries = mills();
+        world.industries[0].carried = 1;
+        world.industries[0].shipped = shipped;
+        ely_needs_planks(&mut world, 0, 120, pos(5_320.0, -280.0));
+        world.money = 4_000_000;
+        let mut brain = Brain::new(seat(), "Ely", AiDifficulty::Hard, None);
+        play(
+            &mut brain,
+            &mut world,
+            Instant::now(),
+            Duration::from_secs(900),
+        );
+        let said = brain.take_said();
+        assert_eq!(
+            world.line_modes.iter().any(|(_, mode)| *mode == 4),
+            compete,
+            "{said:?}"
+        );
+        if compete {
+            assert!(
+                said.iter().any(|s| s.contains("to Ely: 90 a year")),
+                "{said:?}"
+            );
+        }
+    }
 }
