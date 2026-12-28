@@ -442,6 +442,12 @@ link between two towns. Both directions must have paying passengers
 and enough unmet demand to fill a bus. The first bus must be able to
 earn its price and the loan fee. A quiet interchange can also let a
 struggling company reach a new town without buying a second garage.
+At higher speeds, Easy can check another route while waiting for
+the first fares if it already sees a rival stop nearby.
+When competitors already serve every nearby route, Normal and Hard
+check the cost of a smaller loan if just one route can pay for
+its bus, stops and garage and the usual loan runs for eight years
+or less.
 
 **As the network grows** opponents run buses within and between towns
 and carry freight by truck or rail. Normal and Hard can connect bus
@@ -450,12 +456,19 @@ and supply a second town from spare factory output. Companies can
 choose a delivery before a passenger service when it earns more or
 lets them share a garage sooner. One truck may be enough to start.
 
-**When service changes** a busy stop can prompt an extra bus. On a
-long route an opponent may wait for another round to see if the queue
-lasts. When replacing buses it checks whether slower trips would lose
-fares. Hard also considers missed connections between two profitable
-lines. An overdrawn company can give its last working bus another
-chance if closing the line would leave it paying for an idle garage.
+**When service changes** a busy stop can prompt an extra bus.
+If the first bus has earned a profit, reports a full load and leaves
+another busload waiting, Hard can send help after half a round on
+one of its first two routes. On a long route an opponent may wait
+for another round to see if the queue lasts.
+
+**When a bus wears out** Easy can save for a faster replacement
+if the company depends on that one bus. Hard checks whether a
+smaller model could keep up with the timetable and still carry
+the paying passengers. It also considers missed connections
+between two profitable lines. An overdrawn company can give
+its last working bus another chance if closing the line would
+leave it paying for an idle garage.
 
 See [AI players](AI_PLAYERS.md) for the detailed rules, test results
 and limitations.

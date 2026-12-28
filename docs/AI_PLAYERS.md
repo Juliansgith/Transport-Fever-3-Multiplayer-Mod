@@ -477,21 +477,33 @@ Hard can also try one early branch before its two starter buses
 report fares. Both must be working, with one vehicle and two stops
 each. Hard needs full facility prices, one loan with over four years
 left and spare cash for four independent starts after reserves.
-The survey for the second line can prompt one more look. At least
-three remaining routes with no towns in common must each justify
-a garage and bus. Hard then checks for a direct, unserved route
-from a working interchange to a new town. It must reuse a garage
-with a verified approach. Neither a failed road nor a busy stop
-authorizes a new garage.
+The survey for the second line can prompt one more look. Usually
+Hard needs three remaining routes with no towns in common. Each
+must justify a garage and bus.
+
+If rival services already cover three different links with unmet
+demand, Hard can also consider three free routes with at least two
+that have no towns in common. It needs at least five towns on the
+map. Each route must have demand for a busload in both directions
+and pay for a separate garage with a single bus. This exception
+cannot justify a larger loan. In either case Hard can only open
+a direct, unserved route from a working interchange to a new town.
+It must reuse a garage with a verified approach.
 
 Easy usually waits for its first line to settle. In competition it
 can also try two on credit within one bus lifetime or on a larger
 loan with known facility and vehicle prices. Both services and a
 year of payments must fit. If there are already two or more rival
 passenger stops across the two towns, Easy checks for a second
-opportunity on its next turn after opening. It still waits at
-least 20 seconds between orders. Feeding a station or completing
-a supply chain still takes priority.
+opportunity on its next turn after opening. One rival stop can
+also prompt this check when two orders cost a full loan month.
+The first survey must have found a second affordable route, the
+loan terms must be known and both towns must show too few local
+riders to support a shuttle even with a garage. Easy checks early
+only if a normal wait plus one order would still come before or
+at the expected first fare. It checks prices, demand, cash and
+roads again. The minimum of 20 seconds between orders and the
+priority for feeders and deliveries still apply.
 
 In competition Normal and Hard check the next opportunity as soon
 as their first direct intercity bus starts, if they have priced both
@@ -537,8 +549,18 @@ applies to loops built before the railway opens. A replacement driver
 checks the world before continuing. An unconfirmed order cannot
 authorize an extra train.
 
-**Growing fleets.** Let the scheduled vehicles leave and the newest
-one complete a round before adding another. In addition to its load
+**Growing fleets.** Let all scheduled vehicles leave. Usually the
+newest vehicle must have time for a complete round before adding
+another. With other AI companies, Hard can send a second bus on
+either of its first two routes after half a measured round.
+The two-stop intercity line must be earning a profit from fares
+and show 100% capacity use with at least another whole busload
+waiting. Hard needs facility prices and one known
+loan with time left for a full round. The extra bus still has to
+pay for itself, reach the stop from the garage and fit the bank
+schedule. Each further addition waits for a complete round.
+
+In addition to its load
 threshold, a Normal or Hard intercity operator checks whether the
 waiting riders can pay for the extra bus. It counts the queue just
 once for the whole line. It compares eligible models against the actual
@@ -732,15 +754,34 @@ does not change which streets it will try.
 
 Easy can also start this way as the only AI. It must first rule
 out a viable local opening, using district demand or the upper
-bound on fares, and know the facility prices. It needs 54 months
-to allow one year to open and 3.5 years to recover a bus. It
-keeps the existing limits on the vehicle and garage price and
-reserves a year of bills and payments. A short loan can still
-end before the garage has paid for itself. If Easy would wait
+bound on fares, and know the facility prices. Usually it needs
+54 months for a year to open and 3.5 years to recover the buses.
+If no independent service qualifies, Easy can consider an offer
+of at least three years. Even allowing a year to open, the two
+branches must earn more than the interest by the last payment.
+The fee cannot exceed the price of both buses.
+
+After running and site costs, the pair must normally recover both
+buses and the fee in 3.5 years. When the fee costs at most one
+ordinary bus, Easy can count spare time in the opening year too. It first allows for the time since borrowing,
+construction on both roads, a full round on each and another
+bank debit. At higher speeds the build orders take longer in
+game time. Easy keeps the vehicle and garage price limits and
+reserves a year of bills and payments. The loan can still end
+before the garage has paid for itself. If Easy would wait
 for results from its first bus, it can instead recheck the
 other branch on its next turn. It needs the same two towns, a
 quiet interchange, an existing garage and no new rival on that
 route. It checks the current money and roads again.
+
+With another AI and rival stops at either end of the first
+branch, Easy can compare a faster bus after both ordinary
+branches have qualified. It needs complete loan terms, demand
+in both directions and the measured road each way. The faster
+bus must pass as an independent line paying for both stops and
+the garage. The time saved must earn back the premium in 3.5
+years, and the two branches together must now cover all the
+remaining payments. The garage price limit cannot increase.
 
 On two-stop intercity routes Normal and Hard keep the first stop near
 the homes. At the outer end they prefer a stop within 260 m of homes
@@ -888,7 +929,8 @@ and enough profit to pay for the buildings.
 A quiet stop can mean the bus picked everyone up. The usual
 threshold is a half-full bus. They use the recorded round time,
 keep stop time fixed when pricing a slower bus and count every
-spare seat before estimating lost fares. A pair of identical buses can come due close together.
+spare seat before estimating lost fares. A pair of identical
+buses can come due close together.
 If switching both would leave too few seats, they also count the
 additional fares at risk from the second renewal onward. Only
 seats saved by the current purchase count. The extra income,
@@ -918,6 +960,16 @@ to a shared stop, earn money and together cover the facility
 bills. Price only receipts on the route being renewed, without
 crediting any additional fares for the connection.
 
+A lightly loaded large bus can still carry more people than the
+cheapest bus has seats. After repayment, Hard can also compare
+intermediate models on a one-bus line at 35% load or above. This
+needs competition and two other working routes earning a profit.
+The ordinary replacement must lose both speed and paid seats.
+A candidate has to match the old speed at a lower price. Hard
+counts at most the seats it would save, at the old frequency.
+The extra fares must pay for its running and purchase premium
+over its usual choice, using only the available cash.
+
 Hard starts checking replacements at 90% wear. In competition,
 if its only bus earns enough to cover the company's bills and
 there is no debt, it can wait for fares to afford the same model.
@@ -926,14 +978,26 @@ at risk to justify the extra cost. Reconsider even before the
 usual retry when the money arrives, the surplus disappears or
 the vehicle reaches 100% wear. The cheaper bus is still an option.
 
-Easy starts checking at 100% wear. If its only service risks
-losing the yearly round or leaving those passengers behind,
-Easy can wait for fares. The cheaper vehicle must be affordable
-and the original model must still earn the premium.
-The past year's surplus after facility charges and the 30% reserve
-must cover the price gap in one measured round. Give the bus
-up to two rounds, measured in whole months, to collect that money.
-A price check or a temporary shortage does not restart this wait.
+At 100% wear, Hard may still save up for the last bus due on
+a network of three or more lines. All lines must work and earn
+a profit. The other services together and the bus
+being replaced must each cover all facility costs. It needs one bus
+on this line and no other idle or overdue vehicle. Hard uses
+only this line's profit to predict the wait. A single operator
+without other AI companies cannot use this option.
+
+Easy starts checking at 100% wear. When its only bus risks losing
+the yearly round it can wait for fares. With competition, even
+a shorter round can qualify if the paying riders at the current
+pace would fill the cheaper bus and it would run more slowly.
+The cheaper vehicle must be affordable and the original model
+must still earn the premium. Easy estimates how much it can save
+in one measured round from the past year's surplus after facility
+charges and the 30% reserve. This must cover the price gap.
+
+Both levels allow up to two rounds, measured in whole months,
+to collect the money. Rechecking prices or running short of cash
+does not restart this wait.
 There must be no other commitments. The wait ends if the line
 stops paying the bills, load falls below half, or the vehicle
 reaches twice its expected life. Check available cash again
@@ -1025,8 +1089,15 @@ finds none, it can connect a new town to a quiet stop on the
 existing line, using a garage it already owns. It needs another
 AI in the room, current prices, complete loan terms, and both
 paying passengers and unmet demand in each direction. It uses
-Normal's minimum gap and prices a third of the unmet demand,
-then applies its usual share and checks costs and roads.
+Normal's minimum gap and normally prices a third of the unmet
+demand. Easy can price half of the unmet demand on the new
+branch if a rival serves both towns on its only two-stop line.
+It can also do this if that line has had time for a measured
+round and still earns no surplus after site costs. Both cases
+require unambiguous stops on the original service. A rival on
+a different link alone is insufficient. Easy still applies its
+usual bus share, checks costs and roads and counts no transfer
+fares.
 
 When opening on credit with known prices and other AI
 companies, Easy also considers how busy the towns
@@ -1398,8 +1469,11 @@ or one fewer shows in a line's load and money only over the next weeks.
    5 to 40 million over at least three years. Normal and Hard also
    compare smaller loans when interest alone costs more than the
    opening budget. They usually require four years. When every
-   nearby reported connection already has a competing service
-   they can also compare three years.
+   nearby reported connection already has a competing service,
+   they can also compare three years. For loans due within eight
+   years, if only one of those routes can pay for its bus, stops
+   and garage, they check the fee against one opening. Two routes
+   must each pass that cost test to count as two in the forecast.
 
    When the survey leaves exactly one pair, Normal and Hard
    compare the fee against the cost of one opening. If the loan
@@ -1820,9 +1894,12 @@ simultaneous opponents competing for the same passengers.
 cargo test --release -p tpf3mp-ai --test brain seasons:: -- --ignored --nocapture --test-threads=1
 ```
 
-The small-market tests use two layouts each for two through six towns.
-Each has different streets, bank terms and intercity demand. They check
-a single operator and all six starting orders of the three difficulties.
+The small-market tests use three layouts each for two through six
+towns. Districts, Hills and Valley have different streets, bank terms
+and intercity demand. The tests cover a single operator and all six
+starting orders with three companies. With two to four towns they
+also test every pair of difficulties in both orders. A further set of
+focused cases varies street positions with each demand draw.
 With two or three towns a late arrival can find no work. Count inactivity
 separately, reject borrowing without any deliveries, and check that
 enough companies still open. Growth requires a working service, cash
@@ -1831,15 +1908,20 @@ The tests also total the last twelve months of actual fares less
 vehicle and facility costs. This excludes financing and purchases.
 Growth alone can mask a losing year.
 
-On starts with a drive from the depot and at least four towns,
-at least 80% of Easy companies, 90% of Normal and 95% of Hard
+Each fixed layout with four or more towns has a separate check
+over 480 three-company starts with a drive from the depot.
+At least 80% of Easy companies, 90% of Normal and 95% of Hard
 must meet both measures. Hard must lead by positive cash in
 at least 70% of starts and in half the starts where it acts last.
 These are offline regression checks. The in-game ladder below
 uses company value.
 
 [The network trials](../investigation/AI_NETWORKS_1.7.0.md) record
-the ordinary starts, accelerated timings and matched comparisons.
+the ordinary starts and timing measurements. The
+[matched comparisons](../investigation/AI_NETWORKS_1.7.0.md#small-map-results-after-the-changes)
+include earlier overdrafts, missed starts and results through year 40.
+Varying street positions across draws also exposed layouts that
+miss the targets above.
 [The earlier economic tests](../investigation/AI_ECONOMY_1.7.0.md)
 describe single-company inputs, cash accounting and limits.
 

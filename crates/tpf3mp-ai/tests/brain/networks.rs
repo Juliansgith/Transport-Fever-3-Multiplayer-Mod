@@ -9814,6 +9814,16 @@ fn easy_can_add_one_connection_when_a_rival_leaves_both_queues_unserved() {
         "well served",
         "uncertain",
         "low usage",
+        "shared opening",
+        "only service count",
+        "rival elsewhere",
+        "just pays the garage",
+        "covers the garage",
+        "first leg",
+        "unknown round",
+        "shared without a gap",
+        "shared without riders",
+        "two on the new route",
         "paid",
         "profit",
         "alone",
@@ -9848,6 +9858,46 @@ fn easy_can_add_one_connection_when_a_rival_leaves_both_queues_unserved() {
             }
             _ => {}
         }
+        let fixed = matches!(
+            case,
+            "just pays the garage" | "covers the garage" | "first leg" | "unknown round"
+        );
+        if fixed {
+            w.lines[0].income = Some(214_065);
+            w.lines[0].profit = if case == "covers the garage" {
+                155_001
+            } else {
+                155_000
+            };
+            w.lines[0].round = if case == "unknown round" { 0 } else { 800 };
+            w.vehicles[0].age = if case == "first leg" { 6 } else { 7 };
+        }
+        // The narrow offer has 122 trips left after real use.
+        // Over 5 km a third brings 186,253, leaving 96,188 after
+        // the bus and stop. That misses 354,390 in 3.5 years.
+        // Half brings 279,380. Easy can only price this much if
+        // a rival shares its opening or the first round has
+        // left no surplus after charging the garage and stops.
+        match case {
+            "shared opening"
+            | "shared without a gap"
+            | "shared without riders"
+            | "two on the new route" => {
+                w.towns[2].linked = BoundedVec::new(vec![w.towns[0].id]).unwrap();
+            }
+            "only service count" => {
+                let mut trips = w.towns[0].travel.to_vec();
+                assert_eq!(trips[0].to, w.towns[2].id);
+                trips[0].services = 1;
+                w.towns[0].travel = BoundedVec::new(trips).unwrap();
+            }
+            "rival elsewhere" => w.towns[2].linked = BoundedVec::new(vec![w.towns[1].id]).unwrap(),
+            _ => {}
+        }
+        let shared = matches!(
+            case,
+            "shared opening" | "only service count" | "just pays the garage"
+        );
         for (i, j) in [(0, 1), (1, 0)] {
             if case == "one way" && i == 1 {
                 continue;
@@ -9855,21 +9905,34 @@ fn easy_can_add_one_connection_when_a_rival_leaves_both_queues_unserved() {
             let mut travel = w.towns[i].travel.to_vec();
             travel.push(AiTravel {
                 to: w.towns[j].id,
-                people: if case == "no gap" {
+                people: if matches!(case, "no gap" | "shared without a gap") {
                     60
-                } else if case == "low usage" {
+                } else if fixed
+                    || shared
+                    || matches!(
+                        case,
+                        "low usage"
+                            | "rival elsewhere"
+                            | "shared without riders"
+                            | "two on the new route"
+                    )
+                {
                     71
                 } else {
                     136
                 },
                 riding: if case == "well served" {
                     79
-                } else if case == "still empty" && i == 0 {
+                } else if matches!(case, "still empty" | "shared without riders") && i == 0 {
                     0
                 } else {
                     10
                 },
-                services: if case == "two rivals" { 2 } else { 1 },
+                services: if matches!(case, "two rivals" | "two on the new route") {
+                    2
+                } else {
+                    1
+                },
             });
             w.towns[i].travel = BoundedVec::new(travel).unwrap();
         }
@@ -9882,7 +9945,7 @@ fn easy_can_add_one_connection_when_a_rival_leaves_both_queues_unserved() {
         play(&mut mind, &mut w, now, Duration::from_secs(1100));
         assert_eq!(
             w.lines.iter().any(|l| l.name.as_str().contains("Ely")),
-            case == "link",
+            shared || case == "link",
             "{case} {:?}",
             mind.take_said()
         );
@@ -9892,14 +9955,18 @@ fn easy_can_add_one_connection_when_a_rival_leaves_both_queues_unserved() {
             assert_eq!(w.lines.len(), 2);
             assert!(w.lines[1].name.as_str().contains("Didcot"));
             assert!(!w.lines[1].name.as_str().contains(" - "));
-        } else if case == "link" || case == "other route" {
+        } else if shared || case == "link" || case == "other route" {
             assert_eq!(w.lines.len(), 2, "{case} {:?}", mind.take_said());
             assert_eq!((w.depots.len(), w.stations.len()), (1, 3));
             assert!(
                 w.lines[1]
                     .name
                     .as_str()
-                    .contains(if case == "link" { "Ely" } else { "Ash" })
+                    .contains(if shared || case == "link" {
+                        "Ely"
+                    } else {
+                        "Ash"
+                    })
             );
         } else {
             assert_eq!(w.lines.len(), 1, "{case} {:?}", mind.take_said());
@@ -10957,6 +11024,178 @@ fn easy_can_space_two_opening_buses_without_borrowing_again() {
             w.lines[0].vehicles.len(),
             expected,
             "{out} {back} {competing} {months} {log:?}"
+        );
+    }
+}
+
+#[test]
+fn check_the_first_paid_load_before_dispatching_a_return_bus() {
+    // At 650 s a three-month bus can have run one leg. A full
+    // load left behind is worth 223k a year at the ordinary fare.
+    // The usual price, schedule and loan tests still apply.
+    for case in [
+        "no receipt",
+        "too early",
+        "thin",
+        "short queue",
+        "solo",
+        "no bank",
+        "due",
+        "incomplete",
+        "fault",
+        "normal",
+        "easy",
+        "paid",
+    ] {
+        let d = match case {
+            "easy" => AiDifficulty::Easy,
+            "normal" => AiDifficulty::Normal,
+            _ => AiDifficulty::Hard,
+        };
+        let mut w = modern_buses();
+        travel(&mut w, 0, 2, 160);
+        let mut b = Brain::new(seat(), "South", d, None);
+        b.set_ai_competition(true);
+        let now = play(&mut b, &mut w, Instant::now(), Duration::from_secs(240));
+        assert_eq!(w.vehicles.len(), 1, "{case} {:?}", b.take_said());
+        for t in &mut w.towns {
+            t.local_travel = Some([0, 0]);
+        }
+        b.set_ai_competition(case != "solo");
+        w.vehicles[0].age = if case == "too early" { 2 } else { 3 };
+        let l = &mut w.lines[0];
+        l.round = 650;
+        l.load = if case == "thin" { 99 } else { 100 };
+        l.waiting = if case == "short queue" { 9 } else { 10 };
+        l.profit = if case == "no receipt" {
+            -14_770
+        } else {
+            84_300
+        };
+        l.income = Some(if case == "no receipt" { 0 } else { 99_070 });
+        l.recent = Some(l.profit);
+        match case {
+            "no bank" => {
+                w.loans = 0;
+                w.owed.clear();
+                w.offers.clear();
+            }
+            // Cash would cover the last payment and the bus,
+            // but there is less than a round before maturity.
+            "due" => {
+                w.owed[0].months_left = 1;
+                w.owed[0].remaining = 104_167;
+                w.money = 1_000_000;
+            }
+            "incomplete" => w.owed.clear(),
+            "fault" => w.lines[0].problems = 1,
+            _ => {}
+        }
+        play(&mut b, &mut w, now, Duration::from_secs(200));
+        assert_eq!(
+            w.vehicles.len(),
+            1 + usize::from(case == "paid"),
+            "{case} {:?}",
+            b.take_said()
+        );
+        assert_eq!(w.lines[0].vehicles.len(), w.vehicles.len(), "{case}");
+    }
+}
+
+#[test]
+fn compare_the_middle_size_and_save_only_for_the_last_busy_bus() {
+    // Keep the paid journeys fixed while changing a single quote
+    // or the other services that would have to support a wait.
+    for case in [
+        "smaller",
+        "few riders",
+        "slower",
+        "too dear",
+        "no second income",
+        "cash arrives",
+        "site bills",
+        "another due",
+        "age deadline",
+        "broken peer",
+    ] {
+        let (mut mind, mut w, now) = local_opening(AiDifficulty::Hard);
+        let id = w.vehicles[0].id;
+        let express = w.vehicles[0].model.clone();
+        let light = bus("vehicle/bus/light.mdl", 226_386, 37_731, 8, 50);
+        let cheap = light.model.clone();
+        w.infrastructure.as_mut().unwrap().annual = 217_000;
+        for i in [1, 2] {
+            let mut l = w.lines[0].clone();
+            let mut v = w.vehicles[0].clone();
+            l.id = LineId(71_000 + i);
+            v.id = VehicleId(71_000 + i);
+            v.line = Some(l.id);
+            l.vehicles = BoundedVec::new(vec![v.id]).unwrap();
+            l.income = Some(190_000);
+            l.profit = 130_935;
+            l.recent = Some(31_000);
+            w.lines.push(l);
+            w.vehicles.push(v);
+        }
+        let models = w.buses.as_mut().unwrap();
+        models.push(light);
+        w.vehicles[0].age = 234;
+        w.vehicles[0].worn = 130;
+        w.stations[0].pos = pos(0., 0.);
+        w.stations[1].pos = pos(5_655., 0.);
+        let l = &mut w.lines[0];
+        if matches!(
+            case,
+            "smaller" | "few riders" | "slower" | "too dear" | "no second income"
+        ) {
+            let deck = bus("vehicle/bus/deck.mdl", 798_372, 133_062, 25, 60);
+            w.vehicles[0].model = deck.model.clone();
+            models.push(deck);
+            l.round = 1_508;
+            l.load = 36;
+            l.income = Some(367_380);
+            l.profit = 234_312;
+            l.recent = Some(130_013);
+        } else {
+            w.money = 337_317;
+            l.round = 1_546;
+            l.load = 80;
+            l.income = Some(306_624);
+            l.profit = 247_548;
+            l.recent = Some(138_543);
+        }
+        match case {
+            "few riders" => w.lines[0].load = 24,
+            "slower" => models[0].speed = 55,
+            "too dear" => models[0].price = 510_000,
+            "no second income" => w.lines[2].profit = 0,
+            "site bills" => w.lines[2].profit = 80_000,
+            "another due" => w.vehicles[1].worn = 95,
+            "broken peer" => w.lines[1].problems = 1,
+            _ => {}
+        }
+        w.year += 1;
+        let now = play(&mut mind, &mut w, now, Duration::from_secs(60));
+        if matches!(case, "cash arrives" | "age deadline") {
+            assert!(w.replaced.is_empty(), "{case} {:?}", mind.take_said());
+            if case == "cash arrives" {
+                w.money += 125_000;
+            } else {
+                w.vehicles[0].age += 26;
+            }
+            play(&mut mind, &mut w, now, Duration::from_secs(80));
+        }
+        assert!(w.replaced.contains(&id), "{case} {:?}", mind.take_said());
+        let expected = if matches!(case, "cash arrives" | "smaller") {
+            express
+        } else {
+            cheap
+        };
+        assert_eq!(
+            w.vehicles[0].model,
+            expected,
+            "{case} {:?}",
+            mind.take_said()
         );
     }
 }

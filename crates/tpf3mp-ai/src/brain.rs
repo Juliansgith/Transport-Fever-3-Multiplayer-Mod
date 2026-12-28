@@ -921,6 +921,15 @@ struct Priced {
     build: tpf3mp_proto::action::ConstructionBuild,
 }
 
+/// An actual interchange, with a special case for a company's
+/// only route when it faces a rival or cannot cover its sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BusConnection {
+    None,
+    Interchange,
+    ExposedOpening,
+}
+
 /// Price and recheck loans against the same public journeys. Never
 /// rebuild the town index for every offer or reuse it on a later survey.
 #[derive(Debug)]
@@ -3285,8 +3294,19 @@ impl Brain {
         // could earn in the extra years the bank offers.
         let limited = !easy && self.one_bus_outlook(c, report);
         let outlasts_bus = self.bus_life > 0 && usual.duration > i64::from(self.bus_life) * 1000;
-        let fee_limit = if limited { opening * 0.5 } else { opening };
-        if (easy || money::term_fee(&usual) > fee_limit)
+        let fee = money::term_fee(&usual);
+        let shared =
+            !easy && fee > opening * 0.5 && self.few_markets(&report.towns, &report.pairs, 0);
+        // Several visible links may support only one independent
+        // opening. On a contested loan due within one opening year
+        // and two bus payback periods, check what the second line
+        // could actually earn before charging it half the fee.
+        let margins =
+            (shared && !limited && fee <= opening && usual.duration <= 96 * i64::from(c.month))
+                .then(|| self.opening_margins(c, report, None));
+        let one = limited || margins.is_some_and(|[first, second]| first > 0.0 && second <= 0.0);
+        let fee_limit = if one { opening * 0.5 } else { opening };
+        if (easy || fee > fee_limit)
             && let Some(smaller) = money::for_small_market(
                 c,
                 &usual,
@@ -3296,10 +3316,10 @@ impl Brain {
                 // has an operator or the only service must pay for
                 // a replacement before the longer loan matures.
                 // Keep the full cash reserve for two openings.
-                easy || limited && outlasts_bus
-                    || self.few_markets(&report.towns, &report.pairs, 0),
+                easy || limited && outlasts_bus || shared,
                 || {
-                    let [first, second] = self.opening_margins(c, report, None);
+                    let [first, second] =
+                        margins.unwrap_or_else(|| self.opening_margins(c, report, None));
                     let annual = first + second;
                     // Easy may have to wait on one unproven line on a
                     // loan longer than its bus lasts. Normal can open
@@ -4239,7 +4259,7 @@ impl Brain {
 
     /// Compete only for observed excess demand on an operating corridor.
     /// A new rival with no recorded traffic gets time to fill its service.
-    fn bus_market(&self, a: &AiTown, b: &AiTown, towns: usize, transfer: bool) -> f64 {
+    fn bus_market(&self, a: &AiTown, b: &AiTown, towns: usize, connection: BusConnection) -> f64 {
         let (out, back) = (between(a, b), between(b, a));
         let unmet = out.saturating_add(back);
         match rival_lines(a, b) {
@@ -4257,7 +4277,8 @@ impl Brain {
         };
         let (there, home) = (riding(a, b), riding(b, a));
         let served = there.saturating_add(home);
-        let smaller_gap = transfer && self.profile.difficulty == AiDifficulty::Hard;
+        let smaller_gap =
+            connection != BusConnection::None && self.profile.difficulty == AiDifficulty::Hard;
         if served == 0 || unmet <= served.saturating_mul(2) || (unmet < RIVAL_GAP && !smaller_gap) {
             return 0.0;
         }
@@ -4274,7 +4295,15 @@ impl Brain {
                 if there.min(home) == 0 || out.min(back) == 0 {
                     return 0.0;
                 }
-                if !transfer {
+                // If the opening service is exposed, Easy can split
+                // the remaining market with one operator on a
+                // different link from the same stop.
+                // Keep the full gap and the usual bus share. Never
+                // credit through fares or the rival's passengers.
+                if connection == BusConnection::ExposedOpening {
+                    return unmet * 0.5;
+                }
+                if connection == BusConnection::None {
                     let room = econ::passenger_rides(f64::from(out.min(back)) / 3.0, BUS_SHARE);
                     if towns != 2
                         || !self.competing
@@ -5875,6 +5904,24 @@ impl Brain {
         out
     }
 
+    /// If Easy waits for its usual survey and another order, would
+    /// the first passengers still be on the bus? A rival stop at
+    /// either end can justify rechecking the other market then, but
+    /// only when both towns rule out a local shuttle even with a
+    /// garage already paid for.
+    fn look_before_fares(&self, c: &AiCompany, a: &AiTown, b: &AiTown, round: f64) -> bool {
+        let delay = self.profile.think_after(self.speed) + self.profile.action_gap;
+        let elapsed = delay.as_secs_f64() * f64::from(self.speed.max(100)) / 100.0;
+        (a.rivals > 0 || b.rivals > 0)
+            && round * 0.5 >= elapsed
+            && self.seen_bus.is_some()
+            && [a, b].into_iter().all(|t| {
+                t.local_travel.is_some()
+                    && self.can_price_district(c, t)
+                    && self.easy_district(c, t, true).is_none()
+            })
+    }
+
     /// A bus runs its line: another, or the line is done.
     fn after_bus(&mut self, company: &AiCompany, now: Instant) -> Option<Out> {
         let line = self.line_now()?;
@@ -5929,6 +5976,8 @@ impl Brain {
             .project
             .as_ref()
             .and_then(|p| p.shared_garage.map(|g| [p.serves.pos(), g.other]));
+        let opening = self.profile.difficulty == AiDifficulty::Easy
+            && std::mem::take(&mut self.buses.extension);
         let paired = shared.is_some()
             || self.project.as_ref().is_some_and(|p| {
                 // A vacant link can disappear during the wait for
@@ -5936,7 +5985,8 @@ impl Brain {
                 // when rival stops already surround the opening.
                 matches!(&p.serves, Serves::Towns(pair)
                     if self.profile.difficulty != AiDifficulty::Easy
-                        || pair.0.rivals.saturating_add(pair.1.rivals) > 1)
+                        || pair.0.rivals.saturating_add(pair.1.rivals) > 1
+                        || opening && self.look_before_fares(company, &pair.0, &pair.1, p.round))
                     && self.competing
                     && company.lines.len() == 1
                     && company.lines[0].stops.len() == 2

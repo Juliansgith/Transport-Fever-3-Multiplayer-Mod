@@ -468,6 +468,31 @@ impl Brain {
         self.tuned.push((line, now));
     }
 
+    /// One paid leg can justify a return bus while competing for
+    /// the first passengers. Require an entire busload left behind.
+    /// The extra vehicle still needs its own price, garage approach
+    /// and a return that covers the bank schedule. There must be
+    /// time left for a full round before the last payment.
+    fn early_return_bus(&self, c: &super::Report, line: &AiLine) -> bool {
+        let [loan] = &c.owed[..] else {
+            return false;
+        };
+        let until_due = u64::from(loan.months_left) * u64::from(c.month);
+        self.profile.difficulty == super::AiDifficulty::Hard
+            && self.competing
+            && c.lines.len() <= 2
+            && super::network::has_prices(c)
+            && crate::money::Books::complete_terms(c)
+            && until_due >= 1_000 * u64::from(line.round)
+            && line.stops.len() == 2
+            && line.income.is_some_and(|x| x > 0)
+            && line.load == 100
+            && self.needs_return(c, line)
+            && Brain::seasoned(c, line, 0.5)
+            && super::network::bus_ends(c, line)
+                .is_some_and(|[a, b]| a.flat_distance(b) >= super::INTERCITY_FROM)
+    }
+
     /// Before renewing a vehicle, check whether a service is ready
     /// to be cut. Otherwise keep the normal order of expansions and
     /// sales.
@@ -476,16 +501,17 @@ impl Brain {
         let tuned = |line: &AiLine| self.recently_tuned(line, now);
         let lines = self.road_lines(company);
         // A queue can persist across many looks, especially on Hard. Do
-        // not count it again until the newest vehicle has had a full round
-        // to serve it. Respect the opening fleet's scheduled departures.
+        // not count it again until the newest addition has had a full
+        // round. Respect the opening fleet's scheduled departures.
         let can_expand = |line: &AiLine, vehicles: &[&AiVehicle]| {
             room && !vehicles.is_empty()
                 && line.problems == 0
                 && line.income.is_none_or(|_| line.profit > 0)
                 && !self.owed.iter().any(|o| o.line == line.id)
-                && vehicles
+                && (vehicles
                     .iter()
                     .all(|v| f64::from(v.age) * crate::econ::YEAR / 12.0 >= f64::from(line.round))
+                    || matches!(vehicles, [v] if !v.idle) && self.early_return_bus(company, line))
         };
         // The most worn of its road vehicles past its life.
         let worn = lines
@@ -794,7 +820,9 @@ impl Brain {
                         && match r.wait {
                             WaitFor::Cash => true,
                             WaitFor::Fares => self.can_wait_for_fares(),
-                            WaitFor::SoleBus(end) => self.can_wait_for_bus(end),
+                            WaitFor::SoleBus(end) => self
+                                .earning_bus(vehicle)
+                                .is_some_and(|(v, _, _)| v.age < end),
                             WaitFor::SameTruck(running) => !self.can_keep_truck(r.price, running),
                         }
                 }) {
@@ -982,26 +1010,51 @@ impl Brain {
             })
     }
 
-    fn can_wait_for_bus(&self, end: u16) -> bool {
-        self.committed() == 0
-            && self.company.as_ref().is_some_and(|c| {
-                let ([v], [l]) = (&c.vehicles[..], &c.lines[..]) else {
-                    return false;
-                };
-                // Once even a bus bought at the first retirement would
-                // be worn out, take the affordable replacement now.
-                c.loans == 0
-                    && c.owed.is_empty()
-                    && v.age > 0
-                    && v.age < end
-                    && (100..200).contains(&v.worn)
-                    && !v.idle
-                    && v.line == Some(l.id)
-                    && l.load >= 50
-                    && l.problems == 0
-                    && l.income.is_some_and(|x| x > 0)
-                    && c.infrastructure.is_some_and(|i| l.profit > i.annual)
-            })
+    /// Easy may save for its only bus. On a working network
+    /// Hard may save for the last renewal if no other vehicle
+    /// is due and the other routes already pay for every site.
+    /// The bus itself must also cover those bills on its own.
+    fn earning_bus(&self, vehicle: VehicleId) -> Option<(&AiVehicle, &AiLine, i64)> {
+        let c = self.company.as_ref()?;
+        if self.committed() != 0 || c.loans != 0 || !c.owed.is_empty() || c.month == 0 {
+            return None;
+        }
+        let v = c.vehicles.iter().find(|v| v.id == vehicle)?;
+        let id = v.line?;
+        let line = c.lines.iter().find(|l| l.id == id)?;
+        let bills = c.infrastructure?.annual;
+        if v.idle
+            || v.age == 0
+            || !(100..200).contains(&v.worn)
+            || line.load < 50
+            || line.problems != 0
+            || line.income? <= 0
+            || line.profit <= bills
+        {
+            return None;
+        }
+        if c.vehicles.len() == 1 && c.lines.len() == 1 {
+            return Some((v, line, line.profit.saturating_sub(bills)));
+        }
+        if self.profile.difficulty != super::AiDifficulty::Hard
+            || !self.competing
+            || c.lines.len() < 3
+            || line.vehicles[..] != [vehicle]
+            || c.vehicles
+                .iter()
+                .any(|u| u.id != vehicle && (u.idle || u.worn >= self.profile.replace_at))
+        {
+            return None;
+        }
+        let other = c
+            .lines
+            .iter()
+            .filter(|l| l.id != id)
+            .try_fold(0i64, |sum, l| {
+                (l.problems == 0 && l.profit > 0 && !l.vehicles.is_empty())
+                    .then(|| sum.saturating_add(l.profit))
+            })?;
+        (other > bills).then_some((v, line, line.profit))
     }
 
     /// The cheaper bus is affordable now. Wait only if the
@@ -1009,28 +1062,23 @@ impl Brain {
     /// after the usual reserve. Allow two rounds for fares to
     /// arrive in batches. Always check actual cash before buying.
     #[allow(clippy::cast_precision_loss)]
-    fn wait_for_bus(&self, price: i64, budget: i64) -> Option<WaitFor> {
+    fn wait_for_bus(&self, vehicle: VehicleId, price: i64, budget: i64) -> Option<WaitFor> {
         let c = self.company.as_ref()?;
-        let ([v], [line]) = (&c.vehicles[..], &c.lines[..]) else {
-            return None;
-        };
+        let (v, line, net) = self.earning_bus(vehicle)?;
         let end = if let Some(r) = self.renewal
             && r.vehicle == v.id
             && let WaitFor::SoleBus(end) = r.wait
         {
             end
         } else {
-            let net = line.profit.saturating_sub(c.infrastructure?.annual);
             let free = net as f64 * (100 - self.profile.reserve_percent) as f64 / 100.0;
-            if c.month == 0
-                || free * f64::from(line.round) / crate::econ::YEAR < (price - budget) as f64
-            {
+            if free * f64::from(line.round) / crate::econ::YEAR < (price - budget) as f64 {
                 return None;
             }
             let months = (2_000 * u64::from(line.round)).div_ceil(u64::from(c.month));
             v.age.checked_add(u16::try_from(months).ok()?)?
         };
-        self.can_wait_for_bus(end).then_some(WaitFor::SoleBus(end))
+        (v.age < end).then_some(WaitFor::SoleBus(end))
     }
 
     fn can_keep_truck(&self, price: i64, running: i64) -> bool {
@@ -1151,7 +1199,7 @@ impl Brain {
             let wait = if self.can_wait_for_fares() {
                 Some(WaitFor::Fares)
             } else if bid.may_wait {
-                self.wait_for_bus(bid.model.price, budget)
+                self.wait_for_bus(vehicle, bid.model.price, budget)
             } else {
                 None
             };
