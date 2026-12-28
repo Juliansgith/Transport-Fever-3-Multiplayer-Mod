@@ -587,6 +587,12 @@ fn rival_lines(a: &AiTown, b: &AiTown) -> u8 {
     count(a, b).max(count(b, a))
 }
 
+/// The proposed connection and at least two other destinations.
+/// Public stops show the extent of the network, never who owns it.
+fn well_connected(town: &AiTown) -> bool {
+    town.rivals > 0 && town.linked.len() >= 3
+}
+
 fn between(from: &AiTown, to: &AiTown) -> u32 {
     from.travel
         .iter()
@@ -2393,25 +2399,10 @@ impl Brain {
                     towns: towns.into_inner(),
                 };
                 if self.opening_by_bus(&report, None) {
-                    // A rival can start another service while
-                    // we're at the bank. Hard can open two routes
-                    // in quick succession, so check both markets.
-                    // Give a purchase and an assignment time to settle,
-                    // then check once more before accepting the loan.
-                    let check = match self.profile.difficulty {
-                        AiDifficulty::Easy => 1,
-                        AiDifficulty::Normal => 0,
-                        AiDifficulty::Hard => 2,
-                    };
-                    if matches!(self.stage, Stage::StartingMarkets)
-                        && check > 0
-                        && self.competing
-                        && report
-                            .towns
-                            .iter()
-                            .any(|t| t.travel.iter().any(|r| r.services > 0 && r.riding == 0))
-                        && self.few_markets(&report.towns, &report.pairs, check)
+                    if matches!(self.stage, Stage::StartingMarkets) && self.recheck_opening(&report)
                     {
+                        // Allow time for a purchase and an assignment.
+                        // Confirm only once, then read the bank's terms.
                         self.stage = Stage::ConfirmMarket;
                         self.wake = Some(now + SETTLE * 2);
                     } else {
@@ -3107,6 +3098,37 @@ impl Brain {
             || self.memo.served.contains(&train::passenger_key(a, b))
     }
 
+    /// A rival can claim a route while we are at the bank.
+    /// Check once more if another service is still waiting for
+    /// its first riders and few unserved connections remain.
+    fn recheck_opening(&self, report: &BusMarkets) -> bool {
+        if !self.competing
+            || !report
+                .towns
+                .iter()
+                .any(|t| t.travel.iter().any(|r| r.services > 0 && r.riding == 0))
+        {
+            return false;
+        }
+        let free = match self.profile.difficulty {
+            AiDifficulty::Easy => 0..=1,
+            AiDifficulty::Normal => 1..=2,
+            AiDifficulty::Hard => 0..=2,
+        };
+        if !self.few_markets(&report.towns, &report.pairs, free) {
+            return false;
+        }
+        // Several branches can open in quick succession at a busy
+        // interchange. Normal waits there only if a single route
+        // looks able to pay for a bus and its own garage.
+        self.profile.difficulty != AiDifficulty::Normal
+            || report.towns.iter().any(well_connected)
+                && self.company.as_ref().is_some_and(|c| {
+                    let [first, second] = self.opening_margins(c, report, None);
+                    first > 0.0 && second <= 0.0
+                })
+    }
+
     /// A late arrival can find every corridor already served.
     /// Incomplete local data still needs a full survey.
     fn opening_by_bus(&self, report: &BusMarkets, loan: Option<(&LoanTerms, i64)>) -> bool {
@@ -3296,7 +3318,7 @@ impl Brain {
         let outlasts_bus = self.bus_life > 0 && usual.duration > i64::from(self.bus_life) * 1000;
         let fee = money::term_fee(&usual);
         let shared =
-            !easy && fee > opening * 0.5 && self.few_markets(&report.towns, &report.pairs, 0);
+            !easy && fee > opening * 0.5 && self.few_markets(&report.towns, &report.pairs, 0..=0);
         // Several visible links may support only one independent
         // opening. On a contested loan due within one opening year
         // and two bus payback periods, check what the second line
@@ -3357,7 +3379,7 @@ impl Brain {
         // loan than for the two openings it was meant to fund.
         if !easy
             && let Some(small) = &modest
-            && self.few_markets(towns, pairs, 1)
+            && self.few_markets(towns, pairs, 0..=1)
         {
             return small.clone();
         }
@@ -4292,8 +4314,23 @@ impl Brain {
             // interchange. On a two-town start, require enough of
             // the remaining market to fill a bus in each direction.
             AiDifficulty::Easy => {
-                if there.min(home) == 0 || out.min(back) == 0 {
+                let weaker = out.min(back);
+                if weaker == 0 {
                     return 0.0;
+                }
+                // The first return fare may arrive too late to
+                // keep a second branch affordable. An exposed
+                // opening can act on one paid direction at a
+                // well-connected town, but only if half the
+                // remaining demand fills a bus each way.
+                if there.min(home) == 0 {
+                    let rides = econ::passenger_rides(f64::from(weaker) * 0.5, BUS_SHARE);
+                    if connection != BusConnection::ExposedOpening
+                        || !(well_connected(a) || well_connected(b))
+                        || self.seen_bus.is_none_or(|bus| rides < bus.capacity)
+                    {
+                        return 0.0;
+                    }
                 }
                 // If the opening service is exposed, Easy can split
                 // the remaining market with one operator on a

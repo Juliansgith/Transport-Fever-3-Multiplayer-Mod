@@ -442,6 +442,14 @@ link between two towns. Both directions must have paying passengers
 and enough unmet demand to fill a bus. The first bus must be able to
 earn its price and the loan fee. A quiet interchange can also let a
 struggling company reach a new town without buying a second garage.
+At a busy interchange Easy can price that second link as soon as
+another operator carries passengers one way, if it sees enough
+unserved riders to fill its bus both ways. Hard can use a smaller
+bus to connect two stops it already serves, even when the remaining
+demand cannot fill its usual bus. When Normal sees only one
+profitable route left near a busy interchange, it can check
+whether a rival has taken it before signing for a loan.
+
 At higher speeds, Easy can check another route while waiting for
 the first fares if it already sees a rival stop nearby.
 When competitors already serve every nearby route, Normal and Hard

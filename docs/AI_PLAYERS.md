@@ -1060,13 +1060,22 @@ more than twice as many unserved as served, Normal prices a third and
 Hard half of the unmet demand. Keep fractional shares in the
 forecast through the price test. Hard can also price a smaller gap
 if it has a quiet interchange and a garage within reach, with
-current facility prices. Its share must fill the usual bus and
-cover the cost of one new stop, even if it can reuse both.
-When there is one working line and a single loan, Hard can
-also price a cheaper bus to reach a new town. It still needs
-enough riders for the usual bus, a road from an existing garage
-and time to cover the cost before the bank collects.
-Two existing passenger services rule
+current facility prices. Its share normally has to fill the usual
+bus and cover the cost of one new stop. When there is one working
+line and a single loan, Hard can also price a cheaper bus to reach
+a new town. It still needs the ordinary busload of riders.
+
+With two or more working services, Hard can connect two quiet
+stops it already uses. This needs one loan with known terms that
+current earnings fall short of covering. At one end of the proposed
+link there must be a single public rival stop serving at least
+three destinations. A town with several unrelated stops does not
+give the same evidence. Hard can then price the actual works, with
+no extra stop. If the demand estimate falls short of a full load
+on its usual bus, the new bus must cost less and those passengers
+must fill it. This also applies when choosing a vehicle after the
+road check. The garage drive, both road legs and the remaining bank
+payments still have to fit. Two existing passenger services rule
 out a third. Empty lines and freight services do not count.
 
 On a two-town map with another AI, Easy can start on the
@@ -1087,9 +1096,9 @@ If Easy's only bus line has riders but cannot cover the outstanding loan,
 it first looks for a paying link with no other operator. If it
 finds none, it can connect a new town to a quiet stop on the
 existing line, using a garage it already owns. It needs another
-AI in the room, current prices, complete loan terms, and both
-paying passengers and unmet demand in each direction. It uses
-Normal's minimum gap and normally prices a third of the unmet
+AI in the room, current prices, complete loan terms, unmet
+demand in both directions and normally fares in both as well.
+It uses Normal's minimum gap and normally prices a third of the unmet
 demand. Easy can price half of the unmet demand on the new
 branch if a rival serves both towns on its only two-stop line.
 It can also do this if that line has had time for a measured
@@ -1098,6 +1107,14 @@ require unambiguous stops on the original service. A rival on
 a different link alone is insufficient. Easy still applies its
 usual bus share, checks costs and roads and counts no transfer
 fares.
+
+For that second branch only, when it can price half the remaining
+demand, Easy may see the first paying trip before anyone has
+recorded a return fare. It can act then if a town on the new link
+has active rival stops serving at least three other towns and
+its share can fill its usual bus each way. A stop with no riders
+on the proposed link is insufficient. Neither exception changes the
+requirements for opening a business on a two-town map.
 
 When opening on credit with known prices and other AI
 companies, Easy also considers how busy the towns
@@ -1422,8 +1439,11 @@ or one fewer shows in a line's load and money only over the next weeks.
    With other AI companies present, if a service has yet to show
    riders, Easy checks the towns again after three seconds when
    at most one nearby corridor is free. Hard checks again with up to
-   two free corridors. This gives another purchase and assignment
-   time to appear. No check can reserve a road or its passengers.
+   two free corridors. Normal checks with one or two free corridors
+   if a rival interchange serves at least three destinations and
+   only one route looks able to pay for its own bus and garage.
+   This gives another purchase and assignment time to appear.
+   No check can reserve a road or its passengers.
 
    When there are fewer than three independent markets, the only
    AI company can compare a longer term. It needs two unserved
@@ -1920,6 +1940,8 @@ uses company value.
 the ordinary starts and timing measurements. The
 [matched comparisons](../investigation/AI_NETWORKS_1.7.0.md#small-map-results-after-the-changes)
 include earlier overdrafts, missed starts and results through year 40.
+The [interchange follow-up](../investigation/AI_NETWORKS_1.7.0.md#competition-at-busy-interchanges)
+also checks how a missing list of rival destinations affects Hard.
 Varying street positions across draws also exposed layouts that
 miss the targets above.
 [The earlier economic tests](../investigation/AI_ECONOMY_1.7.0.md)
@@ -1957,6 +1979,7 @@ describe single-company inputs, cash accounting and limits.
 - **Strength takes playing to tune.** The ladder runs unattended in the
   rig.
 - **Players may feel crowded out.** All three levels need visible
-  unmet demand before sharing a corridor. Easy can only do so as
-  a second line from an existing stop when it needs the fares to
-  meet its loan payments.
+  unmet demand before sharing a corridor. Easy can enter a busy
+  two-town market or add a branch from an existing stop if its
+  first service cannot meet the loan payments. No difficulty
+  budgets for a third service on the same pair.

@@ -982,6 +982,19 @@ impl Market {
         let mut best = None;
         let mut best_score = f64::NEG_INFINITY;
         let on_credit = !easy && !budget.company.owed.is_empty() && !budget.books.covered();
+        // A small gap at two existing stops can qualify on a
+        // light bus alone. Keep the same ceiling when the actual
+        // road or the drive from the garage changes the ranking.
+        let light_only = match self.bid {
+            BusBid::Shared { transfer: true } if self.people < f64::from(RIVAL_GAP) * 0.5 => {
+                let riders = econ::passenger_rides(self.people, BUS_SHARE);
+                brain
+                    .seen_bus
+                    .filter(|usual| riders < usual.capacity)
+                    .map(|usual| (riders, usual.price))
+            }
+            _ => None,
+        };
         let fast_start = easy
             && preview
             && budget.company.lines.is_empty()
@@ -1003,7 +1016,9 @@ impl Market {
             {
                 continue;
             }
-            if self.dispatch_seconds(bus) > econ::YEAR * 0.4 {
+            if light_only.is_some_and(|(seats, price)| bus.capacity > seats || bus.price >= price)
+                || self.dispatch_seconds(bus) > econ::YEAR * 0.4
+            {
                 continue;
             }
             let limit = if self.trial_share.is_some() { 1 } else { limit };
@@ -2313,8 +2328,9 @@ impl Brain {
         &self,
         towns: &[AiTown],
         pairs: &[(usize, usize)],
-        mut left: usize,
+        free: std::ops::RangeInclusive<usize>,
     ) -> bool {
+        let mut unserved = 0;
         let mut rival = false;
         for &(i, j) in pairs {
             let (a, b) = (&towns[i], &towns[j]);
@@ -2324,13 +2340,14 @@ impl Brain {
             }
             if rival_lines(a, b) > 0 {
                 rival = true;
-            } else if left == 0 {
-                return false;
             } else {
-                left -= 1;
+                unserved += 1;
+                if unserved > *free.end() {
+                    return false;
+                }
             }
         }
-        rival
+        rival && free.contains(&unserved)
     }
 
     /// With a single market, compare the fee against one opening.
@@ -2916,23 +2933,41 @@ impl Brain {
             {
                 continue;
             }
-            // With a working transfer and a garage, Hard can serve
-            // a smaller gap. Its half of unmet demand must fill a bus
-            // and pay for a new stop even if both ends could be shared.
+            // Hard can serve a smaller gap from a working transfer
+            // and an existing garage. Normally allow for the cost of
+            // a new stop and require enough riders for the usual bus.
             if !easy && transfer && people < f64::from(RIVAL_GAP) * 0.5 && rival_lines(a, b) > 0 {
-                let riders = people * econ::LINK_RIDES * BUS_SHARE;
-                if riders < bus.capacity {
+                // With two quiet stops of our own, a busy public
+                // interchange is evidence of a wider network. A
+                // count of links at several stops could instead
+                // describe several isolated services. Never count
+                // transfers or existing riders as fares.
+                let busy = |t: &AiTown| t.rivals == 1 && well_connected(t);
+                let shared = operating_lines >= 2
+                    && access[i].first_hub.is_some()
+                    && access[j].first_hub.is_some()
+                    && budget.company.owed.len() == 1
+                    && !budget.books.covered()
+                    && money::Books::complete_terms(budget.company)
+                    && (busy(a) || busy(b));
+                let riders = econ::passenger_rides(people, BUS_SHARE);
+                let light_only = riders < bus.capacity;
+                if light_only && !shared {
                     continue;
                 }
-                let branch = Market::direct(people, d, extension);
-                // A lone line on credit can lose its traffic to
-                // another operator. To reach a new town from it,
-                // also price a cheaper bus against the same demand
-                // floor. The road and the drive still need quotes.
-                if branch.service(bus, [0; 2], 1, true).is_none() {
-                    let alternative = operating_lines == 1
-                        && budget.company.owed.len() == 1
-                        && access[i].served != access[j].served
+                let works = if shared {
+                    Works::road(budget.company, 0, false)
+                } else {
+                    extension
+                };
+                let branch = Market::direct(people, d, works);
+                if light_only || branch.service(bus, [0; 2], 1, true).is_none() {
+                    // A lone line on credit can also try a cheaper
+                    // bus to reach a new town. It still needs the
+                    // full opening load and the extra stop.
+                    let new_town = operating_lines == 1 && access[i].served != access[j].served;
+                    let alternative = budget.company.owed.len() == 1
+                        && (new_town || shared)
                         && self.bus_models.iter().map(road_runs).any(|m| {
                             m.price < bus.price
                                 && m.capacity <= riders

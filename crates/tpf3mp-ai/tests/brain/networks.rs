@@ -11199,3 +11199,201 @@ fn compare_the_middle_size_and_save_only_for_the_last_busy_bus() {
         );
     }
 }
+
+#[test]
+fn keep_a_small_competing_connection_within_the_light_bus_budget() {
+    // Two paying lines meet at the third town. The public
+    // service between the other ends leaves 78 unmet journeys.
+    // Our share can fill eight seats, just short of ten.
+    for case in [
+        "link",
+        "more expensive",
+        "small discount",
+        "slow",
+        "separate stops",
+        "incomplete loan",
+        "short loan",
+        "thin",
+        "no hub",
+        "new stop",
+        "express only",
+        "two rivals",
+        "no road",
+        "detour",
+        "normal",
+        "no riders",
+    ] {
+        let d = if case == "normal" {
+            AiDifficulty::Normal
+        } else {
+            AiDifficulty::Hard
+        };
+        let mut w = modern_buses();
+        w.offers = vec![offer("Large", 15_000_000, 120, 5)];
+        if case != "express only" {
+            let price = match case {
+                "more expensive" => 400_000,
+                "small discount" => 340_000,
+                _ => 226_386,
+            };
+            // If the drive disqualifies the cheaper model, the
+            // ten-seat express still lacks a full load.
+            let speed = if case == "slow" { 35 } else { 50 };
+            w.buses
+                .as_mut()
+                .unwrap()
+                .push(bus("vehicle/bus/light.mdl", price, 37_731, 8, speed));
+        }
+        for t in &mut w.towns {
+            t.local_travel = Some([6, 4]);
+            t.residents = 500;
+        }
+        travel(&mut w, 0, 2, 157);
+        travel(&mut w, 1, 2, 184);
+        let mut b = Brain::new(seat(), "South", d, None);
+        b.set_ai_competition(true);
+        b.carry_cargo(false);
+        let now = play(&mut b, &mut w, Instant::now(), Duration::from_secs(420));
+        assert_eq!(w.lines.len(), 2, "{case} {:?}", b.take_said());
+        assert_eq!(w.stations.len(), 3);
+        assert_eq!(w.depots.len(), 1);
+        for l in &mut w.lines {
+            l.income = Some(300_000);
+            l.profit = 200_000;
+            l.recent = Some(50_000);
+            l.load = 56;
+        }
+        for v in &mut w.vehicles {
+            v.age = 24;
+        }
+        for (i, j) in [(0, 1), (1, 0)] {
+            let riding = if case == "no riders" { 0 } else { 4 };
+            let mut observed = w.towns[i].travel.to_vec();
+            observed.push(AiTravel {
+                to: w.towns[j].id,
+                people: if case == "thin" {
+                    30 + riding
+                } else {
+                    39 + riding
+                },
+                riding,
+                services: if case == "two rivals" { 2 } else { 1 },
+            });
+            w.towns[i].travel = BoundedVec::new(observed).unwrap();
+            w.towns[i].rivals = 1;
+        }
+        let links = w
+            .towns
+            .iter()
+            .skip(1)
+            .take(if case == "no hub" { 2 } else { 3 })
+            .map(|t| t.id)
+            .collect();
+        w.towns[0].linked = BoundedVec::new(links).unwrap();
+        if case == "incomplete loan" {
+            w.owed[0].remaining = 0;
+        }
+        if case == "short loan" {
+            w.owed[0].months_left = 12;
+            w.owed[0].remaining = w.owed[0].payment * 12;
+            w.money = 1_500_000;
+        }
+        if case == "separate stops" {
+            w.towns[0].rivals = 2;
+        }
+        if case == "new stop" {
+            for s in &mut w.stations {
+                s.waiting = 50;
+            }
+        }
+        if case == "no road" {
+            w.no_road_from = Some(w.towns[0].pos);
+        }
+        if case == "detour" {
+            w.road_length = Some(30_000);
+        }
+        play(&mut b, &mut w, now, Duration::from_secs(470));
+        let n = if matches!(case, "link" | "small discount") {
+            3
+        } else {
+            2
+        };
+        assert_eq!(w.lines.len(), n, "{case} {:?}", b.take_said());
+        assert_eq!(w.vehicles.len(), n, "{case}");
+        assert_eq!(w.stations.len(), 3, "{case}");
+        assert_eq!(w.depots.len(), 1, "{case}");
+        if n == 3 {
+            assert_eq!(w.vehicles[2].model.as_str(), "vehicle/bus/light.mdl");
+        }
+    }
+}
+
+#[test]
+fn easy_needs_two_full_loads_to_act_before_the_first_return_fare() {
+    // With only one direction reporting riders, half of 79
+    // unmet trips in each direction leaves a full ten seats
+    // after the normal bus share. A single trip less falls short.
+    for case in [
+        "link",
+        "reverse",
+        "thin",
+        "uncontested opening",
+        "fewer destinations",
+        "no stop",
+        "no rider",
+        "second rival",
+        "no road",
+    ] {
+        let (mut mind, mut w, now) = local_opening(AiDifficulty::Easy);
+        mind.carry_cargo(false);
+        with_two_years_to_pay(&mut w);
+        w.infrastructure.as_mut().unwrap().annual = 155_000;
+        add_town(&mut w, 2_500, -2_400, "Elm");
+        // Another line already calls at Easy's only two towns.
+        if case != "uncontested opening" {
+            w.towns[2].linked = BoundedVec::new(vec![w.towns[0].id]).unwrap();
+        }
+        w.towns[1].linked = BoundedVec::new(
+            w.towns
+                .iter()
+                .filter(|t| t.id != w.towns[1].id)
+                .take(if case == "fewer destinations" { 2 } else { 3 })
+                .map(|t| t.id)
+                .collect(),
+        )
+        .unwrap();
+        w.towns[1].rivals = if case == "no stop" { 0 } else { 2 };
+        for (i, j) in [(0, 1), (1, 0)] {
+            let riding = if case != "no rider" && i == usize::from(case == "reverse") {
+                8
+            } else {
+                0
+            };
+            let mut travel = w.towns[i].travel.to_vec();
+            travel.push(AiTravel {
+                to: w.towns[j].id,
+                people: if case == "thin" && i == 1 {
+                    78 + riding
+                } else {
+                    79 + riding
+                },
+                riding,
+                services: if case == "second rival" { 2 } else { 1 },
+            });
+            w.towns[i].travel = BoundedVec::new(travel).unwrap();
+        }
+        if case == "no road" {
+            w.no_road_from = Some(w.towns[1].pos);
+        }
+        play(&mut mind, &mut w, now, Duration::from_secs(620));
+        let n = if matches!(case, "link" | "reverse") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(w.lines.len(), n, "{case} {:?}", mind.take_said());
+        assert_eq!(w.vehicles.len(), n, "{case}");
+        assert_eq!(w.stations.len(), n + 1, "{case}");
+        assert_eq!(w.depots.len(), 1, "{case}");
+    }
+}

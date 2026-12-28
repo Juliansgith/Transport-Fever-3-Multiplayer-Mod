@@ -2922,6 +2922,10 @@ At year 40 it had 642,298 against the earlier −281,199.
 
 ## Small-map results after the changes
 
+This section compares `8aac27ac` with `e309f113`. The
+[interchange follow-up](#competition-at-busy-interchanges)
+measures the next changes against both versions.
+
 These are offline runs of the Rust planner against shared passenger
 queues, with the same public reports and action limits as before.
 They measure how the AI spends and what its vehicles carry. Cash
@@ -3280,3 +3284,224 @@ Every reported count matched. The forty-year comparison uses
 growth check to month 420. The regular tests include selected
 forty-year cases. Repeating every sensitivity check requires
 varying the test inputs as described above.
+
+## Competition at busy interchanges
+
+### What changed after `e309f113`
+
+A firm entering last can find three of the six possible pairs
+in a four-town network occupied before it opens a single route.
+Normal risks borrowing just as a rival starts serving its last
+paying connection. Easy needs a second source of income before
+its first bus loses traffic. Hard may already have a garage and
+working stops at both ends of a profitable connection.
+
+The planner uses public service counts, stop counts, destinations
+and reported trips. It has no information about the difficulty,
+finances, fleet or next departure of a competitor. Three public
+destinations show that a link is part of a larger network. They
+can be stops on one through service. A missing list of destinations
+does not qualify and direct service counts still rule out an
+extra entrant where two services already run.
+
+* **Easy.** Only on a second branch where it already qualifies
+  for half the remaining market, Easy can act on the first paid
+  direction at a well-connected town. The weaker direction must
+  still have enough unmet demand for a full load on the usual
+  bus after both discounts. In the ten-seat control,
+  `79 × 0.5 × 0.4 × 2.29 / 3.609` gives 10.03 rides. With 78
+  it gets 9.90 and waits. The two-town opening rule is unchanged.
+* **Normal.** A reported service with no riders in one direction
+  can indicate a new launch. With one or two nearby pairs still
+  free and a rival interchange serving at least three towns,
+  Normal checks what each route could earn with its own garage.
+  If only one looks profitable, it reads the towns once more
+  after three seconds. It prices the new report before borrowing.
+* **Hard.** Two working services, two quiet transfer stops and
+  an existing garage can make a small gap affordable. Hard needs
+  full terms on one outstanding loan and earnings below the
+  instalment. To count the public connections as one interchange
+  it requires a single rival stop at that end. It then uses the
+  actual cost of reusing its stops. If the usual bus would be
+  too large, a cheaper model must fit the estimated riders. A
+  failed drive from the garage cannot substitute a more expensive
+  ten-seater for the eight seats the market can fill.
+
+None of these changes adds riders to the forecast. The usual
+road, construction, reserve and payment checks still apply.
+
+### Replays from an empty company
+
+* In Valley with four towns, draw 15, bank 232 and speed 1×,
+  Easy started second in both orders. With Hard first, Easy
+  finished on −239,329 and carried 582 passengers. Its second
+  line let it finish on 6,499,135 with 1,177 deliveries.
+  With Normal first it went from −306,783 and 576 deliveries to
+  5,435,668 and 1,117. In each replay all three firms finished
+  with positive cash, growth and a positive operating result.
+  Easy still spent 20 months overdrawn in both.
+* On the fourth set of shifted street grids below, draw 0,
+  bank 143 and speed 4×, Hard started after Normal and Easy.
+  On the missing link the town reports listed four riders.
+  Of the 78 remaining trips Hard priced half, or
+  9.90 rides a year after the usual bus share. A light bus
+  connecting two stops replaced a less useful expansion. Hard
+  went from −675,766 to 3,177,271 after 25 years and spent 11
+  months in overdraft instead of 114. Easy kept 3,761,103.
+  Normal still led but fell from 12,872,183 to 7,738,720.
+  Reversing the first two entrants, Hard went from 5,463,078
+  to 7,606,575 and took the lead.
+* On Hills, four towns, draw 17, bank 100, order 4 and speed
+  4×, the former three-line renewal test gained a fourth line.
+  At years 25 and 40 all of 1–4, 2–4, 3–4 and 1–3 were still
+  operating and earning. Hard carried 2,564 passengers by year
+  40 and held 7,864,589. A separate control kept all service
+  counts but omitted the list of linked towns for every player.
+  That reproduced the original three lines, 1,961 deliveries and
+  5,344,003. Disabling the wait for renewal cash in this control
+  reduced year 25 cash from 730,873 to 279,827 and lost growth.
+* In group G below, draw 4, order 1, 4× and bank 136, Normal
+  saw 116 unserved trips on 2–4 and 162 on 3–4. Only 3–4 could
+  pay for a bus and garage. At second 820 Hard bought a bus
+  and Normal took a 19 million loan. Hard assigned its bus
+  to 3–4 at second 826. Normal spent 1,520,000 in fees without
+  building anything. Bank 66 had the same outcome with a fee
+  of 300,000. Rechecking left Normal idle with no debt or
+  expenses in both cases. Switching the first two entrants
+  kept Normal last but let it earn over four million with
+  either bank. All three companies grew with an operating
+  profit in both of those starts.
+
+### Matched results with three operators
+
+These are further [offline comparisons](#what-counts-as-a-success)
+with the same prices, draws, seat orders, clocks and public reports.
+The middle result column uses `e309f113`, before the interchange
+and bank changes. The first uses `8aac27ac`. Each company must be
+active, debt free, above zero and ahead of year 20, and must also
+have earned an operating profit in year 25.
+
+| Four to six towns, 4,320 starts | Earlier | Before this change | Revised |
+|---|---:|---:|---:|
+| Easy passed both earnings checks | 3,385 | 4,064 | 4,076 |
+| Normal passed both | 4,278 | 4,265 | 4,266 |
+| Hard passed both | 4,306 | 4,320 | 4,320 |
+| All three passed in the same start | 3,356 | 4,018 | 4,031 |
+| Negative finishes, Easy / Normal / Hard | 896 / 38 / 13 | 168 / 44 / 0 | 163 / 44 / 0 |
+| Ever overdrawn, Easy / Normal / Hard | 3,550 / 580 / 318 | 3,341 / 868 / 344 | 3,341 / 879 / 342 |
+| Months overdrawn per start, Easy | 78.1 | 43.5 | 43.1 |
+| Hard led by cash | 3,262 | 3,664 | 3,678 |
+| Hard led from last seat out of 1,440 | 944 | 1,134 | 1,136 |
+| Hard led from last seat at 4× out of 720 | 407 | 525 | 529 |
+| Hard lower quartile in millions | 17.95 | 18.90 | 19.00 |
+| Hard median in millions | 31.43 | 34.24 | 34.28 |
+| Hard above Normal above Easy by cash | 3,130 | 3,283 | 3,292 |
+| Journeys by all three per start | 9,382 | 9,435 | 9,436 |
+
+Against `8aac27ac`, Hard gained 713 leads and lost 297. In 688
+of the gains, its own closing balance rose. In the 3,283 starts
+where all three passed both earnings checks with both planners,
+Hard led 2,855 times, up from 2,548. Normal's lower quartile
+fell from 12.90 to 11.11 million. Its earlier overdrafts increased
+and it served fewer riders. A gain in rank can come at another
+operator's expense.
+
+Most of the improvement relative to the branch was already in
+`e309f113`. Against that version the new planner turned six
+negative Easy finishes positive and one positive finish negative.
+The two- and three-town layouts kept the same totals. On Compact,
+Easy grew with a profit on 399 starts instead of 395, up from 213
+originally. It ended below zero 66 times, compared with 69 and
+247. It still went overdrawn at least once on 467 of 480 starts.
+Hard led 373 times on Compact and 398 on River.
+
+### Streets and demand outside the fixed layouts
+
+A–E use the five sets of [street shifts](#sensitivity-to-different-streets-and-travel-times)
+above in that order. F, G and H add 120, 140 or 160 to the position
+draw and 195, 215 or 235 to the intercity demand draw. Bank offsets
+were (37, 183), (132, 62) and (228, 112). These three groups first
+checked the interchange changes on fresh starts. Group G then exposed
+the loan failure and became a development case for Normal.
+
+| Starts | Planner | Easy passed | Normal passed | Hard passed | Hard led | Led from last | From last at 4× |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A–E, 2,400 | `8aac27ac` | 1,083 | 2,295 | 2,371 | 1,641 | 562 | 257 |
+| | `e309f113` | 1,895 | 2,284 | 2,385 | 1,752 | 448 | 172 |
+| | Revised | 1,923 | 2,281 | 2,386 | 1,778 | 458 | 179 |
+| F–H, 1,440 | `8aac27ac` | 596 | 1,392 | 1,431 | 953 | 286 | 122 |
+| | `e309f113` | 1,150 | 1,375 | 1,439 | 1,110 | 317 | 130 |
+| | Revised | 1,164 | 1,375 | 1,439 | 1,127 | 319 | 132 |
+
+Hard passed both cash lead targets on each group of 480, including
+343 leads and 81 of 160 from last in D. From last place across
+A–E it still led less often than with the earlier planner. At 4×
+it led in only 179 of 400 such starts. Easy fell short of the
+fixed layouts' 80% target in C and F, with 361 and 370 passes
+out of 480. Taking the loan recheck on every contested launch
+can disturb otherwise profitable starts. On Districts, draw and
+bank 17, 1× and order 0, even waiting only when a single route
+could pay for its garage took Easy from 333,208 to −1,451,781
+and Hard from 297,933 to −259,760. Requiring evidence of a busy
+interchange kept all three firms profitable.
+
+The revised planner finished below zero on 360 Easy, 88 Normal
+and 13 Hard starts in A–E, and on 213 Easy, 45 Normal and no Hard
+starts in F–H. Across all eight groups 19 Easy and 12 Normal
+companies never served anyone. None borrowed without carrying
+passengers. These idle firms count as failures in the table.
+All groups use the same test economy, with static demand,
+no freight and no competing human.
+
+To replay a draw in `tests/brain/rivals.rs`, the arguments for G
+are shown here. Use draw 0 through 19, both speeds, turns 0
+through 5 and each bank offset. The travel time draw is still
+the original seed. Each call creates all three companies.
+
+```rust
+let map = Map::Scattered { count: 4, layout: 140, demand: 215 };
+let players = play_market(map, seed, speed, turn, Trial::Approach, seed + offset);
+```
+
+### Following the same starts through year 40
+
+The later check requires growth since year 35 and an operating
+profit in year 40. On the fixed four-town layouts 1,229 of
+1,440 Easy companies passed, up from 803 with `8aac27ac` and
+1,222 with `e309f113`. Normal passed in 1,391 and Hard in
+1,438 starts. None of those Hard companies finished below zero.
+
+Year 25 alone can miss changes in service. Of the 148 Easy
+companies below zero at year 25 on those layouts, 60 recovered
+by year 40, but 29 others fell below zero. Only 1,159 passed
+both earnings checks at both dates. A bus can cover its own
+running costs and still leave a deficit after the bills for
+stops and the garage.
+
+On the eight further groups of four-town starts, 3,100 Easy,
+3,688 Normal and 3,833 Hard companies passed at year 40 out of
+3,840. Of the 13 Hard companies that finished year 25 below
+zero, 11 recovered by year 40. Two were still below zero.
+These results do not establish multiplayer performance, or
+that Hard will lead on company value in the game.
+
+### A cheaper loan can make the opening worse
+
+A separate experiment tested whether Hard could cut a large fee
+when the preferred term ran beyond the life of its first bus
+and rivals already served at least half the nearby connections.
+The alternative had to finance the opening and twelve payments,
+last at least four years, and save over a third of the fee.
+Its fee also had to be below the cost of opening two lines.
+The usual service and reserve checks still applied.
+
+The comparison used 1,840 starts on the four-town layouts. It
+selected Hard acting second or last, with the bank offering a
+term beyond the first renewal and another, smaller principal
+of up to 40 million for at least three years. This included cases
+where the alternative did not qualify. Changing the comparison
+changed the principal in 398 starts. It cleared four negative
+finishes, but Hard went overdrawn in 250 new cases and avoided
+overdraft in only 13. It gained ten leads and lost 37. The
+shorter terms left less time for fares to arrive before the last
+payment. The experiment was discarded.
